@@ -29,11 +29,14 @@ const MAX_TOTAL: u64 = 16 * 1024 * 1024;
 /// A complete copy holds this file; a folder without it is never used.
 const COMPLETE: &str = ".complete";
 
-/// The permission bit the default lists carry; only lists holding it may run scriptlets
-/// (FLT-13).
-pub const DEFAULT_LISTS: PermissionMask = PermissionMask::from_bits(0b01);
-/// The bit uBlock Origin's trusted-only scriptlets also need. No list is ever given it.
+/// The permission bit every uBlock Origin scriptlet and stand-in needs; only the default lists
+/// carry it, so a list the user added runs none (FLT-13).
+const SCRIPTLETS: PermissionMask = PermissionMask::from_bits(0b01);
+/// The bit uBlock Origin's trusted-only scriptlets (`requiresTrust`) also need.
 const TRUSTED: PermissionMask = PermissionMask::from_bits(0b10);
+/// What a default list's rules may run: every scriptlet, trusted ones included, since FLT-17
+/// runs a default list's scriptlet rules and uBlock Origin's own YouTube fixes are trusted-only.
+pub const DEFAULT_LISTS: PermissionMask = PermissionMask::from_bits(0b11);
 
 /// The newest release tag: the first listed version made of digits and dots only (FLT-15).
 pub fn newest_release(versions_json: &str) -> Option<String> {
@@ -433,7 +436,14 @@ pub fn convert(copy: &Path) -> Vec<Resource> {
             .map(|d| {
                 d.trim_matches(|c: char| c == '[' || c == ']' || c == ',' || c.is_whitespace())
                     .split(',')
-                    .filter_map(|s| names.get(s.trim()).cloned())
+                    // An identifier names a declaration; older declarations quote the name.
+                    .filter_map(|s| {
+                        let s = s.trim();
+                        names
+                            .get(s)
+                            .cloned()
+                            .or_else(|| quoted(s).into_iter().next())
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -452,9 +462,9 @@ pub fn convert(copy: &Path) -> Vec<Resource> {
             content: base64::engine::general_purpose::STANDARD.encode(src),
             dependencies,
             permission: if trusted {
-                DEFAULT_LISTS | TRUSTED
+                SCRIPTLETS | TRUSTED
             } else {
-                DEFAULT_LISTS
+                SCRIPTLETS
             },
         });
     }
@@ -491,7 +501,7 @@ pub(crate) mod tests {
         vec![
             (
                 "js/resources/scriptlets.js",
-                "import './set-constant.js';\nimport './shared.js';\nimport { registerScriptlet } from './base.js';\n\nfunction noWindowOpen() {\n    window.open = () => null;\n}\nregisterScriptlet(noWindowOpen, {\n    name: 'no-window-open.js',\n    aliases: [ 'nowoif.js', 'window.open-defuser.js' ],\n    dependencies: [\n        safeSelf,\n    ],\n});\n\nbuiltinScriptlets.push({\n    name: 'trusted-set.js',\n    requiresTrust: true,\n    fn: trustedSet,\n});\nfunction trustedSet(a) {\n    window[a] = 1;\n}\n",
+                "import './set-constant.js';\nimport './shared.js';\nimport { registerScriptlet } from './base.js';\n\nfunction noWindowOpen() {\n    window.open = () => null;\n}\nregisterScriptlet(noWindowOpen, {\n    name: 'no-window-open.js',\n    aliases: [ 'nowoif.js', 'window.open-defuser.js' ],\n    dependencies: [\n        safeSelf,\n    ],\n});\n\nbuiltinScriptlets.push({\n    name: 'trusted-set.js',\n    requiresTrust: true,\n    fn: trustedSet,\n    dependencies: [\n        'safe-self.fn',\n    ],\n});\nfunction trustedSet(a) {\n    window[a] = 1;\n}\n",
             ),
             (
                 "js/resources/set-constant.js",
@@ -670,6 +680,11 @@ pub(crate) mod tests {
         let set = by_name["set-constant.js"];
         assert_eq!(set.aliases, vec!["set.js".to_owned()]);
         assert_eq!(set.dependencies, vec!["safe-self.fn".to_owned()]);
+        // A dependency given by its quoted name, as older declarations write it.
+        assert_eq!(
+            by_name["trusted-set.js"].dependencies,
+            vec!["safe-self.fn".to_owned()]
+        );
         assert!(matches!(
             set.kind,
             ResourceType::Mime(MimeType::ApplicationJavascript)

@@ -29,8 +29,9 @@ pub const ENGINE_FILE: &str = "engine.dat";
 pub const RESOURCES_FILE: &str = "resources.json";
 
 /// The engine format written by this build; a cached engine from another version is rebuilt
-/// from the stored lists (ADB-05).
-pub const ENGINE_VERSION: &str = concat!("adblock-0.14.0+", env!("CARGO_PKG_VERSION"));
+/// from the stored lists (ADB-05). The last part counts changes to how rules are read: 2 gave
+/// default lists uBlock Origin's trusted scriptlets.
+pub const ENGINE_VERSION: &str = concat!("adblock-0.14.0+", env!("CARGO_PKG_VERSION"), "+rules-2");
 
 /// Where a blocked request is sent instead: an address that cannot be connected, so it fails
 /// as a network error without reaching any server (ADB-01, spec Q21).
@@ -1705,6 +1706,33 @@ mod tests {
         )
         .expect("add");
         assert!(add.asked.borrow().iter().all(|u| !u.contains("uBlock")));
+    }
+
+    #[test]
+    fn flt_13_flt_17_a_default_lists_trusted_scriptlet_runs_and_a_user_lists_does_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let copy =
+            crate::ubo::fetch_copy(dir.path(), &crate::ubo::tests::Cdn::new("1.78.2"), "1.78.2")
+                .expect("copy");
+        let json = serde_json::to_vec(&crate::ubo::convert(&copy)).expect("json");
+        let rules =
+            "video.example##+js(trusted-set, adSlots)\nvideo.example##+js(set, adFlag, 1)\n";
+        let mut default = AdBlocker::from_default_rules(rules);
+        default.set_resources(&json).expect("resources");
+        let script = default.host_code("https://www.video.example/watch").script;
+        assert!(script.contains("trustedSet"), "trusted: {script}");
+        assert!(
+            script.contains("function safeSelf"),
+            "its dependency: {script}"
+        );
+        assert!(script.contains("setConstant"), "plain: {script}");
+        let mut added = AdBlocker::from_rules(rules);
+        added.set_resources(&json).expect("resources");
+        let script = added.host_code("https://www.video.example/watch").script;
+        assert!(
+            !script.contains("trustedSet") && !script.contains("setConstant"),
+            "{script}"
+        );
     }
 
     #[test]

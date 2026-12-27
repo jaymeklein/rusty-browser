@@ -80,13 +80,22 @@ pub const BROWSER_ARGUMENTS: &str =
 /// Create the single WebView2 environment every view shares (MEM-01), with its user data in
 /// `profile` (SESS-01).
 pub fn create_environment(profile: &Path) -> anyhow::Result<ICoreWebView2Environment> {
+    environment(profile, BROWSER_ARGUMENTS)
+}
+
+/// The same environment with all audio off, for tests: the pages they load play nothing aloud.
+pub fn create_muted_environment(profile: &Path) -> anyhow::Result<ICoreWebView2Environment> {
+    environment(profile, &format!("{BROWSER_ARGUMENTS} --mute-audio"))
+}
+
+fn environment(profile: &Path, arguments: &str) -> anyhow::Result<ICoreWebView2Environment> {
     let (tx, rx) = mpsc::channel();
     let options = CoreWebView2EnvironmentOptions::default();
     // SAFETY: the options object is a plain in-process COM object owned by this function, and the
     // environment call runs on this STA thread, which `wait_with_pump` keeps pumping until the
     // completion handler has run.
     unsafe {
-        options.set_additional_browser_arguments(BROWSER_ARGUMENTS.to_owned());
+        options.set_additional_browser_arguments(arguments.to_owned());
         options.set_are_browser_extensions_enabled(true);
         CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),

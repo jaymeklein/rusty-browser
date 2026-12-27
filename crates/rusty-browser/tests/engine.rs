@@ -139,7 +139,7 @@ mod windows_only {
                 c2_online,
             ),
             (
-                "FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked",
+                "FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked, and YouTube plays no ad on a loaded or clicked video",
                 flt_online,
             ),
         ];
@@ -180,7 +180,7 @@ mod windows_only {
     fn engine_with_events(profile: &Path) -> Result<(WebEngine, Receiver<Msg>), String> {
         let (tx, rx) = mpsc::channel();
         let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-        let environment = engine::create_environment(profile).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(profile).map_err(|e| e.to_string())?;
         let mut engine = WebEngine::new(
             environment,
             controls.main,
@@ -782,8 +782,8 @@ mod windows_only {
         let extensions = dir.path().join("Extensions");
         let (tx, rx) = mpsc::channel();
         let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-        let environment =
-            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
         let sink = EventSink::new(tx, controls.main);
         let mut engine = WebEngine::new(environment, controls.main, sink.clone());
         engine.set_bounds(win::content_rect(&controls));
@@ -866,8 +866,8 @@ mod windows_only {
         let folder = dir.path().join("Extensions");
         let (tx, rx) = mpsc::channel();
         let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-        let environment =
-            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
         let sink = EventSink::new(tx, controls.main);
         let mut engine = WebEngine::new(environment, controls.main, sink.clone());
         let mut profile = Profile::new(engine.shared_profile(), sink);
@@ -954,8 +954,8 @@ mod windows_only {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let (tx, rx) = mpsc::channel();
         let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-        let environment =
-            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
         let sink = EventSink::new(tx, controls.main);
         let mut engine = WebEngine::new(environment, controls.main, sink.clone());
         let mut profile = Profile::new(engine.shared_profile(), sink);
@@ -1083,7 +1083,7 @@ mod windows_only {
         let start = || -> Result<(WebEngine, Profile, Receiver<Msg>), String> {
             let (tx, rx) = mpsc::channel();
             let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-            let environment = engine::create_environment(&dir.path().join("Profile"))
+            let environment = engine::create_muted_environment(&dir.path().join("Profile"))
                 .map_err(|e| e.to_string())?;
             let sink = EventSink::new(tx, controls.main);
             let mut engine = WebEngine::new(environment, controls.main, sink.clone());
@@ -1322,8 +1322,8 @@ mod windows_only {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let (tx, rx) = mpsc::channel();
         let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-        let environment =
-            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
         let sink = EventSink::new(tx, controls.main);
         let mut engine = WebEngine::new(environment, controls.main, sink.clone());
         engine.set_bounds(win::content_rect(&controls));
@@ -1424,8 +1424,8 @@ mod windows_only {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let (tx, rx) = mpsc::channel();
         let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-        let environment =
-            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
         let sink = EventSink::new(tx, controls.main);
         let mut engine = WebEngine::new(environment, controls.main, sink.clone());
         engine.set_bounds(win::content_rect(&controls));
@@ -1621,6 +1621,10 @@ mod windows_only {
         use std::cell::RefCell;
         use std::rc::Rc;
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        println!(
+            "    youtube.com without the blocker: {}",
+            youtube_plain(&dir.path().join("plain"))?
+        );
         let downloader = rusty_browser::net::UreqDownloader::default();
         let lists = dir.path().join("adblock");
         let set = browser_core::settings::Settings::default().filter_lists();
@@ -1643,8 +1647,8 @@ mod windows_only {
         blocker.load(&bytes)?;
         let (tx, rx) = mpsc::channel();
         let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-        let environment =
-            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
         let sink = EventSink::new(tx, controls.main);
         let mut engine = WebEngine::new(environment, controls.main, sink.clone());
         engine.set_bounds(win::content_rect(&controls));
@@ -1720,7 +1724,60 @@ mod windows_only {
                 .count()
                 .to_string(),
             "0",
-        )
+        )?;
+        // YouTube: the player data a watch page starts with carries no ad slots.
+        engine.navigate(view, YOUTUBE);
+        wait_for(&rx, view, "youtube", |e| {
+            matches!(e, EngineEvent::LoadFinished { .. })
+        })?;
+        let ads = youtube_ads(&mut engine, &rx, view)?;
+        println!("    youtube.com with the blocker: {ads}");
+        // No ad plays on the loaded video or on the clicked one, which YouTube loads in the page
+        // and which plays an ad without the blocker. The ad fields are printed, not asserted:
+        // YouTube's responses vary between runs while no ad plays.
+        let clean = ads.contains(" | click /watch") && !ads.contains("ad-showing=true");
+        expect(clean.to_string(), "true")
+    }
+
+    const YOUTUBE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+
+    /// What the watch page shows: ad fields in the player's current data, and whether the player
+    /// is showing an ad, first on the loaded page, then after clicking a suggested video, which
+    /// YouTube loads in the page with a fetch.
+    fn youtube_ads(
+        engine: &mut WebEngine,
+        rx: &Receiver<Msg>,
+        view: ViewId,
+    ) -> Result<String, String> {
+        const READ: &str = "(() => { const p = document.getElementById('movie_player'); \
+            const r = (p && p.getPlayerResponse && p.getPlayerResponse()) || window.ytInitialPlayerResponse || {}; \
+            const f = ['adPlacements', 'playerAds', 'adSlots'].filter((k) => r[k] !== undefined && !(Array.isArray(r[k]) && r[k].length === 0)); \
+            const showing = !!(p && p.classList.contains('ad-showing')); \
+            window.ipc.postMessage(location.pathname + location.search + ' fields=[' + f.join(' ') + '] ad-showing=' + showing); })()";
+        let mut out = Vec::new();
+        page_text(engine, rx, view, 12)?;
+        engine.eval(view, READ);
+        out.push(wait_ipc(rx, view, "the player data")?.1);
+        engine.eval(
+            view,
+            "(() => { const a = document.querySelector('ytd-watch-next-secondary-results-renderer a[href^=\"/watch\"], #related a[href^=\"/watch\"]'); \
+             window.ipc.postMessage(a ? 'click ' + a.getAttribute('href') : 'no suggestion'); if (a) a.click(); })()",
+        );
+        out.push(wait_ipc(rx, view, "the click")?.1);
+        page_text(engine, rx, view, 12)?;
+        engine.eval(view, READ);
+        out.push(wait_ipc(rx, view, "the player data")?.1);
+        Ok(out.join(" | "))
+    }
+
+    /// The same check without the blocker, printed to show the page does carry ads there.
+    fn youtube_plain(profile: &Path) -> Result<String, String> {
+        let (mut engine, rx) = engine_with_events(profile)?;
+        engine.create(ViewId(1), ViewKind::Tab, YOUTUBE);
+        wait_for(&rx, ViewId(1), "youtube", |e| {
+            matches!(e, EngineEvent::LoadFinished { .. })
+        })?;
+        youtube_ads(&mut engine, &rx, ViewId(1))
     }
 
     fn adb_online() -> Outcome {
