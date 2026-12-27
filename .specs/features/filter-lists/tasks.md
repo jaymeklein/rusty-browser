@@ -1,0 +1,46 @@
+# Configurable Filter Lists Tasks
+
+**Approved**: pending
+**Slice gate**: `bash scripts/test-ids.sh --workspace`
+**Run core**: `bash scripts/test-ids.sh -p crx -p browser-core`
+**Run app**: `bash scripts/test-ids.sh -p rusty-browser`
+**Build**: `bash scripts/cargo.sh build --workspace --all-targets; bash scripts/cargo.sh clippy --workspace --all-targets -- -D warnings; bash scripts/cargo.sh fmt --all --check; bash scripts/cargo.sh test --workspace`
+
+Testing follows STATE.md `## Testing`. Engine scenarios that need the real store, the real lists or the test sites run only under `-- --online` and are checks, not proofs. Spike builds use a `CARGO_TARGET_DIR` outside the project.
+
+## Slices
+
+- [ ] **S1** Walking skeleton: add a list by URL on `rusty://settings`, its format detected, and it blocks after a background rebuild - FLT-01, FLT-03, FLT-04, FLT-05
+  Where: `browser-core/{filters,settings,adblock,ipc,browser}.rs` (list set, `detect`, `prepare`, per-list `refresh`, `Report`, `FilterLists` reply, single-job queue); `pages/settings.{html,js}`, `rusty.css`; `rusty-browser/jobs.rs`; `tests/engine.rs` add-and-block scenario with a local hosts list
+- [ ] **S2** Defaults, switch, remove, and the set survives restarts - FLT-02, FLT-06, FLT-07, FLT-12
+  Where: `filters.rs` `DEFAULTS`; `settings.rs` defaults merge, `set_list_enabled`, `remove_list`; cache-file pruning in `refresh`; settings page switch and Remove
+- [ ] **S3** Lists fail one at a time and stay current: per-list errors, weekly and hourly-checked refresh, Update now, exact requests - FLT-08, FLT-09, FLT-10, FLT-14
+  Where: `adblock.rs` per-list `ListCache` errors and `Fetch` modes; `browser.rs` `Tick` due check; `net.rs` test of the requested paths and no `Cookie` header
+- [ ] **S4** Memory figure and over-budget warning - FLT-11
+  Where: `ports.rs` `Shell::private_bytes`; `win/mod.rs` `GetProcessMemoryInfo`; `FakeShell`; settings page engine size and warning
+- [ ] **S5** uBlock Origin copy, conversion and stand-ins - FLT-15, FLT-16
+  Where: `browser-core/ubo.rs` (`newest_release`, `fetch_copy`, `convert`, fixtures from uBO 1.78.2 files in `tests/fixtures/ubo/`), `adblock` crate feature `resource-assembler`; `AdBlocker::load(engine, resources)`, `check` verdicts, `cached_resources`; `engine/mod.rs` 200 response with the stand-in
+- [ ] **S6** The companion extension: scriptlets before page scripts, site-specific hiding, no page-readable trace, hidden from extension lists - FLT-13, FLT-17, FLT-19, FLT-21
+  Where: `browser-core/companion.rs` (keys, one entry per key, entity globs, files), companion key in `adblock/companion.key`; build-and-swap and `Companion` routing in `browser.rs`; `DEFAULT_LISTS` permission in `filters.rs`; removal of `inject_script`; `tests/engine.rs` scriptlet, frame and trace scenarios
+- [ ] **S7** Generic hiding with exceptions, and the shield pausing all of it - FLT-18, FLT-20
+  Where: `companion.rs` generic chunks, `$generichide` and `#@#` exclusions; `toggle_shield` regenerate-then-reload; `Jobs::companion(paused)`
+
+## Checks
+
+**C1** - With the six default lists and the uBlock Origin resources loaded, the shell process stays at or below 30 MB private bytes with one blank tab (Goals)
+Proof: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1
+
+**C2** - Against the real lists and test sites: testyourbrowser.com reports "Page element filtering" and "Advertising network request" Blocked, adblockbench.com's cosmetic signal leaks no bait ad, and superadblocktest.com scores higher than with no blocker (Goals, FLT-16, FLT-17, FLT-18)
+Proof: bash scripts/cargo.sh test -p rusty-browser --test engine -- --online
+
+**C3** - Five loaded tabs with the companion installed use no more than 2% more process-tree memory than five tabs without it (Goals, FLT-17, FLT-18)
+Proof: walk
+
+**C4** - With the six default lists, the companion installs in 1 s or less and adds 5 ms or less to a navigation (design R5)
+Proof: walk
+
+## Handoff
+
+**Settled mid-build:** none
+**Dispatched:** none
+**Walked:** not yet

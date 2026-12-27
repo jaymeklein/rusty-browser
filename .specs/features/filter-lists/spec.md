@@ -1,6 +1,6 @@
 # Configurable Filter Lists Specification
 
-**Approved**: 2026-12-27 - user: "Approve the spec" (re-approval after Q31-Q39; first approval: "Approve the spec")
+**Approved**: 2026-12-27 - user: "Apply both, re-approve" (after plan review R7, R9; earlier: "Approve the spec" twice)
 
 ## Problem Statement
 
@@ -10,7 +10,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 
 ## Goals
 
-- [ ] With the three default lists on (EasyList, EasyPrivacy, hagezi Pro), the shell process stays at or below 30 MB private bytes with one blank tab (browser-mvp MEM-02's budget, now with the larger default set).
+- [ ] With the six default lists and the uBlock Origin resources loaded, the shell process stays at or below 30 MB private bytes with one blank tab (browser-mvp's first Goal, now with the larger default set).
 - [ ] A Pi-hole hosts file, a plain domain list and an adblock-syntax list each block their domains and subdomains, and nothing else, once added by URL.
 - [ ] On testyourbrowser.com's ad-blocker test, "Page element filtering" and "Advertising network request" both report Blocked; on adblockbench.com the cosmetic signal reports no leaked bait ads.
 - [ ] Five loaded tabs with generic hiding, stand-ins and scriptlets on use no more memory (whole process tree) than the same five tabs without them, plus 2%.
@@ -31,7 +31,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 
 | # | Must never | Criterion |
 | --- | --- | --- |
-| N1 | The browser fetches any URL on its own other than the enabled lists' URLs (browser-mvp PRIV-01, extended by Q24 to the lists the user added), or sends cookies or other user data with a list request | FLT-14 |
+| N1 | The browser fetches any URL on its own other than the enabled lists' URLs and the uBlock Origin release files of FLT-15 (browser-mvp PRIV-01, extended by Q24 and Q36), or sends cookies or other user data with such a request | FLT-14 |
 | N2 | A crash or a failed save loses the user's list set (browser-mvp DATA-01, Q22 "Data lost on crash") | FLT-12 |
 | N3 | A list the user added runs script in a page, or any hiding rule does more than hide (Q38) | FLT-13 |
 | N4 | One list that fails to download or parse stops the other lists from blocking (Q25) | FLT-09 |
@@ -83,6 +83,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 - Q37 uBlock Origin's lists: "Yes, on by default (Recommended)" - criterion FLT-02
 - Q38 Which lists may run scriptlets: "Default lists only (Recommended)" - criteria FLT-13, FLT-17
 - Q39 The generated extension in the extension lists: "Hidden (Recommended)" - criterion FLT-21, Assumptions
+- Q40 Plan review R7 and R9 (the uBO downloads in N1/FLT-14; the memory goal's six lists): "Apply both, re-approve" - Goals, N1, criterion FLT-14
 
 ## User Stories
 
@@ -146,7 +147,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 
 1. **FLT-12** WHEN the list set changes THEN the system SHALL save it with the atomic write and failed-save handling of browser-mvp DATA-01 and DATA-04, and a restart SHALL restore every list with its on/off state.
 2. **FLT-13** WHEN a hiding selector contains `{`, `}`, `;`, `@`, `url(`, `image-set(`, `\` or a quote THEN the system SHALL leave it out of every stylesheet; and a scriptlet rule from a list that is not a default list SHALL run nothing.
-3. **FLT-14** WHEN the browser downloads a list THEN the system SHALL request only that list's URL, without cookies, and SHALL make no other request of its own for lists.
+3. **FLT-14** WHEN the browser downloads a list or the uBlock Origin copy THEN the system SHALL request only that list's URL or the FLT-15 release files, without cookies, and SHALL make no other request of its own for ad blocking.
 
 **Independent Test**: Add a list with `##body{background:url(https://evil.example/)}` and `##.ad`: see `.ad` hidden and no request to `evil.example`; kill the browser right after adding a list and restart: the list is still there.
 

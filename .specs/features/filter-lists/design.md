@@ -1,8 +1,8 @@
 # Configurable Filter Lists Design
 
 **Spec**: `.specs/features/filter-lists/spec.md`
-**Status**: Draft
-**Reviewed**: dispatched
+**Status**: Approved
+**Reviewed**: review.md
 
 ---
 
@@ -64,7 +64,7 @@ graph TD
 - **Location**: `browser-core/src/settings.rs`, `browser-core/src/filters.rs` (new)
 - **Interfaces**:
   - `struct FilterList { url: String, enabled: bool }`
-  - `filters::DEFAULTS: [(&str /*url*/, &str /*title*/); 3]` - EasyList, EasyPrivacy, HaGeZi Multi PRO (FLT-02)
+  - `filters::DEFAULTS: [(&str /*url*/, &str /*title*/); 6]` - EasyList, EasyPrivacy, HaGeZi Multi PRO, uBlock filters, uBlock filters - Quick fixes, uBlock filters - Unbreak, with the URLs of FLT-02
   - `Settings::filter_lists(&self) -> Vec<FilterList>` - the saved set with every default present (a default missing from a saved set is added, enabled: defaults cannot be removed, FLT-02)
   - `Settings::add_list(&mut self, input: &str) -> Result<String, &'static str>` - trims; `http`/`https` only via `url::Url::parse`; duplicate check by the parsed URL's string; returns the URL (FLT-03)
   - `Settings::set_list_enabled(&mut self, url, bool) -> bool`, `Settings::remove_list(&mut self, url) -> bool` - remove refuses a default (FLT-07)
@@ -87,7 +87,8 @@ graph TD
 - **Interfaces**:
   - `enum Fetch { Due, All, MissingOnly }` - `Due` = all enabled lists when the last check is 7 days old or more, else only the missing ones; `All` = "Update now"; `MissingOnly` = after an add, switch or remove
   - `refresh(dir, dl, now_ms, lists: &[FilterList], fetch: Fetch, rebuild: bool) -> Result<Report, String>`
-  - `struct Report { engine: Option<Vec<u8>>, rows: Vec<ListStatus>, engine_bytes: u64 }`
+  - `struct Report { engine: Option<Vec<u8>>, resources: Option<Vec<u8>>, companion: Option<PathBuf>, rows: Vec<ListStatus>, engine_bytes: u64 }` - `companion` is the newly generated `companion-<n>` folder, when one was generated
+  - `refresh` takes `paused: &BTreeSet<String>` for the companion's `exclude_matches`; `Jobs::filter_lists(lists, fetch, rebuild, paused)` passes it, and `Jobs::companion(paused)` regenerates the companion from the cached engine and resources without downloading
   - `struct ListStatus { url, title, enabled, default: bool, rules: Option<usize>, updated_at: i64, error: Option<String> }`
   - `ListCache { file, etag, title, rules, format, updated_at, error }` in `lists.json`, keyed by URL; `file` is `list-<first 16 hex of SHA-256(url)>.txt` (`sha2` is already a dependency of `crx`)
 - **Behavior**:
@@ -107,7 +108,7 @@ graph TD
   - `Reply::FilterLists { rows: Vec<ListStatus>, engine_mb: String, warning: Option<String>, error: Option<String>, updating: bool }`
   - One refresh at a time: while a job runs, a further change sets `queued: Option<Fetch>` (the stronger of the queued modes wins, `All` over `MissingOnly`); when `FilterEngine` arrives, a queued refresh starts with the current set. Two workers never write the same folder.
   - On `FilterEngine(Ok(report))`: load the engine if present, store `rows` and `engine_bytes`, then read `out.shell.private_bytes()`; over 30 MiB sets the FLT-11 warning, shown in the status bar and on settings pages; otherwise it clears that warning.
-  - `start_adblock` uses the list set from Settings and `Fetch::Due`.
+  - `start_adblock` uses the list set from Settings and `Fetch::Due`. On `AppEvent::Tick`, at most once an hour and only when no refresh is running, the controller checks `adblock::due` and starts `Fetch::Due` (FLT-10 for a browser left open past 7 days).
 - **Reuses**: `dirty`/`flush`, `to_pages`
 
 ### Memory reading (ports.rs, win/mod.rs)
@@ -137,7 +138,7 @@ graph TD
   - `newest_release(versions_json: &str) -> Option<String>` - the first entry of `versions[].version` that is digits and dots only
   - `fetch_copy(dir, dl, tag) -> Result<(), String>` - downloads `src/js/resources/scriptlets.js`, then every module it or another module imports (`import './x.js'` and `from './x.js'`, followed to a fixed point), `src/js/redirect-resources.js`, and every stand-in its `Map` names, from `https://cdn.jsdelivr.net/gh/gorhill/uBlock@<tag>/`, into `adblock/ubo/.staging-<tag>`; renamed to `adblock/ubo/<tag>` only when every file arrived (each under 4 MiB, 16 MiB in all); older tags then deleted. Any failure removes the staging folder and keeps the previous copy
   - `convert(copy_dir) -> Vec<Resource>` - column-0 `function`/`export function`/`async function` blocks by identifier; declarations from `registerScriptlet(IDENT, {...})` and `builtinScriptlets.push({... fn: IDENT ...})`, reading `name`, `aliases`, `dependencies` (identifiers mapped to declared names) and `requiresTrust`; `*.fn` names become `fn/javascript`, others `application/javascript`; every scriptlet resource gets `permission = DEFAULT_LISTS` (bit 0), and `requiresTrust` ones `DEFAULT_LISTS | TRUSTED` with no list ever given `TRUSTED`; stand-ins via adblock's `assemble_web_accessible_resources` (crate feature `resource-assembler`) with default permission
-  - The converted set is written to `adblock/resources.json` and loaded with `Engine::use_resources` after each engine load (resources are not part of `engine.dat`)
+  - The converted set is written to `adblock/resources.json`. Resources are not part of `engine.dat`, so `AdBlocker::load(engine: &[u8], resources: Option<&[u8]>)` deserializes the engine, then calls `use_resources` with the parsed set. `Report` carries `resources: Option<Vec<u8>>` (present when converted this run), and `app.rs` passes `adblock::cached_resources(dir)` to `start_adblock` with the cached engine, so stand-ins work from the first page after a restart (FLT-16)
 - **Check**: the tag lookup runs at most once per weekly check; a 404 or parse failure on it keeps the current copy.
 
 ### Permissions (filters.rs)
@@ -155,20 +156,25 @@ graph TD
 - **Location**: `browser-core/src/companion.rs` (pure: text in, files out), written by the filter-list worker to `adblock/companion`, installed by the controller with `ProfileOps::add`.
 - **Identity**: an RSA-2048 key generated once with `rsa` (already a `crx` dependency) and stored in `adblock/companion.key`. Its public key goes in the manifest `key`, and its ID comes from `ExtensionId::from_public_key`. Name "Rusty ad blocker", no permissions, no background, no UI.
 - **Files**:
-  - Scriptlets: the default lists' `##+js(` rules are scanned for host keys. Comma lists are split, `~host` becomes an `exclude_matches` entry, and entity keys (`name.*`) are skipped (R6). For each key, `url_cosmetic_resources("https://<key>/").injected_script` gives the code. Hosts with identical code share one file, `s/<sha256-16>.js`, wrapped as `(() => { … })();` so no name escapes (FLT-19). Each entry: `matches: ["*://<key>/*", "*://*.<key>/*"]`, `world: "MAIN"`, `run_at: "document_start"`, `all_frames: true`, `match_origin_as_fallback: true`.
-  - Site-specific hiding: for every host key with specific hide rules, `hide_selectors` minus `exceptions`, filtered by `safe_selector`, grouped by identical CSS into `h/<sha256-16>.css`.
-  - Generic hiding: the engine's generic selectors (enumerated from the enabled lists' `##sel` lines, procedural ones skipped, `safe_selector` applied) in chunks of 500 as `g/<n>.css`, matching `<all_urls>`. A host with a `$generichide` exception is in every chunk's `exclude_matches`. A host with `#@#` exceptions is excluded from only the chunks holding an excepted selector, and gets copies of those chunks minus its exceptions. CSS applies to elements added later, so no observer script is needed (FLT-18, Q34).
+  - Keys: the default lists' cosmetic lines (`##`, `#@#`, `##+js(`, `#@#+js(`) are scanned for host keys. Comma lists are split, and a `~host` negation becomes a key of its own. A key is a hostname (`a.example.com`) or an entity (`name.*`). Entity keys use `matches: ["<all_urls>"]` with `include_globs: ["*://name.*/*", "*://*.name.*/*"]`, because match patterns cannot wildcard a TLD. Their code is computed with the host `name.com`, which adblock-rust's entity matching treats as `name.*`. 621 of the 2,569 scriptlet rules on 2026-12-27 are entity-keyed.
+  - One entry per key, most specific wins: each key's code and CSS come from `url_cosmetic_resources("https://<key>/")`. That call already folds in every parent label's rules and every `#@#` exception for the key (cosmetic_filter_cache.rs:239-264), so it is the complete answer for that host. An entry matches its key and subdomains (`*://<key>/*`, `*://*.<key>/*`) and lists every more specific key that has its own entry in `exclude_matches` (for an entity, as `exclude_globs`). Exactly one entry runs on any host, so nothing runs twice, a subdomain exception removes what its parent adds, and a `~host` is an ordinary more-specific key whose computed code lacks the negated rule.
+  - Scriptlet files: `injected_script`, wrapped as `(() => { … })();` so no name escapes (FLT-19), deduplicated by content as `s/<sha256-16>.js`. Entry: `world: "MAIN"`, `run_at: "document_start"`, `all_frames: true`, `match_origin_as_fallback: true`.
+  - Site-specific CSS files: `hide_selectors` minus `exceptions`, filtered by `safe_selector`, as `h/<sha256-16>.css` in the same entry.
+  - Generic selectors: every `##sel` line with no host in an enabled list, minus procedural ones, minus selectors a host-less `#@#sel` excepts, filtered by `safe_selector`. They are written in chunks of 500 as `g/<n>.css`, matching `<all_urls>`. CSS also applies to elements added later, so no observer script is needed (FLT-18, Q34).
+  - Generic exceptions: a host whose code query has `generichide: true` is in every chunk's `exclude_matches`. Candidates are parsed from `@@||host^$generichide` and `$ghide` lines, plus the hosts in their `$domain=` lists; other shapes (paths, no host) are counted and logged, not applied. A host with `#@#sel` excludes only the chunks holding `sel` and gets copies of those chunks without `sel`.
   - Paused hosts (ADB-08) are added to every entry's `exclude_matches` (FLT-20).
-- **Install**: the controller adds the folder after each build and after a shield toggle, then reloads the tab once `Added` arrives (FLT-20 "once the page reloads"). The folder is outside `Extensions\`, so `Extensions::installed()` and the first-listing re-add never see it. `installed()` also filters its ID (FLT-21).
+- **Build and swap**: each generation is written to `adblock/companion.staging`, then renamed to `adblock/companion-<n>` (n increasing). The controller adds that folder with `ProfileOps::add`, which replaces the loaded companion. On `Added(Ok)` for the companion's ID, the previous `companion-<k>` folder is deleted. On `Added(Err)`, the previous folder is added back, the error is logged and the status bar shows "Ad blocker: page protection could not be updated". Generation that fails partway deletes the staging folder and changes nothing.
+- **Routing**: `JobResult::Added` with the companion's ID is handled before `Extensions::added`, in a `Companion` state with `{ current: Option<PathBuf>, pending: Option<PathBuf>, reload: Option<ViewId> }`. The folder is outside `Extensions\`, so `Extensions::installed()` and the first-listing re-add never see it, and `installed()` also filters its ID (FLT-21).
+- **Shield toggle (FLT-20)**: `toggle_shield` saves the paused host, then starts `Jobs::companion(paused)` (regenerate only, no download) and records the active tab in `reload`. It no longer reloads at once. When `Added(Ok)` arrives, it reloads that view. Network blocking applies the pause immediately, as before.
 - **Removed**: the `LoadFinished` `inject_script` path and `<style id="rusty-adblock">` (FLT-19).
 
 ## Must never
 
 | # | Mechanism |
 | --- | --- |
-| N1 | The filter-list worker calls `Downloader::fetch` only with URLs from the `lists` argument, and the controller passes only `Settings::filter_lists()` enabled entries. `UreqDownloader` stays the only HTTP client, built without ureq's `cookies` feature (browser-mvp PRIV-02 test: no `Cookie` header). FLT-14's test serves two lists from a local server and asserts the exact paths requested. |
+| N1 | The filter-list worker calls `Downloader::fetch` only with URLs from the `lists` argument (the controller passes only `Settings::filter_lists()` enabled entries), plus `ubo::fetch_copy`'s fixed set: `data.jsdelivr.com/v1/packages/gh/gorhill/uBlock` and `cdn.jsdelivr.net/gh/gorhill/uBlock@<tag>/src/js/resources/*`, `src/js/redirect-resources.js` and `src/web_accessible_resources/*`. `UreqDownloader` stays the only HTTP client, built without ureq's `cookies` feature (browser-mvp PRIV-02 test: no `Cookie` header). FLT-14's test serves two lists from a local server and asserts the exact paths requested. |
 | N2 | The set lives in `Settings`, written by `store::atomic_write` with quarantine and the DATA-04 retry; a crash leaves the old or the new file, never a torn one (FLT-12). |
-| N3 | `safe_selector` filters every hiding selector before it reaches `inject_script`, whose `serde_json` literal goes into `textContent` of a `<style>`; no list-supplied scriptlet, procedural action or redirect is read (FLT-13). |
+| N3 | `safe_selector` gates every selector written into the companion's `h/*.css` and `g/*.css`, site-specific and generic alike. Scriptlet files come only from `injected_script`, and the engine leaves out user lists' scriptlets because their rules carry no `DEFAULT_LISTS` permission (FLT-13). The browser evaluates no list-derived text in pages. |
 | N4 | `refresh` records a network failure on its list and continues; it returns `Err` only for local I/O. The build includes every enabled list that has a cached copy (FLT-08, FLT-09). |
 | N5 | All in-page work is content-script files of the companion: CSS never enters `document.styleSheets`, and each scriptlet file is one IIFE. The browser evaluates nothing in web pages any more. The FLT-19 engine test compares `document.styleSheets.length`, the `<style>` count, element attributes and `Object.keys(window)` with the blocker on and off. |
 | N6 | `convert` reads only `adblock/ubo/<tag>`, which only `fetch_copy` creates from `cdn.jsdelivr.net/gh/gorhill/uBlock@<tag>` with a tag from `newest_release`. Scriptlet resources carry the `DEFAULT_LISTS` permission that only default lists get. |
@@ -179,11 +185,11 @@ graph TD
 
 | # | Risk | Handling |
 | --- | --- | --- |
-| R1 | Building three lists (about 300,000 rules) on every switch costs 0.3 s of worker CPU and a 16 MB peak while the old engine is still loaded | Accepted: it runs on the worker; the old engine is dropped as the new one loads |
-| R2 | The first start after this update downloads all three lists (9.3 MB) because the cache names change | Accepted: one time; the existing engine keeps blocking until the new one loads |
+| R1 | Building six lists (about 330,000 rules) on every switch costs 0.3 s of worker CPU and a 16 MB peak while the old engine is still loaded | Accepted: it runs on the worker; the old engine is dropped as the new one loads |
+| R2 | The first start after this update downloads all six lists (10.1 MB) and the uBlock Origin copy (0.5 MB) because the cache names change | Accepted: one time; the existing engine keeps blocking until the new one loads |
 | R3 | jsDelivr's `@latest` can serve a cached older copy | Accepted: the list is still valid; the weekly check picks up the next copy |
 | R5 | A companion manifest with thousands of `content_scripts` entries might slow extension load or navigation | A check measures install time and per-navigation overhead with the six default lists; past 1 s install or 5 ms per navigation, group more hosts per entry |
-| R6 | Entity rules (`google.*##+js(...)`) cannot be expressed as match patterns | Skipped and counted in the log; 2026-12-27 lists: to be counted at build. uBO Lite has the same limit |
+| R6 | Entity rules (`name.*`) cannot be expressed as match patterns | Handled with `include_globs` (Companion > Keys); a glob also matches `name.evil.example`, where running the entity's scriptlets is harmless. The FLT-17 test covers an entity key |
 | R7 | The spike's same-origin iframe reported no scriptlet | `all_frames` + `match_origin_as_fallback` are set; the FLT-17 test loads a frame and must see the scriptlet there |
 | R8 | uBlock Origin renames or restructures its resource files | `convert` counts declarations; fewer than 100 converted scriptlets keeps the previous copy and logs a warning |
 | R4 | A hosts list where some lines carry several hostnames (`0.0.0.0 a.example b.example`) | Below the 90% threshold such a list is read as adblock syntax, where those lines are harmless non-matches; above it, adblock-rust's Hosts parser takes the first host. Accepted and covered by a FLT-05 test |
