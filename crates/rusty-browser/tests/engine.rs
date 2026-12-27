@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 19] = [
+        let scenarios: [Scenario; 20] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -51,6 +51,10 @@ mod windows_only {
             (
                 "FLT-05 FLT-04 a downloaded hosts list blocks its hosts in the engine",
                 flt_05,
+            ),
+            (
+                "FLT-16 a blocked script with a stand-in gets the stand-in, not the server",
+                flt_16,
             ),
             (
                 "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 FLT-10 FLT-11 the settings page shows each list and sends its changes",
@@ -1268,6 +1272,54 @@ mod windows_only {
         Ok(())
     }
 
+    fn flt_16() -> Outcome {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        // A copy in uBlock Origin's layout with one stand-in (synthetic, not uBO's code).
+        let copy = dir.path().join("copy");
+        let war = copy.join("web_accessible_resources");
+        std::fs::create_dir_all(copy.join("js")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&war).map_err(|e| e.to_string())?;
+        std::fs::write(
+            copy.join("js/redirect-resources.js"),
+            "export default new Map([\n    [ 'googlesyndication_adsbygoogle.js', {\n    } ],\n]);\n",
+        )
+        .map_err(|e| e.to_string())?;
+        std::fs::write(
+            war.join("googlesyndication_adsbygoogle.js"),
+            "window.adsbygoogle = { standIn: true, push() {} };",
+        )
+        .map_err(|e| e.to_string())?;
+        let json =
+            serde_json::to_vec(&browser_core::ubo::convert(&copy)).map_err(|e| e.to_string())?;
+        let mut blocker = browser_core::adblock::AdBlocker::from_rules(
+            "/ads/adsbygoogle.js$script,redirect=googlesyndication_adsbygoogle.js\n/ads/plain.js\n",
+        );
+        blocker.set_resources(&json)?;
+        let (mut engine, rx) = engine_with_events(&dir.path().join("profile"))?;
+        engine.set_blocker(Rc::new(RefCell::new(blocker)));
+        let page = r#"<!doctype html><title>stand-in</title>
+<script src="/ads/adsbygoogle.js"></script><script src="/ads/plain.js" onerror="window.plainFailed = true"></script>"#;
+        let (base, hits) = serve_counting(page)?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &format!("{base}/"));
+        wait_for(&rx, view, "load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+        engine.eval(
+            view,
+            "window.ipc.postMessage(JSON.stringify([window.adsbygoogle && window.adsbygoogle.standIn, window.plainFailed === true, window.loaded === true]))",
+        );
+        let (_, seen) = wait_ipc(&rx, view, "the page state")?;
+        expect(seen, "[true,true,false]")?;
+        let asked = hits.lock().map_err(|e| e.to_string())?.clone();
+        if asked.iter().any(|p| p.starts_with("/ads/")) {
+            return Err(format!("the server saw {asked:?}"));
+        }
+        Ok(())
+    }
+
     fn adb_01() -> Outcome {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -1349,7 +1401,7 @@ mod windows_only {
         let downloader = rusty_browser::net::UreqDownloader::default();
         let lists = dir.path().join("adblock");
         let set = browser_core::settings::Settings::default().filter_lists();
-        let built = browser_core::adblock::refresh(
+        let built = browser_core::adblock::refresh_all(
             &lists,
             &downloader,
             1,
@@ -1360,7 +1412,23 @@ mod windows_only {
         let Some(bytes) = built.engine else {
             return Err("no engine built".into());
         };
+        let Some(resources) = built.resources else {
+            return Err("no uBlock Origin resources".into());
+        };
+        let count = serde_json::from_slice::<Vec<serde_json::Value>>(&resources)
+            .map_err(|e| e.to_string())?
+            .len();
+        let tag = browser_core::ubo::current_copy(&lists)
+            .map(|(t, _)| t)
+            .unwrap_or_default();
+        println!("    uBlock Origin {tag}: {count} scriptlets and stand-ins");
+        let failed: Vec<&browser_core::adblock::ListStatus> =
+            built.rows.iter().filter(|r| r.error.is_some()).collect();
+        if !failed.is_empty() {
+            return Err(format!("lists failed: {failed:?}"));
+        }
         let mut blocker = browser_core::adblock::AdBlocker::default();
+        blocker.set_resources(&resources)?;
         blocker.load(&bytes)?;
         let (mut engine, rx) = engine_with_events(&dir.path().join("blocking"))?;
         engine.set_blocker(Rc::new(RefCell::new(blocker)));

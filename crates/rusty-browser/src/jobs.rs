@@ -80,7 +80,7 @@ impl Jobs for WorkerJobs {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
                 let result =
-                    adblock::refresh(&dir, downloader.as_ref(), now, &lists, fetch, rebuild);
+                    adblock::refresh_all(&dir, downloader.as_ref(), now, &lists, fetch, rebuild);
                 sink.core(AppEvent::Job(JobResult::FilterEngine(result)));
             });
         if let Err(e) = spawned {

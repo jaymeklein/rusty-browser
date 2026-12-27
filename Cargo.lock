@@ -179,6 +179,7 @@ name = "browser-core"
 version = "0.1.0"
 dependencies = [
  "adblock",
+ "base64",
  "crx",
  "serde",
  "serde_json",

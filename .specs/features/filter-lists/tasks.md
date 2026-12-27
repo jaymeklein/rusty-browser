@@ -18,7 +18,7 @@ Testing follows STATE.md `## Testing`. Engine scenarios that need the real store
   Where: `adblock.rs` per-list `ListCache` errors and `Fetch` modes; `browser.rs` `Tick` due check; `net.rs` test of the requested paths and no `Cookie` header
 - [x] **S4** Memory figure and over-budget warning - FLT-11
   Where: `ports.rs` `Shell::private_bytes`; `win/mod.rs` `GetProcessMemoryInfo`; `FakeShell`; settings page engine size and warning
-- [ ] **S5** uBlock Origin copy, conversion and stand-ins - FLT-15, FLT-16
+- [x] **S5** uBlock Origin copy, conversion and stand-ins - FLT-15, FLT-16
   Where: `browser-core/ubo.rs` (`newest_release`, `fetch_copy`, `convert`, fixtures from uBO 1.78.2 files in `tests/fixtures/ubo/`), `adblock` crate feature `resource-assembler`; `AdBlocker::load(engine, resources)`, `check` verdicts, `cached_resources`; `engine/mod.rs` 200 response with the stand-in
 - [ ] **S6** The companion extension: scriptlets before page scripts, site-specific hiding, no page-readable trace, hidden from extension lists - FLT-13, FLT-17, FLT-19, FLT-21
   Where: `browser-core/companion.rs` (keys, one entry per key, entity globs, files), companion key in `adblock/companion.key`; build-and-swap and `Companion` routing in `browser.rs`; `DEFAULT_LISTS` permission in `filters.rs`; removal of `inject_script`; `tests/engine.rs` scriptlet, frame and trace scenarios
@@ -41,6 +41,6 @@ Proof: walk
 
 ## Handoff
 
-**Settled mid-build:** push each slice commit to GitHub - user (browser-mvp): "Start commiting to github: https://github.com/jaymeklein/rusty-browser"; keep build output small - user: "remember to clear the build files, the folder has more than 6gb alreadt"
+**Settled mid-build:** push each slice commit to GitHub - user (browser-mvp): "Start commiting to github: https://github.com/jaymeklein/rusty-browser"; keep build output small - user: "remember to clear the build files, the folder has more than 6gb alreadt"; S5 fixtures are synthetic files in uBlock Origin's layout, not copies of its GPLv3 code (keeps the repository MIT/Apache, per Q36 "Download from uBO, pinned (Recommended)"), and the real release is converted in the `--online` C2 run; stand-ins are read from the index by the browser's own parser because adblock-rust's assembler panics on malformed files
 **Dispatched:** none
 **Walked:** not yet

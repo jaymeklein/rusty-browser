@@ -19,6 +19,7 @@ pub mod ports;
 pub mod settings;
 pub mod store;
 pub mod tabs;
+pub mod ubo;
 
 #[cfg(test)]
 mod fakes;

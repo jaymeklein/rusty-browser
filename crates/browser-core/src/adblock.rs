@@ -25,6 +25,8 @@ pub const UNAVAILABLE: &str = "Ad blocker: filter lists unavailable";
 
 pub const STATE_FILE: &str = "lists.json";
 pub const ENGINE_FILE: &str = "engine.dat";
+/// The converted uBlock Origin resources (FLT-15).
+pub const RESOURCES_FILE: &str = "resources.json";
 
 /// The engine format written by this build; a cached engine from another version is rebuilt
 /// from the stored lists (ADB-05).
@@ -177,6 +179,33 @@ pub enum Source<'a> {
 pub struct AdBlocker {
     engine: Option<::adblock::Engine>,
     paused: BTreeSet<String>,
+    /// Scriptlets and stand-ins, applied to every engine loaded (FLT-15, FLT-16).
+    resources: Vec<::adblock::resources::Resource>,
+}
+
+/// What to do with a request (ADB-01, FLT-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    /// Fail it as a network error.
+    Block,
+    /// Answer it with a stand-in, without contacting the server.
+    StandIn {
+        mime: String,
+        body: Vec<u8>,
+    },
+}
+
+/// The MIME type and bytes of a `data:<mime>;base64,<body>` URL.
+fn decode_data_url(url: &str) -> Option<(String, Vec<u8>)> {
+    use base64::Engine as _;
+    let rest = url.strip_prefix("data:")?;
+    let (meta, body) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?;
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()?;
+    Some((mime.to_owned(), body))
 }
 
 impl std::fmt::Debug for AdBlocker {
@@ -199,6 +228,7 @@ impl AdBlocker {
         Self {
             engine: Some(build(lists)),
             paused: BTreeSet::new(),
+            resources: Vec::new(),
         }
     }
 
@@ -212,7 +242,21 @@ impl AdBlocker {
         engine
             .deserialize(serialized)
             .map_err(|e| format!("{e:?}"))?;
+        if !self.resources.is_empty() {
+            engine.use_resources(self.resources.clone());
+        }
         self.engine = Some(engine);
+        Ok(())
+    }
+
+    /// Use converted uBlock Origin resources, now and for every later engine (FLT-15).
+    pub fn set_resources(&mut self, json: &[u8]) -> Result<(), String> {
+        let resources: Vec<::adblock::resources::Resource> =
+            serde_json::from_slice(json).map_err(|e| e.to_string())?;
+        if let Some(engine) = &mut self.engine {
+            engine.use_resources(resources.clone());
+        }
+        self.resources = resources;
         Ok(())
     }
 
@@ -228,11 +272,17 @@ impl AdBlocker {
     /// https are checked; nothing is blocked while no engine is loaded (ADB-07) or on a paused
     /// host (ADB-08).
     pub fn should_block(&self, url: &str, source: Source<'_>, request_type: &str) -> bool {
+        self.check(url, source, request_type) != Verdict::Allow
+    }
+
+    /// What to do with this request: allow it, fail it, or answer it with a stand-in when a
+    /// redirect rule names one the uBlock Origin copy holds (ADB-01, FLT-16).
+    pub fn check(&self, url: &str, source: Source<'_>, request_type: &str) -> Verdict {
         let Some(engine) = &self.engine else {
-            return false;
+            return Verdict::Allow;
         };
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return false;
+            return Verdict::Allow;
         }
         let origin;
         let source_url = match source {
@@ -245,11 +295,20 @@ impl AdBlocker {
             }
         };
         if self.paused_for(source_url) {
-            return false;
+            return Verdict::Allow;
         }
-        match ::adblock::request::Request::new(url, source_url, request_type, "get") {
-            Ok(request) => engine.check_network_request(&request).should_block(),
-            Err(_) => false,
+        let Ok(request) = ::adblock::request::Request::new(url, source_url, request_type, "get")
+        else {
+            return Verdict::Allow;
+        };
+        let result = engine.check_network_request(&request);
+        if let Some((mime, body)) = result.redirect.as_deref().and_then(decode_data_url) {
+            return Verdict::StandIn { mime, body };
+        }
+        if result.should_block() {
+            Verdict::Block
+        } else {
+            Verdict::Allow
         }
     }
 
@@ -326,6 +385,8 @@ pub struct Report {
     pub engine_bytes: u64,
     /// When every enabled list was last checked; 0 when never (FLT-10).
     pub fetched_at: i64,
+    /// Newly converted uBlock Origin resources; `None` when the cached ones are current.
+    pub resources: Option<Vec<u8>>,
 }
 
 /// Bring the cached lists and engine in `dir` up to date for `lists` (ADB-03…ADB-06, FLT-04).
@@ -461,7 +522,71 @@ pub fn refresh(
         rows: rows(&state, lists),
         engine_bytes,
         fetched_at: state.fetched_at,
+        resources: None,
     })
+}
+
+/// [`refresh`], then, after a complete check of the lists or while no copy exists, bring the
+/// uBlock Origin copy up to date (FLT-15). A failure there keeps the last copy; blocking goes
+/// on without new stand-ins or scriptlets.
+pub fn refresh_all(
+    dir: &Path,
+    downloader: &dyn Downloader,
+    now_ms: i64,
+    lists: &[FilterList],
+    fetch: Fetch,
+    rebuild: bool,
+) -> Result<Report, String> {
+    let full = match fetch {
+        Fetch::All => true,
+        Fetch::Due => store::load_json::<ListsState>(&dir.join(STATE_FILE), 0)
+            .value
+            .needs_fetch(now_ms),
+        Fetch::MissingOnly => false,
+    };
+    let mut report = refresh(dir, downloader, now_ms, lists, fetch, rebuild)?;
+    // A complete check of the lists succeeded just now.
+    let checked = full && report.fetched_at == now_ms;
+    let missing = fetch != Fetch::MissingOnly && crate::ubo::current_copy(dir).is_none();
+    if checked || missing {
+        match refresh_ubo(dir, downloader) {
+            Ok(resources) => report.resources = resources,
+            Err(e) => tracing::warn!("uBlock Origin resources: {e}"),
+        }
+    }
+    Ok(report)
+}
+
+/// Bring the uBlock Origin copy to the newest release and convert it when it changed or was
+/// never converted. Returns the new resources file, when one was written (FLT-15).
+fn refresh_ubo(dir: &Path, downloader: &dyn Downloader) -> Result<Option<Vec<u8>>, String> {
+    let current = crate::ubo::current_copy(dir);
+    let listed = match downloader.fetch(crate::ubo::VERSIONS_URL, None, MAX_LIST_BYTES) {
+        Ok(Fetched::Body { bytes, .. }) => {
+            crate::ubo::newest_release(&String::from_utf8_lossy(&bytes))
+        }
+        Ok(Fetched::NotModified) => None,
+        Err(e) => return Err(format!("release list: {e}")),
+    };
+    let copy = match (listed, &current) {
+        (Some(tag), Some((have, path))) if *have == tag => path.clone(),
+        (Some(tag), _) => crate::ubo::fetch_copy(dir, downloader, &tag)?,
+        (None, Some((_, path))) => path.clone(),
+        (None, None) => return Err("no release tag listed".into()),
+    };
+    let fresh = current.as_ref().is_none_or(|(_, p)| *p != copy);
+    if !fresh && dir.join(RESOURCES_FILE).exists() {
+        return Ok(None);
+    }
+    let resources = crate::ubo::convert(&copy);
+    let json = serde_json::to_vec(&resources).map_err(|e| e.to_string())?;
+    store::atomic_write(&dir.join(RESOURCES_FILE), &json).map_err(|e| e.to_string())?;
+    Ok(Some(json))
+}
+
+/// The converted resources saved by the last refresh (FLT-15, FLT-16).
+pub fn cached_resources(dir: &Path) -> Option<Vec<u8>> {
+    std::fs::read(dir.join(RESOURCES_FILE)).ok()
 }
 
 /// The row's message for a failed download (FLT-08).
@@ -1171,6 +1296,155 @@ mod tests {
         assert_eq!(asked, expected);
     }
 
+    /// The lists, uBlock Origin's release list and its CDN, in one downloader.
+    struct Everything {
+        lists: Lists,
+        cdn: crate::ubo::tests::Cdn,
+        versions: RefCell<Result<String, NetError>>,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl Everything {
+        fn new(tag: &str) -> Self {
+            Self {
+                lists: Lists::new(vec![
+                    (
+                        DEFAULTS[0].0,
+                        body("||ads.example^$script,redirect=noop.js\n", "e1"),
+                    ),
+                    (DEFAULTS[1].0, body("||t.example^\n", "p1")),
+                ]),
+                cdn: crate::ubo::tests::Cdn::new(tag),
+                versions: RefCell::new(Ok(format!(
+                    r#"{{"versions":[{{"version":"{tag}b1"}},{{"version":"{tag}"}}]}}"#
+                ))),
+                asked: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Downloader for Everything {
+        fn fetch(&self, url: &str, etag: Option<&str>, max: u64) -> Result<Fetched, NetError> {
+            self.asked.borrow_mut().push(url.to_owned());
+            if url == crate::ubo::VERSIONS_URL {
+                return self.versions.borrow().clone().map(|v| Fetched::Body {
+                    bytes: v.into_bytes(),
+                    etag: None,
+                });
+            }
+            if url.starts_with(crate::ubo::CDN) {
+                return self.cdn.fetch(url, etag, max);
+            }
+            self.lists.fetch(url, etag, max)
+        }
+    }
+
+    #[test]
+    fn flt_15_a_full_check_fetches_the_newest_copy_once_and_keeps_it_when_that_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tag = crate::ubo::tests::TAG;
+        let all = Everything::new(tag);
+        let report = refresh_all(dir.path(), &all, 1, &two(), Fetch::Due, false).expect("first");
+        let json = report.resources.expect("converted");
+        assert_eq!(cached_resources(dir.path()).as_ref(), Some(&json));
+        assert_eq!(
+            crate::ubo::current_copy(dir.path())
+                .map(|(t, _)| t)
+                .as_deref(),
+            Some(tag)
+        );
+        // The next weekly check finds the same tag: one request for uBlock Origin, no files.
+        let again = Everything::new(tag);
+        *again.lists.responses.borrow_mut() = BTreeMap::from([
+            (DEFAULTS[0].0.to_owned(), Ok(Fetched::NotModified)),
+            (DEFAULTS[1].0.to_owned(), Ok(Fetched::NotModified)),
+        ]);
+        let report =
+            refresh_all(dir.path(), &again, 8 * DAY, &two(), Fetch::Due, false).expect("same");
+        assert_eq!(report.resources, None);
+        let ubo: Vec<String> = again
+            .asked
+            .borrow()
+            .iter()
+            .filter(|u| !u.starts_with("https://easylist.to/"))
+            .cloned()
+            .collect();
+        assert_eq!(ubo, vec![crate::ubo::VERSIONS_URL.to_owned()]);
+        // The release list failing keeps the copy and the lists still apply.
+        let down = Everything::new(tag);
+        *down.versions.borrow_mut() = Err(NetError::Status(503));
+        let report =
+            refresh_all(dir.path(), &down, 16 * DAY, &two(), Fetch::All, false).expect("down");
+        assert_eq!(report.resources, None);
+        assert_eq!(cached_resources(dir.path()), Some(json));
+        // Adding a list fetches nothing from uBlock Origin.
+        let add = Everything::new("1.99.0");
+        refresh_all(
+            dir.path(),
+            &add,
+            16 * DAY,
+            &two(),
+            Fetch::MissingOnly,
+            false,
+        )
+        .expect("add");
+        assert!(add.asked.borrow().iter().all(|u| !u.contains("uBlock")));
+    }
+
+    #[test]
+    fn flt_16_a_redirect_rule_with_a_stand_in_answers_with_it_and_others_still_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let copy =
+            crate::ubo::fetch_copy(dir.path(), &crate::ubo::tests::Cdn::new("1.78.2"), "1.78.2")
+                .expect("copy");
+        let json = serde_json::to_vec(&crate::ubo::convert(&copy)).expect("json");
+        let mut blocker = AdBlocker::from_rules(
+            "||ads.example^$script,redirect=googlesyndication_adsbygoogle.js\n||gone.example^$script,redirect=missing.js\n||t.example^\n",
+        );
+        let page = Source::Document(PAGE);
+        assert_eq!(
+            blocker.check("https://ads.example/adsbygoogle.js", page.clone(), "script"),
+            Verdict::Block,
+            "no copy: blocked"
+        );
+        blocker.set_resources(&json).expect("resources");
+        let Verdict::StandIn { mime, body } =
+            blocker.check("https://ads.example/adsbygoogle.js", page.clone(), "script")
+        else {
+            panic!("no stand-in");
+        };
+        assert_eq!(mime, "application/javascript");
+        assert_eq!(body, b"window.adsbygoogle = { loaded: true, push() {} };\n");
+        assert_eq!(
+            blocker.check("https://t.example/x.js", page.clone(), "script"),
+            Verdict::Block
+        );
+        assert_eq!(
+            blocker.check("https://news.example/app.js", page.clone(), "script"),
+            Verdict::Allow
+        );
+        // Resources outlive an engine reload.
+        let rebuilt = build(&[(
+            "||ads.example^$script,redirect=noopjs\n".to_owned(),
+            Format::Adblock,
+        )])
+        .serialize();
+        blocker.load(&rebuilt).expect("load");
+        assert!(
+            matches!(
+                blocker.check("https://ads.example/a.js", page.clone(), "script"),
+                Verdict::StandIn { .. }
+            ),
+            "the alias noopjs names noop.js"
+        );
+        // A paused host is not touched.
+        blocker.set_paused(&BTreeSet::from(["news.example".to_owned()]));
+        assert_eq!(
+            blocker.check("https://ads.example/a.js", page, "script"),
+            Verdict::Allow
+        );
+    }
+
     #[test]
     fn flt_01_each_list_has_its_own_hashed_cache_file() {
         let a = list_file("https://lists.example/a.txt");
@@ -1250,6 +1524,7 @@ mod controller_tests {
             rows: vec![],
             engine_bytes: 0,
             fetched_at: 1,
+            resources: None,
         }));
         browser.handle(AppEvent::Job(job), &mut rig.ports());
         assert!(browser.blocker().borrow().is_loaded());

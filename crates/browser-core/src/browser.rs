@@ -319,6 +319,9 @@ impl Browser {
                 self.filters.running = false;
                 match result {
                     Ok(report) => {
+                        if let Some(json) = &report.resources {
+                            self.use_resources(json);
+                        }
                         if let Some(bytes) = report.engine {
                             match self.blocker.borrow_mut().load(&bytes) {
                                 Ok(()) => {
@@ -947,6 +950,14 @@ impl Browser {
 
     /// Load the cached filter engine and start the background refresh it needs (ADB-03,
     /// ADB-04, ADB-05). `due` says whether the lists should be downloaded.
+    /// Use the uBlock Origin resources saved by the last refresh, so stand-ins work from the
+    /// first page after a restart (FLT-15, FLT-16). Call before `start_adblock`.
+    pub fn use_resources(&mut self, json: &[u8]) {
+        if let Err(e) = self.blocker.borrow_mut().set_resources(json) {
+            tracing::warn!("the saved uBlock Origin resources failed to load: {e}");
+        }
+    }
+
     pub fn start_adblock(&mut self, cached: Option<Vec<u8>>, due: bool, out: &mut Ports<'_>) {
         let loaded = match cached {
             Some(bytes) => match self.blocker.borrow_mut().load(&bytes) {
@@ -2247,6 +2258,7 @@ mod tests {
             engine: Some(engine),
             rows,
             fetched_at: 1,
+            resources: None,
         }))
     }
 
@@ -2297,6 +2309,7 @@ mod tests {
             rows: vec![row],
             engine_bytes: 3_250_000,
             fetched_at: 1,
+            resources: None,
         }));
         b.handle(AppEvent::Job(done), &mut rig.ports());
         let reply = last_reply(&rig, view);
@@ -2605,5 +2618,42 @@ mod tests {
         rig.shell.status = "Installing x…".into();
         b.handle(AppEvent::Job(filter_report(&[], vec![])), &mut rig.ports());
         assert_eq!(rig.shell.status, "Installing x…");
+    }
+
+    #[test]
+    fn flt_16_resources_from_a_refresh_or_the_last_start_give_stand_ins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tag = crate::ubo::tests::TAG;
+        let copy = crate::ubo::fetch_copy(dir.path(), &crate::ubo::tests::Cdn::new(tag), tag)
+            .expect("copy");
+        let json = serde_json::to_vec(&crate::ubo::convert(&copy)).expect("json");
+        let rules = "||ads.example^$script,redirect=googlesyndication_adsbygoogle.js\n";
+        let engine = crate::adblock::build(&[(rules.to_owned(), crate::filters::Format::Adblock)])
+            .serialize();
+        let page = crate::adblock::Source::Document("https://news.example/");
+        let url = "https://ads.example/adsbygoogle.js";
+        // From the last start: saved resources, then the cached engine.
+        let (mut b, mut rig) = started();
+        b.use_resources(&json);
+        b.start_adblock(Some(engine.clone()), false, &mut rig.ports());
+        assert!(matches!(
+            b.blocker().borrow().check(url, page.clone(), "script"),
+            crate::adblock::Verdict::StandIn { .. }
+        ));
+        // From a refresh: the job carries them with the engine.
+        let (mut b, mut rig) = started();
+        b.start_adblock(None, true, &mut rig.ports());
+        let done = JobResult::FilterEngine(Ok(crate::adblock::Report {
+            engine: Some(engine),
+            rows: vec![],
+            engine_bytes: 1,
+            fetched_at: 1,
+            resources: Some(json),
+        }));
+        b.handle(AppEvent::Job(done), &mut rig.ports());
+        assert!(matches!(
+            b.blocker().borrow().check(url, page, "script"),
+            crate::adblock::Verdict::StandIn { .. }
+        ));
     }
 }

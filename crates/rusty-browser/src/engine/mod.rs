@@ -334,6 +334,7 @@ impl WebEngine {
             | COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SERVICE_WORKER;
         let blocker = Rc::clone(&self.blocker);
         let navigating = Rc::clone(&self.navigating);
+        let environment = self.environment.clone();
         let mut token = 0i64;
         // SAFETY: the handler is a COM object the web view keeps alive and calls on this UI
         // thread; every out-pointer is valid for its call.
@@ -374,11 +375,30 @@ impl WebEngine {
                     } else {
                         Source::Worker
                     };
-                    let block = blocker.try_borrow().is_ok_and(|b| {
-                        b.should_block(&url, from, adblock::request_type(context.0, top))
+                    let verdict = blocker.try_borrow().map_or(adblock::Verdict::Allow, |b| {
+                        b.check(&url, from, adblock::request_type(context.0, top))
                     });
-                    if block {
-                        request.SetUri(&HSTRING::from(adblock::BLOCKED_URI))?;
+                    match verdict {
+                        adblock::Verdict::Allow => {}
+                        adblock::Verdict::Block => {
+                            request.SetUri(&HSTRING::from(adblock::BLOCKED_URI))?;
+                        }
+                        // The stand-in answers in place of the server, which is never asked
+                        // (FLT-16).
+                        adblock::Verdict::StandIn { mime, body } => {
+                            let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(&body))
+                                .ok_or_else(|| windows_core::Error::from(E_POINTER))?;
+                            let headers = HSTRING::from(format!(
+                                "Content-Type: {mime}\r\nAccess-Control-Allow-Origin: *"
+                            ));
+                            let response = environment.CreateWebResourceResponse(
+                                &stream,
+                                200,
+                                w!("OK"),
+                                &headers,
+                            )?;
+                            args.SetResponse(&response)?;
+                        }
                     }
                     Ok(())
                 })),
