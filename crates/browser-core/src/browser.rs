@@ -2,6 +2,10 @@
 
 use std::collections::BTreeSet;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::adblock::{self, AdBlocker};
 use crate::bookmarks::{self, Bookmarks};
 use crate::extensions::{Extensions, Next, Opens, ProfileExtension};
 use crate::history::History;
@@ -84,6 +88,8 @@ pub enum Action {
     ToggleBookmark,
     /// The Extensions toolbar button (EXT-01, EXTP-01).
     OpenExtensionsMenu,
+    /// The shield button: pause or resume ad blocking on this host (ADB-08, ADB-09).
+    ToggleShield,
 }
 
 /// A worker or engine-profile operation finished.
@@ -106,6 +112,8 @@ pub enum JobResult {
         id: String,
         result: Result<(), String>,
     },
+    /// A filter-list refresh finished: a new engine, no change, or why it failed (ADB-03…ADB-06).
+    FilterEngine(Result<crate::adblock::Refreshed, String>),
 }
 
 /// Extensions menu entries (EXTP-01).
@@ -172,6 +180,8 @@ pub struct Browser {
     extensions: Extensions,
     /// The open extension popup's view (EXTP-02).
     popup: Option<ViewId>,
+    /// Shared with the engine's synchronous request handler; borrowed only for one call.
+    blocker: Rc<RefCell<AdBlocker>>,
 }
 
 impl Browser {
@@ -210,6 +220,7 @@ impl Browser {
     /// Use the settings loaded from disk, before [`Browser::start`].
     pub fn set_settings(&mut self, settings: Settings) {
         self.policy = settings.policy();
+        self.blocker.borrow_mut().set_paused(&settings.paused_hosts);
         self.settings = settings;
         self.dirty.remove(&StoreId::Settings);
     }
@@ -262,6 +273,21 @@ impl Browser {
                     out.profile.add(&id, &dir);
                 }
                 self.send_extensions(out);
+                return;
+            }
+            JobResult::FilterEngine(result) => {
+                match result {
+                    Ok(adblock::Refreshed::Engine(bytes)) => {
+                        if let Err(e) = self.blocker.borrow_mut().load(&bytes) {
+                            tracing::error!("a freshly built filter engine failed to load: {e}");
+                        }
+                    }
+                    Ok(adblock::Refreshed::Unchanged) => {}
+                    Err(e) => tracing::warn!("filter lists: {e}"),
+                }
+                if !self.blocker.borrow().is_loaded() {
+                    out.shell.set_status(adblock::UNAVAILABLE);
+                }
                 return;
             }
             JobResult::Removed { id, result } => {
@@ -538,6 +564,7 @@ impl Browser {
             }
             Action::ToggleBookmark => self.toggle_bookmark(out),
             Action::OpenExtensionsMenu => self.extensions_menu(out),
+            Action::ToggleShield => self.toggle_shield(out),
             Action::OpenPage(page) => {
                 self.open_tab(Some(self.tabs.active_index()), &page.serve_url(), out);
             }
@@ -714,6 +741,51 @@ impl Browser {
             .active()
             .is_some_and(|t| self.bookmarks.contains(&t.url));
         out.shell.set_star(bookmarked);
+        // The shield follows the active page too (ADB-08, ADB-09).
+        let host = self.tabs.active().and_then(|t| adblock::host_of(&t.url));
+        out.shell
+            .set_shield(host.map(|h| !self.settings.paused_hosts.contains(&h)));
+    }
+
+    /// The ad blocker the engine's request handler consults (ADB-01).
+    pub fn blocker(&self) -> Rc<RefCell<AdBlocker>> {
+        Rc::clone(&self.blocker)
+    }
+
+    /// Load the cached filter engine and start the background refresh it needs (ADB-03,
+    /// ADB-04, ADB-05). `due` says whether the lists should be downloaded.
+    pub fn start_adblock(&mut self, cached: Option<Vec<u8>>, due: bool, out: &mut Ports<'_>) {
+        let loaded = match cached {
+            Some(bytes) => match self.blocker.borrow_mut().load(&bytes) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("the cached filter engine failed to load: {e}");
+                    false
+                }
+            },
+            None => false,
+        };
+        if due || !loaded {
+            out.jobs.filter_lists(due, !loaded);
+        }
+    }
+
+    /// Pause or resume blocking on the active page's host, then reload it (ADB-08, ADB-09,
+    /// ADB-10).
+    fn toggle_shield(&mut self, out: &mut Ports<'_>) {
+        let Some(host) = self.tabs.active().and_then(|t| adblock::host_of(&t.url)) else {
+            return;
+        };
+        if !self.settings.paused_hosts.remove(&host) {
+            self.settings.paused_hosts.insert(host);
+        }
+        self.blocker
+            .borrow_mut()
+            .set_paused(&self.settings.paused_hosts);
+        self.dirty.insert(StoreId::Settings);
+        self.flush(out);
+        self.show_star(out);
+        self.with_active_view(out, |out, v| out.engine.reload(v));
     }
 
     fn engine_event(&mut self, view: ViewId, event: EngineEvent, out: &mut Ports<'_>) {
@@ -766,10 +838,15 @@ impl Browser {
                 if let Some(tab) = self.tabs.by_view_mut(view) {
                     tab.loading = matches!(event, EngineEvent::LoadStarted);
                     // HIST-01, HIST-02; failed loads and non-web pages are skipped (HIST-07).
-                    if event == (EngineEvent::LoadFinished { ok: true })
-                        && self.history.record(&tab.url, &tab.title, at)
-                    {
-                        self.dirty.insert(StoreId::History);
+                    if event == (EngineEvent::LoadFinished { ok: true }) {
+                        if self.history.record(&tab.url, &tab.title, at) {
+                            self.dirty.insert(StoreId::History);
+                        }
+                        // Hide the page's ad elements (ADB-02).
+                        let css = self.blocker.borrow().cosmetic_css(&tab.url);
+                        if let Some(css) = css {
+                            out.engine.eval(view, &adblock::inject_script(&css));
+                        }
                     }
                 }
             }

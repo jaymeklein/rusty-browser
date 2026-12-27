@@ -3,6 +3,7 @@
 //! Everything that decides what the user sees lives here, behind the [`ports`] traits, so it can
 //! be tested without a window or a web engine.
 
+pub mod adblock;
 pub mod bookmarks;
 pub mod browser;
 pub mod extensions;

@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 14] = [
+        let scenarios: [Scenario; 15] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -93,14 +93,24 @@ mod windows_only {
                 extm_03,
             ),
             (
+                "ADB-01 ADB-02 blocked requests fail as network errors without reaching the server, and the hide stylesheet hides",
+                adb_01,
+            ),
+            (
                 "EXT-08 EXT-11 EXT-12 EXT-14 a verified package loads with its store ID, runs in open tabs, updates in place, and a broken folder is refused",
                 ext_08,
             ),
         ];
-        let online: &[Scenario] = &[(
-            "EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID",
-            c2_online,
-        )];
+        let online: &[Scenario] = &[
+            (
+                "ADB-01 ADB-02 ADB-03 superadblocktest.com scores higher with EasyList and EasyPrivacy than without",
+                adb_online,
+            ),
+            (
+                "EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID",
+                c2_online,
+            ),
+        ];
         let wants_online = std::env::args().any(|a| a == "--online");
         let extra = if wants_online { online } else { &[] };
         let mut failed = 0;
@@ -588,8 +598,16 @@ mod windows_only {
     struct Offline(Vec<u8>);
 
     impl browser_core::install::Downloader for Offline {
-        fn get(&self, _: &str, _: u64) -> Result<Vec<u8>, browser_core::install::NetError> {
-            Ok(self.0.clone())
+        fn fetch(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: u64,
+        ) -> Result<browser_core::install::Fetched, browser_core::install::NetError> {
+            Ok(browser_core::install::Fetched::Body {
+                bytes: self.0.clone(),
+                etag: None,
+            })
         }
     }
 
@@ -939,5 +957,140 @@ mod windows_only {
             }
         }
         std::thread::sleep(Duration::from_millis(10));
+    }
+
+    /// The paths a local server was asked for.
+    type Hits = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A local server that answers `/` with `page` and every other path with a small script,
+    /// counting the requests for each path.
+    fn serve_counting(
+        page: &'static str,
+    ) -> Result<(String, Hits), String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                if let Ok(mut hits) = seen.lock() {
+                    hits.push(path.clone());
+                }
+                let (kind, body) = if path == "/" {
+                    ("text/html", page)
+                } else {
+                    ("text/javascript", "window.loaded = true;")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Ok((format!("http://localhost:{port}"), hits))
+    }
+
+    fn adb_01() -> Outcome {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let rules = "/ads/blocked.js\nlocalhost##.ad-banner\n";
+        let blocker = Rc::new(RefCell::new(browser_core::adblock::AdBlocker::from_rules(
+            rules,
+        )));
+        engine.set_blocker(Rc::clone(&blocker));
+        let page = r#"<!doctype html><title>ads</title><div class="ad-banner">AD</div><div id="content">news</div>
+<script src="/ads/blocked.js"></script><script src="/app.js"></script>"#;
+        let (base, hits) = serve_counting(page)?;
+        let view = ViewId(1);
+        let url = format!("{base}/");
+        engine.create(view, ViewKind::Tab, &url);
+        wait_for(&rx, view, "load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+        engine.eval(view, "fetch('/ads/blocked.js').then(r => r.status + ':' + r.statusText, e => 'error:' + e).then(s => window.ipc.postMessage(s + '|' + (window.loaded === true)))");
+        let (_, status) = wait_ipc(&rx, view, "the blocked fetch")?;
+        expect(status, "error:TypeError: Failed to fetch|true")?;
+        let asked = hits.lock().map_err(|e| e.to_string())?.clone();
+        if asked.iter().any(|p| p.starts_with("/ads/")) || !asked.iter().any(|p| p == "/app.js") {
+            return Err(format!("the server saw {asked:?}"));
+        }
+        // ADB-02: the controller's stylesheet hides the host's ad elements.
+        let css = blocker
+            .borrow()
+            .cosmetic_css(&url)
+            .ok_or("no stylesheet for localhost")?;
+        engine.eval(view, &browser_core::adblock::inject_script(&css));
+        engine.eval(view, "window.ipc.postMessage(getComputedStyle(document.querySelector('.ad-banner')).display + '|' + getComputedStyle(document.getElementById('content')).display)");
+        let (_, shown) = wait_ipc(&rx, view, "the hidden banner")?;
+        expect(shown, "none|block")
+    }
+
+    /// Load superadblocktest.com and return its final percentage text.
+    fn score(engine: &mut WebEngine, rx: &Receiver<Msg>, view: ViewId) -> Result<String, String> {
+        engine.create(view, ViewKind::Tab, "https://superadblocktest.com/");
+        wait_for(rx, view, "load", |e| {
+            matches!(e, EngineEvent::LoadFinished { .. })
+        })?;
+        // The page runs its checks when its start button is pressed.
+        engine.eval(view, "document.getElementById('retest').click()");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < deadline {
+            engine.eval(view, "window.ipc.postMessage('score|' + document.getElementById('scoreState').textContent.trim() + '|' + document.getElementById('percentage').textContent.trim())");
+            let (_, reply) = wait_ipc(rx, view, "the score")?;
+            let parts: Vec<&str> = reply.split('|').collect();
+            if parts.len() == 3
+                && parts[1].to_lowercase().contains("complete")
+                && !parts[2].is_empty()
+            {
+                println!("    {}: {}", parts[1], parts[2]);
+                return Ok(parts[2].to_owned());
+            }
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                pump_once();
+            }
+        }
+        Err("the test page never finished".into())
+    }
+
+    fn adb_online() -> Outcome {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let percent = |s: &str| {
+            s.trim_end_matches('%')
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| format!("{s:?}: {e}"))
+        };
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut plain, rx) = engine_with_events(&dir.path().join("plain"))?;
+        let without = percent(&score(&mut plain, &rx, ViewId(1))?)?;
+        drop(plain);
+        let downloader = rusty_browser::net::UreqDownloader::default();
+        let lists = dir.path().join("adblock");
+        let built = browser_core::adblock::refresh(&lists, &downloader, 1, true, false)?;
+        let browser_core::adblock::Refreshed::Engine(bytes) = built else {
+            return Err("no engine built".into());
+        };
+        let mut blocker = browser_core::adblock::AdBlocker::default();
+        blocker.load(&bytes)?;
+        let (mut engine, rx) = engine_with_events(&dir.path().join("blocking"))?;
+        engine.set_blocker(Rc::new(RefCell::new(blocker)));
+        let with = percent(&score(&mut engine, &rx, ViewId(1))?)?;
+        println!("    without the blocker {without}%, with EasyList + EasyPrivacy {with}%");
+        if with > without {
+            Ok(())
+        } else {
+            Err(format!("{with}% is not above {without}%"))
+        }
     }
 }

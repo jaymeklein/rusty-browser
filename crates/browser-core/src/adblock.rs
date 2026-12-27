@@ -1,0 +1,817 @@
+//! The ad blocker: Brave's adblock-rust engine over EasyList and EasyPrivacy (ADB-01…ADB-10).
+//!
+//! [`AdBlocker`] answers the engine's synchronous request checks and gives the hide stylesheet
+//! for a page. [`refresh`] runs on a worker: it downloads the lists, builds the engine, and
+//! returns it serialized, because the engine itself cannot cross threads.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::install::{Downloader, Fetched, NetError};
+use crate::store;
+
+/// The lists, in the order they are fetched (ADB-03).
+pub const LISTS: [(&str, &str); 2] = [
+    ("https://easylist.to/easylist/easylist.txt", "easylist.txt"),
+    (
+        "https://easylist.to/easylist/easyprivacy.txt",
+        "easyprivacy.txt",
+    ),
+];
+
+/// Largest filter list downloaded (ADB-06).
+pub const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How old the lists may get before they are fetched again (ADB-04).
+pub const REFRESH_AFTER_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Shown when no engine could be built or loaded (ADB-06).
+pub const UNAVAILABLE: &str = "Ad blocker: filter lists unavailable";
+
+pub const STATE_FILE: &str = "lists.json";
+pub const ENGINE_FILE: &str = "engine.dat";
+
+/// The engine format written by this build; a cached engine from another version is rebuilt
+/// from the stored lists (ADB-05).
+pub const ENGINE_VERSION: &str = concat!("adblock-0.14.0+", env!("CARGO_PKG_VERSION"));
+
+/// Where a blocked request is sent instead: an address that cannot be connected, so it fails
+/// as a network error without reaching any server (ADB-01, spec Q21).
+pub const BLOCKED_URI: &str = "http://0.0.0.0/";
+
+/// `lists.json`: when the lists were fetched and the ETag of each (ADB-04).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListsState {
+    /// Unix milliseconds of the last successful fetch; 0 when never fetched.
+    pub fetched_at: i64,
+    pub engine_version: String,
+    pub etags: BTreeMap<String, String>,
+}
+
+impl ListsState {
+    /// Whether the lists should be downloaded now (ADB-03, ADB-04).
+    pub fn needs_fetch(&self, now_ms: i64) -> bool {
+        self.fetched_at == 0 || now_ms - self.fetched_at > REFRESH_AFTER_MS
+    }
+}
+
+/// WebView2's resource contexts, by their numeric value, as adblock request types
+/// (`COREWEBVIEW2_WEB_RESOURCE_CONTEXT`; design: adblock.rs).
+pub fn request_type(context: i32, top_frame: bool) -> &'static str {
+    match context {
+        1 if top_frame => "main_frame",
+        1 => "sub_frame",
+        2 => "stylesheet",
+        3 => "image",
+        4 => "media",
+        5 => "font",
+        6 => "script",
+        7 | 8 | 10 => "xmlhttprequest",
+        11 => "websocket",
+        14 => "ping",
+        15 => "csp_report",
+        _ => "other",
+    }
+}
+
+/// The page or worker a request is made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source<'a> {
+    /// A document: the top-level URL of the view making it.
+    Document(&'a str),
+    /// A service or shared worker: WebView2 names no initiator, so the request's own origin
+    /// stands in (design R6).
+    Worker,
+}
+
+#[derive(Default)]
+pub struct AdBlocker {
+    engine: Option<::adblock::Engine>,
+    paused: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for AdBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdBlocker")
+            .field("loaded", &self.engine.is_some())
+            .field("paused", &self.paused)
+            .finish()
+    }
+}
+
+impl AdBlocker {
+    /// An engine straight from filter text, for tests.
+    pub fn from_rules(rules: &str) -> Self {
+        Self {
+            engine: Some(build(&[rules.to_owned()])),
+            paused: BTreeSet::new(),
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.engine.is_some()
+    }
+
+    /// Load a serialized engine (ADB-05). On failure the current engine is kept.
+    pub fn load(&mut self, serialized: &[u8]) -> Result<(), String> {
+        let mut engine = ::adblock::Engine::default();
+        engine
+            .deserialize(serialized)
+            .map_err(|e| format!("{e:?}"))?;
+        self.engine = Some(engine);
+        Ok(())
+    }
+
+    pub fn set_paused(&mut self, hosts: &BTreeSet<String>) {
+        self.paused = hosts.clone();
+    }
+
+    fn paused_for(&self, page: &str) -> bool {
+        host_of(page).is_some_and(|h| self.paused.contains(&h))
+    }
+
+    /// Whether to fail this request instead of sending it (ADB-01). Only http and
+    /// https are checked; nothing is blocked while no engine is loaded (ADB-07) or on a paused
+    /// host (ADB-08).
+    pub fn should_block(&self, url: &str, source: Source<'_>, request_type: &str) -> bool {
+        let Some(engine) = &self.engine else {
+            return false;
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return false;
+        }
+        let origin;
+        let source_url = match source {
+            Source::Document(page) => page,
+            Source::Worker => {
+                origin = url::Url::parse(url)
+                    .map(|u| u.origin().ascii_serialization())
+                    .unwrap_or_default();
+                &origin
+            }
+        };
+        if self.paused_for(source_url) {
+            return false;
+        }
+        match ::adblock::request::Request::new(url, source_url, request_type, "get") {
+            Ok(request) => engine.check_network_request(&request).should_block(),
+            Err(_) => false,
+        }
+    }
+
+    /// The stylesheet hiding this page's hostname-specific ad elements (ADB-02), or `None`
+    /// when there is nothing to hide or the host is paused.
+    pub fn cosmetic_css(&self, page: &str) -> Option<String> {
+        let engine = self.engine.as_ref()?;
+        if !(page.starts_with("http://") || page.starts_with("https://")) || self.paused_for(page) {
+            return None;
+        }
+        let resources = engine.url_cosmetic_resources(page);
+        let mut selectors: Vec<&str> = resources
+            .hide_selectors
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !resources.exceptions.contains(*s))
+            .collect();
+        if selectors.is_empty() {
+            return None;
+        }
+        selectors.sort_unstable();
+        Some(format!(
+            "{} {{ display: none !important; }}",
+            selectors.join(",\n")
+        ))
+    }
+}
+
+/// The script that adds `css` to the current document, once (ADB-02).
+pub fn inject_script(css: &str) -> String {
+    let literal = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        "(() => {{ if (document.getElementById('rusty-adblock')) return; const s = document.createElement('style'); s.id = 'rusty-adblock'; s.textContent = {literal}; (document.head || document.documentElement).append(s); }})();"
+    )
+}
+
+/// The lowercase host of a web page URL; internal pages have none.
+pub fn host_of(page: &str) -> Option<String> {
+    if crate::internal::is_internal(page) {
+        return None;
+    }
+    let url = url::Url::parse(page).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.host_str().map(str::to_ascii_lowercase)
+}
+
+fn build(texts: &[String]) -> ::adblock::Engine {
+    let mut set = ::adblock::lists::FilterSet::new(false);
+    for text in texts {
+        set.add_filter_list(text.clone(), ::adblock::lists::ParseOptions::default());
+    }
+    ::adblock::Engine::new_with_filter_set(set)
+}
+
+/// What a refresh produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refreshed {
+    /// A new engine, serialized; it has been saved to disk.
+    Engine(Vec<u8>),
+    /// The lists had not changed and the cached engine is current.
+    Unchanged,
+}
+
+/// Bring the cached lists and engine in `dir` up to date (ADB-03, ADB-04, ADB-05, ADB-06).
+///
+/// With `fetch`, each list is downloaded with its stored ETag; a 304 keeps the stored text. The
+/// engine is rebuilt from the stored text when any list changed, when it is missing or from
+/// another version, or when `rebuild` is set (the cached one failed to load). A failed
+/// download leaves the cache as it was.
+pub fn refresh(
+    dir: &Path,
+    downloader: &dyn Downloader,
+    now_ms: i64,
+    fetch: bool,
+    rebuild: bool,
+) -> Result<Refreshed, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
+    let mut changed = false;
+    if fetch {
+        let mut fetched = Vec::new();
+        for (url, file) in LISTS {
+            let have_text = dir.join(file).exists();
+            let etag = state
+                .etags
+                .get(url)
+                .filter(|_| have_text)
+                .map(String::as_str);
+            match downloader.fetch(url, etag, MAX_LIST_BYTES) {
+                Ok(Fetched::NotModified) => {}
+                Ok(Fetched::Body { bytes, etag }) => fetched.push((url, file, bytes, etag)),
+                Err(e) => return Err(describe(url, &e)),
+            }
+        }
+        // Every list arrived: only now is the cache changed.
+        for (url, file, bytes, etag) in fetched {
+            store::atomic_write(&dir.join(file), &bytes).map_err(|e| e.to_string())?;
+            match etag {
+                Some(etag) => state.etags.insert(url.to_owned(), etag),
+                None => state.etags.remove(url),
+            };
+            changed = true;
+        }
+        state.fetched_at = now_ms;
+    }
+    let stale = state.engine_version != ENGINE_VERSION || !dir.join(ENGINE_FILE).exists();
+    let result = if changed || stale || rebuild {
+        let mut texts = Vec::new();
+        for (_, file) in LISTS {
+            let bytes = std::fs::read(dir.join(file)).map_err(|_| UNAVAILABLE.to_owned())?;
+            texts.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        let serialized = build(&texts).serialize();
+        store::atomic_write(&dir.join(ENGINE_FILE), &serialized).map_err(|e| e.to_string())?;
+        state.engine_version = ENGINE_VERSION.to_owned();
+        Refreshed::Engine(serialized)
+    } else {
+        Refreshed::Unchanged
+    };
+    let json = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
+    store::atomic_write(&dir.join(STATE_FILE), &json).map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+fn describe(url: &str, error: &NetError) -> String {
+    let error = match error {
+        NetError::TooLarge { limit_mib } => format!("list larger than {limit_mib} MiB"),
+        other => other.to_string(),
+    };
+    format!("{url}: {error}")
+}
+
+/// The cached engine, when one exists for this build's engine format (ADB-05).
+pub fn cached_engine(dir: &Path) -> Option<Vec<u8>> {
+    let state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
+    if state.engine_version != ENGINE_VERSION {
+        return None;
+    }
+    std::fs::read(dir.join(ENGINE_FILE)).ok()
+}
+
+/// Whether the cached lists are due for a download (ADB-03, ADB-04).
+pub fn due(dir: &Path, now_ms: i64) -> bool {
+    let state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
+    state.needs_fetch(now_ms) || LISTS.iter().any(|(_, f)| !dir.join(f).exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    const PAGE: &str = "https://news.example/article";
+    const RULES: &str = "||ads.example^\n||tracker.example^$third-party\n@@||ads.example/allowed.js\nnews.example##.ad-banner\nnews.example##div#sponsor\nnews.example#@#div#sponsor\n";
+
+    #[test]
+    fn adb_01_blocks_listed_requests_unless_an_exception_matches() {
+        let blocker = AdBlocker::from_rules(RULES);
+        let page = Source::Document(PAGE);
+        assert!(blocker.should_block("https://ads.example/banner.js", page.clone(), "script"));
+        assert!(blocker.should_block("https://ads.example/pixel.gif", page.clone(), "image"));
+        assert!(!blocker.should_block("https://ads.example/allowed.js", page.clone(), "script"));
+        assert!(!blocker.should_block("https://cdn.example/app.js", page.clone(), "script"));
+        assert!(blocker.should_block("https://tracker.example/t.js", page.clone(), "script"));
+        // A first-party request does not match a $third-party rule.
+        let own = Source::Document("https://tracker.example/");
+        assert!(!blocker.should_block("https://tracker.example/t.js", own, "script"));
+        assert!(!blocker.should_block("data:text/plain,ads.example", page, "other"));
+        assert_eq!(BLOCKED_URI, "http://0.0.0.0/");
+        // The stand-in address is never itself blocked or re-checked as a web page.
+        assert!(!blocker.should_block(BLOCKED_URI, Source::Document(PAGE), "script"));
+    }
+
+    #[test]
+    fn adb_01_worker_requests_are_checked_against_their_own_origin() {
+        let blocker = AdBlocker::from_rules(RULES);
+        assert!(blocker.should_block(
+            "https://ads.example/sw-fetch",
+            Source::Worker,
+            "xmlhttprequest"
+        ));
+        assert!(!blocker.should_block(
+            "https://tracker.example/x",
+            Source::Worker,
+            "xmlhttprequest"
+        ));
+    }
+
+    #[test]
+    fn adb_01_webview2_contexts_map_to_request_types() {
+        let cases = [
+            ((1, true), "main_frame"),
+            ((1, false), "sub_frame"),
+            ((2, false), "stylesheet"),
+            ((3, false), "image"),
+            ((4, false), "media"),
+            ((5, false), "font"),
+            ((6, false), "script"),
+            ((7, false), "xmlhttprequest"),
+            ((8, false), "xmlhttprequest"),
+            ((10, false), "xmlhttprequest"),
+            ((11, false), "websocket"),
+            ((14, false), "ping"),
+            ((15, false), "csp_report"),
+            ((9, false), "other"),
+            ((12, false), "other"),
+            ((13, false), "other"),
+            ((16, false), "other"),
+        ];
+        for ((context, top), want) in cases {
+            assert_eq!(request_type(context, top), want, "{context}");
+        }
+    }
+
+    #[test]
+    fn adb_02_hides_the_hosts_selectors_except_exceptions() {
+        let blocker = AdBlocker::from_rules(RULES);
+        assert_eq!(
+            blocker.cosmetic_css(PAGE).as_deref(),
+            Some(".ad-banner { display: none !important; }")
+        );
+        assert_eq!(blocker.cosmetic_css("https://other.example/"), None);
+        let script = inject_script(".a { display: none !important; }");
+        assert!(
+            script.contains(r#"s.textContent = ".a { display: none !important; }""#),
+            "{script}"
+        );
+        assert!(script.contains("rusty-adblock"));
+    }
+
+    #[test]
+    fn adb_07_nothing_is_blocked_or_hidden_without_an_engine() {
+        let blocker = AdBlocker::default();
+        assert!(!blocker.is_loaded());
+        assert!(!blocker.should_block(
+            "https://ads.example/banner.js",
+            Source::Document(PAGE),
+            "script"
+        ));
+        assert_eq!(blocker.cosmetic_css(PAGE), None);
+    }
+
+    #[test]
+    fn adb_08_a_paused_host_is_neither_blocked_nor_hidden() {
+        let mut blocker = AdBlocker::from_rules(RULES);
+        blocker.set_paused(&BTreeSet::from(["news.example".to_owned()]));
+        assert!(!blocker.should_block(
+            "https://ads.example/banner.js",
+            Source::Document(PAGE),
+            "script"
+        ));
+        assert_eq!(blocker.cosmetic_css(PAGE), None);
+        assert!(blocker.should_block(
+            "https://ads.example/b.js",
+            Source::Document("https://blog.example/"),
+            "script"
+        ));
+        assert_eq!(
+            host_of("https://News.Example:8443/x"),
+            Some("news.example".into())
+        );
+        assert_eq!(host_of("rusty://history"), None);
+        assert_eq!(host_of(&crate::internal::Page::History.serve_url()), None);
+    }
+
+    /// Serves fixed list bodies by URL and records each request's ETag.
+    struct Lists {
+        responses: RefCell<BTreeMap<String, Result<Fetched, NetError>>>,
+        asked: RefCell<Vec<(String, Option<String>, u64)>>,
+    }
+
+    impl Lists {
+        fn new(responses: Vec<(&str, Result<Fetched, NetError>)>) -> Self {
+            Self {
+                responses: RefCell::new(
+                    responses
+                        .into_iter()
+                        .map(|(u, r)| (u.to_owned(), r))
+                        .collect(),
+                ),
+                asked: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Downloader for Lists {
+        fn fetch(&self, url: &str, etag: Option<&str>, max: u64) -> Result<Fetched, NetError> {
+            self.asked
+                .borrow_mut()
+                .push((url.to_owned(), etag.map(str::to_owned), max));
+            self.responses
+                .borrow()
+                .get(url)
+                .cloned()
+                .unwrap_or(Err(NetError::Status(404)))
+        }
+    }
+
+    fn body(text: &str, etag: &str) -> Result<Fetched, NetError> {
+        Ok(Fetched::Body {
+            bytes: text.as_bytes().to_vec(),
+            etag: Some(etag.to_owned()),
+        })
+    }
+
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+
+    #[test]
+    fn adb_03_a_first_start_downloads_both_lists_builds_and_saves_the_engine() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(due(dir.path(), 1_000));
+        let lists = Lists::new(vec![
+            (LISTS[0].0, body("||ads.example^\n", "e1")),
+            (LISTS[1].0, body("||tracker.example^\n", "p1")),
+        ]);
+        let Ok(Refreshed::Engine(bytes)) = refresh(dir.path(), &lists, 1_000, true, false) else {
+            panic!("no engine built");
+        };
+        let asked: Vec<_> = lists
+            .asked
+            .borrow()
+            .iter()
+            .map(|(u, e, m)| (u.clone(), e.clone(), *m))
+            .collect();
+        assert_eq!(
+            asked,
+            vec![
+                (LISTS[0].0.to_owned(), None, 16 * 1024 * 1024),
+                (LISTS[1].0.to_owned(), None, 16 * 1024 * 1024),
+            ]
+        );
+        let mut blocker = AdBlocker::default();
+        blocker.load(&bytes).expect("load");
+        assert!(blocker.should_block(
+            "https://tracker.example/t.js",
+            Source::Document(PAGE),
+            "script"
+        ));
+        assert_eq!(cached_engine(dir.path()), Some(bytes));
+        assert!(!due(dir.path(), 1_000 + DAY));
+    }
+
+    #[test]
+    fn adb_04_after_seven_days_lists_are_fetched_with_their_etag_and_304_keeps_the_engine() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Lists::new(vec![
+            (LISTS[0].0, body("||ads.example^\n", "e1")),
+            (LISTS[1].0, body("||t.example^\n", "p1")),
+        ]);
+        refresh(dir.path(), &first, 1, true, false).expect("first");
+        assert!(!due(dir.path(), 1 + 7 * DAY));
+        assert!(due(dir.path(), 2 + 7 * DAY));
+        let again = Lists::new(vec![
+            (LISTS[0].0, Ok(Fetched::NotModified)),
+            (LISTS[1].0, Ok(Fetched::NotModified)),
+        ]);
+        assert_eq!(
+            refresh(dir.path(), &again, 2 + 7 * DAY, true, false),
+            Ok(Refreshed::Unchanged)
+        );
+        let etags: Vec<_> = again
+            .asked
+            .borrow()
+            .iter()
+            .map(|(_, e, _)| e.clone())
+            .collect();
+        assert_eq!(etags, vec![Some("e1".into()), Some("p1".into())]);
+        assert!(!due(dir.path(), 3 + 7 * DAY), "a 304 counts as fetched");
+        // A 200 for one list rebuilds the engine.
+        let changed = Lists::new(vec![
+            (LISTS[0].0, body("||new-ads.example^\n", "e2")),
+            (LISTS[1].0, Ok(Fetched::NotModified)),
+        ]);
+        let Ok(Refreshed::Engine(bytes)) = refresh(dir.path(), &changed, 20 * DAY, true, false)
+        else {
+            panic!("no rebuild");
+        };
+        let mut blocker = AdBlocker::default();
+        blocker.load(&bytes).expect("load");
+        assert!(blocker.should_block(
+            "https://new-ads.example/x.js",
+            Source::Document(PAGE),
+            "script"
+        ));
+        assert!(
+            blocker.should_block("https://t.example/x.js", Source::Document(PAGE), "script"),
+            "unchanged list kept"
+        );
+    }
+
+    #[test]
+    fn adb_05_a_cached_engine_from_another_version_or_one_that_fails_is_rebuilt_from_stored_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lists = Lists::new(vec![
+            (LISTS[0].0, body("||ads.example^\n", "e1")),
+            (LISTS[1].0, body("", "p1")),
+        ]);
+        refresh(dir.path(), &lists, 1, true, false).expect("first");
+        let offline = Lists::new(vec![]);
+        // A broken engine file: the caller asks for a rebuild; nothing is downloaded.
+        std::fs::write(dir.path().join(ENGINE_FILE), b"garbage").expect("corrupt");
+        let mut blocker = AdBlocker::default();
+        assert!(
+            blocker
+                .load(&cached_engine(dir.path()).expect("cached"))
+                .is_err()
+        );
+        let Ok(Refreshed::Engine(bytes)) = refresh(dir.path(), &offline, 2, false, true) else {
+            panic!("no rebuild");
+        };
+        assert!(offline.asked.borrow().is_empty());
+        blocker.load(&bytes).expect("rebuilt engine loads");
+        // Another build's engine format is not loaded at all.
+        let mut state: ListsState =
+            serde_json::from_slice(&std::fs::read(dir.path().join(STATE_FILE)).expect("state"))
+                .expect("json");
+        state.engine_version = "adblock-0.1.0+0.0.1".into();
+        std::fs::write(
+            dir.path().join(STATE_FILE),
+            serde_json::to_vec(&state).expect("json"),
+        )
+        .expect("write");
+        assert_eq!(cached_engine(dir.path()), None);
+        assert!(matches!(
+            refresh(dir.path(), &offline, 3, false, false),
+            Ok(Refreshed::Engine(_))
+        ));
+    }
+
+    #[test]
+    fn adb_06_a_failed_download_keeps_the_cache_and_retries_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let failing = Lists::new(vec![
+            (LISTS[0].0, body("||ads.example^\n", "e1")),
+            (LISTS[1].0, Err(NetError::TooLarge { limit_mib: 16 })),
+        ]);
+        assert_eq!(
+            refresh(dir.path(), &failing, 1, true, false),
+            Err(format!("{}: list larger than 16 MiB", LISTS[1].0))
+        );
+        assert_eq!(cached_engine(dir.path()), None);
+        assert!(due(dir.path(), 2), "tried again at the next start");
+        assert!(
+            !dir.path().join(LISTS[0].1).exists(),
+            "a half-fetched set changes nothing"
+        );
+        // With a cached engine, a later failure leaves it in place.
+        let good = Lists::new(vec![
+            (LISTS[0].0, body("||ads.example^\n", "e1")),
+            (LISTS[1].0, body("", "p1")),
+        ]);
+        refresh(dir.path(), &good, 3, true, false).expect("good");
+        let cached = cached_engine(dir.path()).expect("cached");
+        let down = Lists::new(vec![]);
+        assert!(refresh(dir.path(), &down, 10 * DAY, true, false).is_err());
+        assert_eq!(cached_engine(dir.path()), Some(cached));
+        assert!(due(dir.path(), 10 * DAY));
+        assert_eq!(UNAVAILABLE, "Ad blocker: filter lists unavailable");
+    }
+}
+
+#[cfg(test)]
+mod controller_tests {
+    use super::*;
+    use crate::fakes::Rig;
+    use crate::{Action, AppEvent, Browser, EngineEvent, JobResult, ViewId};
+
+    const RULES: &str = "||ads.example^\nnews.example##.ad-banner\n";
+
+    fn started() -> (Browser, Rig, ViewId) {
+        let mut rig = Rig::default();
+        let mut browser = Browser::new();
+        browser.start(&mut rig.ports());
+        let view = *rig.engine.views.keys().next().expect("view");
+        (browser, rig, view)
+    }
+
+    fn engine_bytes() -> Vec<u8> {
+        build(&[RULES.to_owned()]).serialize()
+    }
+
+    fn visit(browser: &mut Browser, rig: &mut Rig, view: ViewId, url: &str) {
+        browser.handle(
+            AppEvent::Action(Action::Submit(url.to_owned())),
+            &mut rig.ports(),
+        );
+        browser.handle(
+            AppEvent::Engine(view, EngineEvent::UrlChanged(url.to_owned())),
+            &mut rig.ports(),
+        );
+        browser.handle(
+            AppEvent::Engine(view, EngineEvent::LoadFinished { ok: true }),
+            &mut rig.ports(),
+        );
+    }
+
+    #[test]
+    fn adb_05_a_cached_engine_loads_at_startup_without_a_job() {
+        let (mut browser, mut rig, _) = started();
+        browser.start_adblock(Some(engine_bytes()), false, &mut rig.ports());
+        assert!(browser.blocker().borrow().is_loaded());
+        assert!(rig.jobs.filter_lists.is_empty());
+    }
+
+    #[test]
+    fn adb_05_a_cached_engine_that_fails_to_load_is_rebuilt() {
+        let (mut browser, mut rig, _) = started();
+        browser.start_adblock(Some(b"broken".to_vec()), false, &mut rig.ports());
+        assert_eq!(rig.jobs.filter_lists, vec![(false, true)]);
+    }
+
+    #[test]
+    fn adb_03_adb_04_no_engine_or_due_lists_start_a_background_download() {
+        let (mut browser, mut rig, _) = started();
+        browser.start_adblock(None, true, &mut rig.ports());
+        assert_eq!(rig.jobs.filter_lists, vec![(true, true)]);
+        let (mut browser, mut rig, _) = started();
+        browser.start_adblock(Some(engine_bytes()), true, &mut rig.ports());
+        assert_eq!(
+            rig.jobs.filter_lists,
+            vec![(true, false)],
+            "the cached engine serves meanwhile"
+        );
+        let job = JobResult::FilterEngine(Ok(Refreshed::Engine(engine_bytes())));
+        browser.handle(AppEvent::Job(job), &mut rig.ports());
+        assert!(browser.blocker().borrow().is_loaded());
+    }
+
+    #[test]
+    fn adb_06_a_failed_refresh_says_so_only_when_there_is_no_engine() {
+        let (mut browser, mut rig, _) = started();
+        browser.start_adblock(Some(engine_bytes()), true, &mut rig.ports());
+        browser.handle(
+            AppEvent::Job(JobResult::FilterEngine(Err("offline".into()))),
+            &mut rig.ports(),
+        );
+        assert_eq!(rig.shell.status, "");
+        assert!(
+            browser.blocker().borrow().is_loaded(),
+            "the cached engine stays in use"
+        );
+        let (mut browser, mut rig, _) = started();
+        browser.start_adblock(None, true, &mut rig.ports());
+        browser.handle(
+            AppEvent::Job(JobResult::FilterEngine(Err("offline".into()))),
+            &mut rig.ports(),
+        );
+        assert_eq!(rig.shell.status, "Ad blocker: filter lists unavailable");
+    }
+
+    #[test]
+    fn adb_02_a_completed_load_injects_the_hosts_hide_stylesheet() {
+        let (mut browser, mut rig, view) = started();
+        browser.start_adblock(Some(engine_bytes()), false, &mut rig.ports());
+        visit(&mut browser, &mut rig, view, "https://news.example/a");
+        let script = rig
+            .engine
+            .view(view)
+            .evals
+            .last()
+            .cloned()
+            .expect("injected");
+        assert!(
+            script.contains(".ad-banner { display: none !important; }"),
+            "{script}"
+        );
+        let before = rig.engine.view(view).evals.len();
+        visit(&mut browser, &mut rig, view, "https://other.example/");
+        assert_eq!(
+            rig.engine.view(view).evals.len(),
+            before,
+            "nothing to hide elsewhere"
+        );
+    }
+
+    #[test]
+    fn adb_08_adb_09_the_shield_pauses_and_resumes_the_host_and_reloads() {
+        let (mut browser, mut rig, view) = started();
+        browser.start_adblock(Some(engine_bytes()), false, &mut rig.ports());
+        visit(&mut browser, &mut rig, view, "https://news.example/a");
+        assert_eq!(rig.shell.shield, Some(true));
+        let page = Source::Document("https://news.example/a");
+        assert!(browser.blocker().borrow().should_block(
+            "https://ads.example/x.js",
+            page.clone(),
+            "script"
+        ));
+        let loads = rig.engine.view(view).loads.len();
+        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        assert_eq!(rig.shell.shield, Some(false));
+        assert!(!browser.blocker().borrow().should_block(
+            "https://ads.example/x.js",
+            page.clone(),
+            "script"
+        ));
+        assert_eq!(rig.engine.view(view).loads.len(), loads + 1, "reloaded");
+        let evals = rig.engine.view(view).evals.len();
+        browser.handle(
+            AppEvent::Engine(view, EngineEvent::LoadFinished { ok: true }),
+            &mut rig.ports(),
+        );
+        assert_eq!(
+            rig.engine.view(view).evals.len(),
+            evals,
+            "no hiding while paused"
+        );
+        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        assert_eq!(rig.shell.shield, Some(true));
+        assert!(browser.blocker().borrow().should_block(
+            "https://ads.example/x.js",
+            page,
+            "script"
+        ));
+        assert_eq!(rig.engine.view(view).loads.len(), loads + 2);
+    }
+
+    #[test]
+    fn adb_08_the_shield_is_disabled_on_pages_off_the_web() {
+        let (mut browser, mut rig, _) = started();
+        browser.handle(
+            AppEvent::Action(Action::OpenPage(crate::internal::Page::History)),
+            &mut rig.ports(),
+        );
+        assert_eq!(rig.shell.shield, None);
+        let tabs = rig.engine.views.len();
+        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        assert_eq!(rig.engine.views.len(), tabs);
+    }
+
+    #[test]
+    fn adb_10_paused_hosts_are_saved_and_restored() {
+        let (mut browser, mut rig, view) = started();
+        browser.start_adblock(Some(engine_bytes()), false, &mut rig.ports());
+        visit(&mut browser, &mut rig, view, "https://news.example/a");
+        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        let saved = rig.storage.json(crate::browser::StoreId::Settings.file());
+        assert_eq!(saved["paused_hosts"], serde_json::json!(["news.example"]));
+        // A restart: the settings file is loaded again.
+        let settings: crate::settings::Settings = serde_json::from_value(saved).expect("settings");
+        let (mut next, mut rig2, view2) = started();
+        next.set_settings(settings);
+        next.start_adblock(Some(engine_bytes()), false, &mut rig2.ports());
+        visit(&mut next, &mut rig2, view2, "https://news.example/b");
+        assert_eq!(rig2.shell.shield, Some(false));
+        let page = Source::Document("https://news.example/b");
+        assert!(
+            !next
+                .blocker()
+                .borrow()
+                .should_block("https://ads.example/x.js", page, "script")
+        );
+    }
+}

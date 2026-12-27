@@ -26,7 +26,7 @@ Before S1, one scaffolding commit holds the specs, `scripts/cargo.sh`, `scripts/
   Where: `extensions.rs`, `browser.rs` install flow; `rusty-browser/net.rs`, `engine/` ProfileOps, `win/` extensions menu; `tests/engine.rs` EXT-08 with a locally signed CRX
 - [x] **S8** Manage extensions and open popups - EXTM-01..04, EXTP-01..04
   Where: `pages/extensions.html`; `engine/` popup window and its init script (design R12)
-- [ ] **S9** Native ad blocking with adblock-rust: request blocking, cosmetic CSS, weekly lists, cached engine, per-site shield - ADB-01..10, PRIV-01
+- [x] **S9** Native ad blocking with adblock-rust: request blocking, cosmetic CSS, weekly lists, cached engine, per-site shield - ADB-01..10, PRIV-01
   Where: `adblock.rs`; `engine/` WebResourceRequested (all source kinds), environment arguments (design R3); filter-list job; `win/` shield button
 - [ ] **S10** Signed-in sessions survive restart, and logging - SESS-02, OBS-01
   Where: `tests/engine.rs` cookie scenario across two engine starts on one profile; `rusty-browser/log.rs`

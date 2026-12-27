@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use browser_core::install::{Downloader, NetError};
+use browser_core::install::{Downloader, Fetched, NetError};
 
 /// What the browser sends as its user agent on its own downloads (PRIV-02).
 pub fn user_agent() -> String {
@@ -35,22 +35,36 @@ impl UreqDownloader {
 }
 
 impl Downloader for UreqDownloader {
-    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, NetError> {
-        let mut response = self
-            .agent
-            .get(url)
-            .call()
-            .map_err(|e| net_error(e, max_bytes))?;
+    fn fetch(
+        &self,
+        url: &str,
+        if_none_match: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<Fetched, NetError> {
+        let mut request = self.agent.get(url);
+        if let Some(etag) = if_none_match {
+            request = request.header("If-None-Match", etag);
+        }
+        let mut response = request.call().map_err(|e| net_error(e, max_bytes))?;
         let status = response.status().as_u16();
+        if status == 304 && if_none_match.is_some() {
+            return Ok(Fetched::NotModified);
+        }
         if status != 200 {
             return Err(NetError::Status(status));
         }
-        response
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response
             .body_mut()
             .with_config()
             .limit(max_bytes)
             .read_to_vec()
-            .map_err(|e| net_error(e, max_bytes))
+            .map_err(|e| net_error(e, max_bytes))?;
+        Ok(Fetched::Body { bytes, etag })
     }
 }
 
@@ -123,6 +137,38 @@ mod tests {
                 "{headers:?}"
             );
         }
+    }
+
+    #[test]
+    fn adb_04_sends_the_stored_etag_and_reads_304_and_the_new_etag() {
+        let downloader = UreqDownloader::default();
+        let (url, headers) =
+            serve_once(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_vec());
+        assert_eq!(
+            downloader.fetch(&url, Some("\"v1\""), 1024),
+            Ok(Fetched::NotModified)
+        );
+        let headers = headers.recv().expect("headers");
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case("if-none-match: \"v1\"")),
+            "{headers:?}"
+        );
+        let mut ok = http("200 OK", b"list");
+        let at = ok
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("end of headers");
+        ok.splice(at..at, b"\r\nETag: \"v2\"".iter().copied());
+        let (url, _h) = serve_once(ok);
+        assert_eq!(
+            downloader.fetch(&url, Some("\"v1\""), 1024),
+            Ok(Fetched::Body {
+                bytes: b"list".to_vec(),
+                etag: Some("\"v2\"".into())
+            })
+        );
     }
 
     #[test]

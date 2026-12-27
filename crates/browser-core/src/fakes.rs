@@ -24,6 +24,8 @@ pub struct FakeShell {
     pub star: bool,
     /// The items of the last menu shown.
     pub menu: Vec<MenuItem>,
+    /// The shield: blocking, paused, or `None` when disabled.
+    pub shield: Option<bool>,
     /// The questions asked, and the answer the user gives to the next one.
     pub confirms: Vec<String>,
     pub confirm_answer: bool,
@@ -63,6 +65,9 @@ impl Shell for FakeShell {
         // A disabled entry cannot be chosen, as in a native menu.
         items.iter().position(|i| i.text == pick && i.enabled)
     }
+    fn set_shield(&mut self, blocking: Option<bool>) {
+        self.shield = blocking;
+    }
     fn confirm(&mut self, text: &str) -> bool {
         self.confirms.push(text.to_owned());
         self.confirm_answer
@@ -94,11 +99,16 @@ impl ProfileOps for FakeProfile {
 #[derive(Debug, Default)]
 pub struct FakeJobs {
     pub installs: Vec<crx::ExtensionId>,
+    /// Filter-list jobs started, as (fetch, rebuild).
+    pub filter_lists: Vec<(bool, bool)>,
 }
 
 impl Jobs for FakeJobs {
     fn install(&mut self, id: &crx::ExtensionId) {
         self.installs.push(id.clone());
+    }
+    fn filter_lists(&mut self, fetch: bool, rebuild: bool) {
+        self.filter_lists.push((fetch, rebuild));
     }
 }
 

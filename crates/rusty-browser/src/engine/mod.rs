@@ -34,6 +34,21 @@ use wry::{
 
 pub mod profile;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use browser_core::adblock::{self, AdBlocker, Source};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SERVICE_WORKER,
+    COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SHARED_WORKER, ICoreWebView2_22,
+    ICoreWebView2WebResourceRequestedEventArgs2,
+};
+use webview2_com::WebResourceRequestedEventHandler;
+use windows_core::w;
+
 use crate::events::EventSink;
 use crate::pages;
 use crate::win;
@@ -117,6 +132,11 @@ pub struct WebEngine {
     /// never take focus from the user.
     activate_popups: bool,
     profile: profile::SharedProfile,
+    /// Consulted synchronously for every request of a tab (ADB-01).
+    blocker: Rc<RefCell<AdBlocker>>,
+    /// The URL each tab is navigating its top frame to, from NavigationStarting, so its document
+    /// request is checked as `main_frame` (design R6).
+    navigating: Rc<RefCell<HashMap<ViewId, String>>>,
 }
 
 impl std::fmt::Debug for WebEngine {
@@ -137,8 +157,15 @@ impl WebEngine {
             views: HashMap::new(),
             popups: HashMap::new(),
             activate_popups: true,
+            blocker: Rc::default(),
+            navigating: Rc::default(),
             profile: profile::SharedProfile::default(),
         }
+    }
+
+    /// Share the controller's ad blocker; call before the first view is created.
+    pub fn set_blocker(&mut self, blocker: Rc<RefCell<AdBlocker>>) {
+        self.blocker = blocker;
     }
 
     /// Show popups without activating them (tests).
@@ -292,7 +319,73 @@ impl WebEngine {
         if let Err(e) = self.watch(view, &webview) {
             tracing::error!("registering web view handlers failed: {e}");
         }
+        if let Err(e) = self.filter_requests(view, &webview) {
+            tracing::error!("the ad blocker could not watch requests: {e}");
+        }
         Ok(webview)
+    }
+
+    /// Fail blocked requests as network errors before they leave the engine (ADB-01). The
+    /// blocker is borrowed for one check only; nothing else runs in this callback.
+    fn filter_requests(&self, view: ViewId, webview: &WebView) -> windows_core::Result<()> {
+        let core = webview.webview();
+        let kinds = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT
+            | COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SHARED_WORKER
+            | COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SERVICE_WORKER;
+        let blocker = Rc::clone(&self.blocker);
+        let navigating = Rc::clone(&self.navigating);
+        let mut token = 0i64;
+        // SAFETY: the handler is a COM object the web view keeps alive and calls on this UI
+        // thread; every out-pointer is valid for its call.
+        unsafe {
+            core.cast::<ICoreWebView2_22>()?
+                .AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    w!("*"),
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                    kinds,
+                )?;
+            core.add_WebResourceRequested(
+                &WebResourceRequestedEventHandler::create(Box::new(move |sender, args| {
+                    let (Some(sender), Some(args)) = (sender, args) else {
+                        return Ok(());
+                    };
+                    let request = args.Request()?;
+                    let mut uri = PWSTR::null();
+                    request.Uri(&mut uri)?;
+                    let url = take_pwstr(uri);
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Ok(());
+                    }
+                    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                    args.ResourceContext(&mut context)?;
+                    let mut kind = COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT;
+                    if let Ok(args2) = args.cast::<ICoreWebView2WebResourceRequestedEventArgs2>() {
+                        args2.RequestedSourceKind(&mut kind)?;
+                    }
+                    let top = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                        && navigating.borrow().get(&view) == Some(&url);
+                    let page = if top {
+                        url.clone()
+                    } else {
+                        source(&sender).unwrap_or_default()
+                    };
+                    let from = if kind == COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT {
+                        Source::Document(&page)
+                    } else {
+                        Source::Worker
+                    };
+                    let block = blocker.try_borrow().is_ok_and(|b| {
+                        b.should_block(&url, from, adblock::request_type(context.0, top))
+                    });
+                    if block {
+                        request.SetUri(&HSTRING::from(adblock::BLOCKED_URI))?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        Ok(())
     }
 
     /// Report navigation state (NAV-06, NAV-07, NAV-09), and route browser shortcuts typed
@@ -306,8 +399,14 @@ impl WebEngine {
         // thread; each out-pointer is valid for the duration of its call.
         unsafe {
             let e = emit.clone();
+            let navigating = Rc::clone(&self.navigating);
             core.add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut uri = PWSTR::null();
+                        args.Uri(&mut uri)?;
+                        navigating.borrow_mut().insert(view, take_pwstr(uri));
+                    }
                     e(EngineEvent::LoadStarted);
                     Ok(())
                 })),
@@ -487,6 +586,7 @@ impl Engine for WebEngine {
     fn destroy(&mut self, view: ViewId) {
         // Dropping the wry web view closes its controller and frees the page.
         self.views.remove(&view);
+        self.navigating.borrow_mut().remove(&view);
         if let Some(window) = self.popups.remove(&view) {
             win::popup::destroy(window);
         }

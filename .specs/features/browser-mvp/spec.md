@@ -91,6 +91,7 @@ Modern browsers use a lot of memory: every tab keeps a renderer alive, the brows
 - Q18 Download size limits (review R14): "CRX 256 MiB, list 16 MiB (Recommended)" - criteria EXT-10, ADB-06
 - Q19 Save failure (review R15): "Keep, retry, tell me (Recommended)" - criterion DATA-04
 - Q20 Extension registry (review R9): "Yes, use the folders (Recommended)" - criterion DATA-01
+- Q21 Blocked requests (mid-build, S9): asked whether blocked requests get an empty 403, as first written, or fail as a network error, after a 403 scored 5% on superadblocktest.com against 12% with no blocker and 68% as a network error. Answer: "as long as the ads does not show on screen. It is fine" - criterion ADB-01 (network error, which shows the fewest ads)
 
 ## User Stories
 
@@ -256,7 +257,7 @@ Modern browsers use a lot of memory: every tab keeps a renderer alive, the brows
 
 **Acceptance Criteria**:
 
-1. **ADB-01** WHEN a page, frame, service worker or shared worker requests a URL that the loaded filter lists block with no matching exception THEN the system SHALL answer the request itself with HTTP 403 and an empty body, without contacting the server.
+1. **ADB-01** WHEN a page, frame, service worker or shared worker requests a URL that the loaded filter lists block with no matching exception THEN the system SHALL make the request fail as a network error (so `fetch` rejects and the element's `error` event fires), without contacting the server.
 2. **ADB-02** WHEN a document's navigation completes THEN the system SHALL inject a stylesheet with `display: none !important` for the hostname-specific hide selectors adblock-rust returns for that URL.
 3. **ADB-03** WHEN the browser starts with no cached filter engine THEN the system SHALL download EasyList (`https://easylist.to/easylist/easylist.txt`) and EasyPrivacy (`https://easylist.to/easylist/easyprivacy.txt`) in the background, build the engine, and save it to disk.
 4. **ADB-04** WHEN the browser starts and the lists were last fetched more than 7 days earlier THEN the system SHALL re-fetch them in the background with `If-None-Match` set to the stored ETag, and rebuild the engine only for a 200 response.
@@ -264,7 +265,7 @@ Modern browsers use a lot of memory: every tab keeps a renderer alive, the brows
 6. **ADB-06** IF a filter-list download fails (including a list larger than 16 MiB) THEN the system SHALL keep using the cached engine, show "Ad blocker: filter lists unavailable" when none exists, and try again at the next start.
 7. **ADB-07** WHILE no engine is loaded the system SHALL let every request through.
 
-**Independent Test**: Load a local page that requests `/ads/banner.js` with a list containing `/ads/*`; see the request answered 403 and not reach the server; see a `##.ad-box` element hidden on that host.
+**Independent Test**: Load a local page that requests `/ads/banner.js` with a list containing `/ads/*`; see the request fail as a network error and not reach the server; see a `##.ad-box` element hidden on that host.
 
 ---
 

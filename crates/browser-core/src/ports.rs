@@ -54,6 +54,9 @@ pub trait Shell {
     fn set_star(&mut self, bookmarked: bool);
     /// Show a menu under the Extensions button and return the chosen item's index (EXTP-01).
     fn show_menu(&mut self, items: &[MenuItem]) -> Option<usize>;
+    /// Show the shield on (blocking), off (paused for this host), or disabled for pages that
+    /// are not on the web (ADB-08, ADB-09).
+    fn set_shield(&mut self, blocking: Option<bool>);
     /// Ask a yes/no question in a modal dialog; true when the user confirms (EXTM-04).
     fn confirm(&mut self, text: &str) -> bool;
     /// Show `text` in the status bar; an empty text clears it (DATA-02, DATA-04).
@@ -108,6 +111,9 @@ pub trait ProfileOps {
 pub trait Jobs {
     /// Download, verify and unpack `id`; completes with `JobResult::Prepared`.
     fn install(&mut self, id: &crx::ExtensionId);
+    /// Refresh the filter lists and engine; completes with `JobResult::FilterEngine`.
+    /// `fetch` downloads the lists; `rebuild` rebuilds the engine from the stored text.
+    fn filter_lists(&mut self, fetch: bool, rebuild: bool);
 }
 
 /// Where stores are saved, one file per store (DATA-01).

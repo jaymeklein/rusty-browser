@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use browser_core::adblock;
 use browser_core::bookmarks::{Bookmarks, BookmarksFile};
 use browser_core::browser::StoreId;
 use browser_core::history::{History, HistoryFile};
@@ -166,6 +167,11 @@ fn load<T: serde::de::DeserializeOwned + Default>(
     value
 }
 
+/// The engine's request handler consults the controller's ad blocker (ADB-01).
+fn app_engine_blocker(engine: &mut WebEngine, browser: &Browser) {
+    engine.set_blocker(browser.blocker());
+}
+
 fn run_window() -> anyhow::Result<()> {
     let paths = Paths::discover()?;
     paths.ensure()?;
@@ -192,6 +198,7 @@ fn run_window() -> anyhow::Result<()> {
         sink,
         Arc::new(UreqDownloader::default()),
         paths.extensions.clone(),
+        paths.adblock.clone(),
         engine.runtime_version(),
     );
     let mut shell = Win32Shell::new(controls);
@@ -204,6 +211,7 @@ fn run_window() -> anyhow::Result<()> {
     browser.set_bookmarks(stores.bookmarks);
     browser.set_settings(stores.settings);
     browser.set_extensions_dir(paths.extensions.clone());
+    app_engine_blocker(&mut engine, &browser);
     let mut app = App {
         browser,
         shell,
@@ -217,6 +225,11 @@ fn run_window() -> anyhow::Result<()> {
     {
         let (browser, mut ports) = app.ports();
         browser.start(&mut ports);
+        // The cached engine is loaded now; downloads and rebuilds run in the background
+        // (ADB-03, ADB-04, ADB-05).
+        let now = SystemClock.unix_ms();
+        let cached = adblock::cached_engine(&paths.adblock);
+        browser.start_adblock(cached, adblock::due(&paths.adblock, now), &mut ports);
     }
     APP.set(Some(app));
     pump();

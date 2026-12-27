@@ -13,6 +13,8 @@ pub struct Paths {
     pub data: PathBuf,
     /// Unpacked extensions, one folder per ID (EXT-08).
     pub extensions: PathBuf,
+    /// Filter lists and the cached ad-block engine (ADB-03, ADB-05).
+    pub adblock: PathBuf,
 }
 
 impl Paths {
@@ -23,6 +25,7 @@ impl Paths {
             profile: root.join("Profile"),
             data: root.join("data"),
             extensions: root.join("Extensions"),
+            adblock: root.join("adblock"),
             root,
         }
     }
@@ -38,6 +41,7 @@ impl Paths {
     pub fn ensure(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.profile)?;
         std::fs::create_dir_all(&self.extensions)?;
+        std::fs::create_dir_all(&self.adblock)?;
         std::fs::create_dir_all(&self.data)
     }
 }

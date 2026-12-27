@@ -64,6 +64,7 @@ const ID_STAR: u16 = 108;
 const ID_ADDRESS: u16 = 106;
 const ID_STATUS: u16 = 107;
 const ID_EXTENSIONS: u16 = 109;
+const ID_SHIELD: u16 = 110;
 
 /// Edit-control notification codes (HIWORD of WM_COMMAND's wparam).
 const EN_SETFOCUS: u16 = 0x0100;
@@ -75,6 +76,9 @@ const STAR_EMPTY: &str = "☆";
 const STAR_FILLED: &str = "★";
 /// The Extensions toolbar button (EXTP-01).
 const EXTENSIONS_GLYPH: &str = "🧩";
+/// The shield: blocking on this site, or paused (ADB-08, ADB-09).
+const SHIELD_ON: &str = "🛡";
+const SHIELD_OFF: &str = "⊘";
 
 /// The 15-second tick that drives the memory policy and later the history flush.
 const TICK_TIMER: usize = 1;
@@ -101,6 +105,8 @@ pub struct Controls {
     star: HWND,
     /// Opens the Extensions menu (EXT-01, EXTP-01).
     extensions: HWND,
+    /// Pauses or resumes ad blocking on this site (ADB-08, ADB-09).
+    shield: HWND,
     close_tab: HWND,
     /// Shows DATA-02 and DATA-04 messages; hidden while there is none.
     status: HWND,
@@ -108,10 +114,11 @@ pub struct Controls {
 }
 
 impl Controls {
-    fn children(&self) -> [HWND; 10] {
+    fn children(&self) -> [HWND; 11] {
         [
             self.status,
             self.star,
+            self.shield,
             self.extensions,
             self.tabs,
             self.address,
@@ -305,6 +312,15 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             plain,
             ID_EXTENSIONS,
         )?;
+        let shield = child(
+            instance,
+            main,
+            w!("BUTTON"),
+            SHIELD_ON,
+            button,
+            plain,
+            ID_SHIELD,
+        )?;
         let edit_style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let address = child(
             instance,
@@ -337,6 +353,7 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             new_tab,
             star,
             extensions,
+            shield,
             close_tab,
             status,
             font: HFONT::default(),
@@ -401,11 +418,13 @@ fn layout(c: Controls) {
             let _ = MoveWindow(hwnd, x, row_y, button, row_h, true);
         }
         let address_x = margin + 3 * (button + margin);
-        let address_w = (width - address_x - 3 * margin - 2 * button).max(0);
+        let address_w = (width - address_x - 4 * margin - 3 * button).max(0);
         let _ = MoveWindow(c.address, address_x, row_y, address_w, row_h, true);
         let star_x = address_x + address_w + margin;
         let _ = MoveWindow(c.star, star_x, row_y, button, row_h, true);
-        let extensions_x = star_x + button + margin;
+        let shield_x = star_x + button + margin;
+        let _ = MoveWindow(c.shield, shield_x, row_y, button, row_h, true);
+        let extensions_x = shield_x + button + margin;
         let _ = MoveWindow(c.extensions, extensions_x, row_y, button, row_h, true);
         // The status bar sizes and places itself on WM_SIZE.
         SendMessageW(c.status, WM_SIZE, None, None);
@@ -468,6 +487,7 @@ fn on_command(id: u16, code: u16) {
         (ID_CLOSE_TAB, _) => Action::CloseActive,
         (ID_STAR, _) => Action::ToggleBookmark,
         (ID_EXTENSIONS, _) => Action::OpenExtensionsMenu,
+        (ID_SHIELD, _) => Action::ToggleShield,
         (ID_ADDRESS, EN_SETFOCUS) => Action::AddressFocused,
         (ID_ADDRESS, EN_KILLFOCUS) => Action::AddressBlurred,
         (ID_ADDRESS, EN_CHANGE) if !WRITING_ADDRESS.get() => Action::AddressEdited,
@@ -735,6 +755,19 @@ impl Shell for Win32Shell {
         // SAFETY: relabelling our own button; the HSTRING outlives the call.
         unsafe {
             let _ = SetWindowTextW(self.controls.star, &HSTRING::from(glyph));
+        }
+    }
+
+    fn set_shield(&mut self, blocking: Option<bool>) {
+        let glyph = if blocking == Some(false) {
+            SHIELD_OFF
+        } else {
+            SHIELD_ON
+        };
+        // SAFETY: relabelling and enabling our own button; the HSTRING outlives the call.
+        unsafe {
+            let _ = SetWindowTextW(self.controls.shield, &HSTRING::from(glyph));
+            let _ = EnableWindow(self.controls.shield, blocking.is_some());
         }
     }
 

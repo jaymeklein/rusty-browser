@@ -31,10 +31,35 @@ impl fmt::Display for NetError {
     }
 }
 
+/// The answer to a conditional download (ADB-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    /// 304: the copy named by the ETag is still current.
+    NotModified,
+    Body {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
 /// The browser's own downloads: no cookies, its own user agent (PRIV-02).
 pub trait Downloader {
-    /// GET `url`, refusing bodies over `max_bytes` while reading.
-    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, NetError>;
+    /// GET `url`, sending `If-None-Match` when an ETag is given, and refusing bodies over
+    /// `max_bytes` while reading.
+    fn fetch(
+        &self,
+        url: &str,
+        if_none_match: Option<&str>,
+        max_bytes: u64,
+    ) -> Result<Fetched, NetError>;
+
+    /// GET `url` unconditionally.
+    fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, NetError> {
+        match self.fetch(url, None, max_bytes)? {
+            Fetched::Body { bytes, .. } => Ok(bytes),
+            Fetched::NotModified => Err(NetError::Status(304)),
+        }
+    }
 }
 
 /// Download, verify and unpack `id` into `extensions_dir/<id>`. Nothing is written before the
@@ -89,9 +114,11 @@ mod tests {
     }
 
     impl Downloader for FakeDownloader {
-        fn get(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, NetError> {
+        fn fetch(&self, url: &str, _: Option<&str>, max_bytes: u64) -> Result<Fetched, NetError> {
             self.asked.borrow_mut().push((url.to_owned(), max_bytes));
-            self.response.clone()
+            self.response
+                .clone()
+                .map(|bytes| Fetched::Body { bytes, etag: None })
         }
     }
 

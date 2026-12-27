@@ -283,8 +283,16 @@ mod tests {
     fn prepared(dir: &Path, bytes: Vec<u8>) -> JobResult {
         struct Serve(Vec<u8>);
         impl crate::install::Downloader for Serve {
-            fn get(&self, _: &str, _: u64) -> Result<Vec<u8>, crate::install::NetError> {
-                Ok(self.0.clone())
+            fn fetch(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: u64,
+            ) -> Result<crate::install::Fetched, crate::install::NetError> {
+                Ok(crate::install::Fetched::Body {
+                    bytes: self.0.clone(),
+                    etag: None,
+                })
             }
         }
         let id = developer_id();

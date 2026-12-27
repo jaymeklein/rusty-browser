@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use browser_core::adblock;
 use browser_core::install::{self, Downloader};
 use browser_core::{AppEvent, JobResult, Jobs};
 use crx::ExtensionId;
@@ -14,6 +15,7 @@ pub struct WorkerJobs {
     sink: EventSink,
     downloader: Arc<dyn Downloader + Send + Sync>,
     extensions_dir: PathBuf,
+    adblock_dir: PathBuf,
     prodversion: String,
 }
 
@@ -30,12 +32,14 @@ impl WorkerJobs {
         sink: EventSink,
         downloader: Arc<dyn Downloader + Send + Sync>,
         extensions_dir: PathBuf,
+        adblock_dir: PathBuf,
         prodversion: String,
     ) -> Self {
         Self {
             sink,
             downloader,
             extensions_dir,
+            adblock_dir,
             prodversion,
         }
     }
@@ -57,6 +61,24 @@ impl Jobs for WorkerJobs {
             });
         if let Err(e) = spawned {
             tracing::error!("could not start the install thread: {e}");
+        }
+    }
+
+    fn filter_lists(&mut self, fetch: bool, rebuild: bool) {
+        let sink = self.sink.clone();
+        let downloader = Arc::clone(&self.downloader);
+        let dir = self.adblock_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("filter-lists".into())
+            .spawn(move || {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                let result = adblock::refresh(&dir, downloader.as_ref(), now, fetch, rebuild);
+                sink.core(AppEvent::Job(JobResult::FilterEngine(result)));
+            });
+        if let Err(e) = spawned {
+            tracing::error!("could not start the filter-list thread: {e}");
         }
     }
 }
