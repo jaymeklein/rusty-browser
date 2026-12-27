@@ -1343,6 +1343,7 @@ mod windows_only {
                 code: &code,
                 paused: &paused,
                 generic: &Default::default(),
+                library: &|n| blocker.scriptlet_library(n),
             },
         )?;
         let main = r#"<!doctype html><html><head><script>window.early = String(window.adFlag);</script></head>
@@ -1366,7 +1367,8 @@ mod windows_only {
             JobResult::Added { result: Ok(()), id } if id == browser_core::companion::id() => {}
             other => return Err(format!("companion add: {other:?}")),
         }
-        let probe = "window.ipc.postMessage(JSON.stringify({early: window.early, frame: window.frameFlag, banner: getComputedStyle(document.querySelector('.ad-banner')).display, content: getComputedStyle(document.getElementById('content')).display, sheets: document.styleSheets.length, styles: document.querySelectorAll('style').length, attrs: [...document.querySelectorAll('*')].map(e => e.attributes.length).join(','), globals: Object.keys(window).filter(k => !['adFlag', 'early', 'frameFlag'].includes(k)).sort().join(',')}))";
+        // Hiding arrives from the worker shortly after load: wait for it, at most 3 s.
+        let probe = "const until = (done) => new Promise((ok) => { const t0 = Date.now(); const tick = () => (done() || Date.now() - t0 > 3000) ? ok() : setTimeout(tick, 20); tick(); }); until(() => getComputedStyle(document.querySelector('.ad-banner')).display === 'none').then(() => window.ipc.postMessage(JSON.stringify({early: window.early, frame: window.frameFlag, banner: getComputedStyle(document.querySelector('.ad-banner')).display, content: getComputedStyle(document.getElementById('content')).display, sheets: document.styleSheets.length, styles: document.querySelectorAll('style').length, attrs: [...document.querySelectorAll('*')].map(e => e.attributes.length).join(','), globals: Object.keys(window).filter(k => !['adFlag', 'early', 'frameFlag'].includes(k)).sort().join(',')})))";
         let mut seen = Vec::new();
         for (view, host) in [(ViewId(1), "site.localhost"), (other, "other.localhost")] {
             let url = format!("http://{host}:{port}/");
@@ -1443,6 +1445,7 @@ mod windows_only {
                 code: &code,
                 paused: &paused,
                 generic: &generic,
+                library: &|n| blocker.scriptlet_library(n),
             },
         )?;
         let page = r#"<!doctype html><body><div class="generic-ad" id="first">AD</div><div id="content">news</div></body>"#;
@@ -1464,7 +1467,8 @@ mod windows_only {
             other => return Err(format!("companion add: {other:?}")),
         }
         // The probe adds an ad after load, then reads what is shown.
-        let probe = "const late = document.createElement('div'); late.className = 'generic-ad'; document.body.appendChild(late); window.ipc.postMessage([getComputedStyle(document.getElementById('first')).display, getComputedStyle(late).display, getComputedStyle(document.getElementById('content')).display, String(window.adFlag)].join('|'))";
+        // Hiding arrives from the worker: wait for the late ad to hide, at most 3 s.
+        let probe = "const late = document.createElement('div'); late.className = 'generic-ad'; document.body.appendChild(late); const until = (done) => new Promise((ok) => { const t0 = Date.now(); const tick = () => (done() || Date.now() - t0 > 3000) ? ok() : setTimeout(tick, 20); tick(); }); until(() => getComputedStyle(late).display === 'none').then(() => window.ipc.postMessage([getComputedStyle(document.getElementById('first')).display, getComputedStyle(late).display, getComputedStyle(document.getElementById('content')).display, String(window.adFlag)].join('|')))";
         let mut seen = Vec::new();
         for host in ["site", "quiet", "nohide", "paused"] {
             engine.navigate(first, &format!("http://{host}.localhost:{port}/"));

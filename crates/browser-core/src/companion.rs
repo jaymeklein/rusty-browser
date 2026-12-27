@@ -82,29 +82,6 @@ impl Key {
         }
     }
 
-    /// The patterns that keep an entry off this key's hosts: `(exclude_matches,
-    /// exclude_globs)`.
-    fn excluded(&self) -> (Vec<String>, Vec<String>) {
-        match self {
-            Key::Host(h) => (vec![format!("*://*.{h}/*")], vec![]),
-            Key::Entity(n) => (
-                vec![],
-                vec![format!("*://{n}.*/*"), format!("*://*.{n}.*/*")],
-            ),
-        }
-    }
-
-    /// An entry that runs on this key's hosts.
-    fn entry(&self) -> serde_json::Value {
-        match self {
-            Key::Host(h) => json!({ "matches": [format!("*://*.{h}/*")] }),
-            Key::Entity(n) => json!({
-                "matches": ["<all_urls>"],
-                "include_globs": [format!("*://{n}.*/*"), format!("*://*.{n}.*/*")],
-            }),
-        }
-    }
-
     /// Whether `host` is this key's host or one of its subdomains.
     fn covers_host(&self, host: &str) -> bool {
         match self {
@@ -167,9 +144,6 @@ pub struct Generic {
     /// confirms each through `HostCode::generichide`.
     pub generichide: BTreeSet<Key>,
 }
-
-/// Selectors per generic stylesheet.
-const CHUNK: usize = 500;
 
 /// The generic hiding the lists' text holds.
 pub fn generic<'a>(texts: impl IntoIterator<Item = &'a str>) -> Generic {
@@ -285,21 +259,9 @@ fn generichide_hosts(line: &str) -> Vec<Key> {
     out
 }
 
-fn short_hash(bytes: &[u8]) -> String {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(bytes);
-    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Each selector as its own rule, so one the engine cannot parse costs only itself.
-fn stylesheet(selectors: &[String]) -> String {
-    let mut out = String::new();
-    for s in selectors {
-        out.push_str(s);
-        out.push_str(" { display: none !important; }\n");
-    }
-    out
-}
+/// The worker that inserts hiding rules, and the page script that reports class and id names.
+const WORKER: &str = include_str!("companion/sw.js");
+const PAGE_SCRIPT: &str = include_str!("companion/cs.js");
 
 /// What a generation needs.
 pub struct Input<'a> {
@@ -310,6 +272,8 @@ pub struct Input<'a> {
     pub paused: &'a BTreeSet<String>,
     /// Generic hiding (FLT-18).
     pub generic: &'a Generic,
+    /// A scriptlet function's definition with its dependencies, by function name.
+    pub library: &'a dyn Fn(&str) -> Option<String>,
 }
 
 impl std::fmt::Debug for Input<'_> {
@@ -321,90 +285,307 @@ impl std::fmt::Debug for Input<'_> {
     }
 }
 
+/// The scriptlet calls in an engine-assembled script: `(function, arguments)`, in order.
+/// adblock-rust appends each call as `try {\n<fn>(<args>)\n} catch ( e ) { }\n` after the
+/// definitions.
+pub fn calls(script: &str) -> Vec<(String, String)> {
+    const END: &str = "\n} catch ( e ) { }\n";
+    const START: &str = "try {\n";
+    let mut rest = script;
+    let mut out = Vec::new();
+    while let Some(body) = rest.strip_suffix(END) {
+        let Some(at) = body.rfind(START) else { break };
+        let call = &body[at + START.len()..];
+        rest = &body[..at];
+        let Some(open) = call.find('(') else { continue };
+        let name = &call[..open];
+        let valid = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+        if valid && call.ends_with(')') {
+            out.push((name.to_owned(), call[open + 1..call.len() - 1].to_owned()));
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// The key a pattern names in the page-side tables: the host, or `name.*`.
+fn table_key(key: &Key) -> String {
+    match key {
+        Key::Host(h) => h.clone(),
+        Key::Entity(n) => format!("{n}.*"),
+    }
+}
+
+/// Whether a key in `marked` covers `key` from above (not `key` itself).
+fn under(key: &Key, hosts: &BTreeSet<&str>, entities: &BTreeSet<&str>) -> bool {
+    match key {
+        Key::Host(h) => {
+            let mut rest = h.as_str();
+            while let Some((_, parent)) = rest.split_once('.') {
+                if hosts.contains(parent) {
+                    return true;
+                }
+                rest = parent;
+            }
+            let labels: Vec<&str> = h.split('.').collect();
+            (0..labels.len()).any(|i| {
+                (i + 1..labels.len()).any(|j| entities.contains(labels[i..j].join(".").as_str()))
+            })
+        }
+        Key::Entity(_) => false,
+    }
+}
+
+fn excludes(paused: &BTreeSet<String>) -> Vec<String> {
+    paused
+        .iter()
+        .flat_map(|h| [format!("*://{h}/*"), format!("*://*.{h}/*")])
+        .collect()
+}
+
+/// Finds the most specific key of the page's host in the table `T`, as the worker does.
+const LOOKUP: &str = "const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const host = (() => { try { return new URL(self.origin).hostname; } catch (e) { return ''; } })();
+const labels = host.split('.');
+let calls;
+for (let i = 0; i < labels.length && calls === undefined; i++) {
+  const k = labels.slice(i).join('.');
+  if (own(T, k)) calls = T[k];
+}
+for (let i = 0; i < labels.length && calls === undefined; i++) {
+  for (let j = labels.length - 1; j > i && calls === undefined; j--) {
+    const k = labels.slice(i, j).join('.') + '.*';
+    if (own(T, k)) calls = T[k];
+  }
+}
+if (!calls || !calls.length) return;
+";
+
 /// The manifest and files of one generation, by path.
 pub fn files(input: &Input<'_>, generation: u32) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
     let generic: BTreeSet<&str> = input.generic.selectors.iter().map(String::as_str).collect();
-    let mut code: BTreeMap<&Key, HostCode> = BTreeMap::new();
-    for key in input.keys {
-        let mut c = (input.code)(&key.url());
-        // Generic selectors come from the generic stylesheets, once for every host.
-        c.selectors
-            .retain(|s| safe_selector(s) && !generic.contains(s.as_str()));
-        c.selectors.sort();
-        c.selectors.dedup();
-        code.insert(key, c);
-    }
-    let paused: Vec<String> = input
-        .paused
+    // Every key that may change what a host gets, with the engine's complete answer for it.
+    let candidates: BTreeSet<&Key> = input
+        .keys
         .iter()
-        .flat_map(|h| [format!("*://{h}/*"), format!("*://*.{h}/*")])
+        .chain(input.generic.not_on.keys())
+        .chain(input.generic.generichide.iter())
         .collect();
+    let mut code: BTreeMap<&Key, HostCode> = BTreeMap::new();
+    for key in &candidates {
+        code.insert(key, (input.code)(&key.url()));
+    }
+    let paused = excludes(input.paused);
     let mut entries = Vec::new();
+
+    // Hiding: the worker's tables (FLT-18, ADB-02).
+    let mut records = serde_json::Map::new();
     for (key, c) in &code {
-        if c.script.trim().is_empty() && c.selectors.is_empty() {
-            continue;
-        }
-        // Every more specific key runs its own complete answer, so this entry stays out of it.
-        let mut exclude: Vec<String> = Vec::new();
-        let mut exclude_globs: Vec<String> = Vec::new();
-        for other in input.keys {
-            let narrower = match (key, other) {
-                (Key::Host(h), Key::Host(o)) => o != h && o.ends_with(&format!(".{h}")),
-                (Key::Entity(_), Key::Host(o)) => key.covers_host(o),
-                (Key::Host(_), Key::Entity(_)) | (Key::Entity(_), Key::Entity(_)) => false,
-            };
-            if !narrower {
-                continue;
-            }
-            let Key::Host(o) = other else { continue };
-            match key {
-                Key::Host(_) => exclude.push(format!("*://*.{o}/*")),
-                Key::Entity(_) => {
-                    exclude_globs.push(format!("*://{o}/*"));
-                    exclude_globs.push(format!("*://*.{o}/*"));
-                }
+        let site: Vec<&String> = c
+            .selectors
+            .iter()
+            .filter(|s| plain(s) && !generic.contains(s.as_str()))
+            .collect();
+        let mut except: BTreeSet<&str> = c
+            .exceptions
+            .iter()
+            .filter_map(|s| generic.get(s.as_str()).copied())
+            .collect();
+        for (negated, sels) in &input.generic.not_on {
+            if negated.covers(key) {
+                except.extend(sels.iter().filter_map(|s| generic.get(s.as_str()).copied()));
             }
         }
-        exclude.extend(paused.iter().cloned());
-        let mut entry = match key {
-            Key::Host(h) => json!({ "matches": [format!("*://*.{h}/*")] }),
-            Key::Entity(n) => json!({
-                "matches": ["<all_urls>"],
-                "include_globs": [format!("*://{n}.*/*"), format!("*://*.{n}.*/*")],
-            }),
+        let mut record = serde_json::Map::new();
+        if !site.is_empty() {
+            record.insert("s".into(), json!(site));
+        }
+        if !except.is_empty() {
+            record.insert("x".into(), json!(except));
+        }
+        if c.generichide {
+            record.insert("g".into(), json!(1));
+        }
+        if !record.is_empty() {
+            records.insert(table_key(key), serde_json::Value::Object(record));
+        }
+    }
+    // A key under one with a record keeps its own (empty) answer: the engine folded the
+    // parent's rules into it, minus what it excepts.
+    {
+        let (hosts, entities): (BTreeSet<&str>, BTreeSet<&str>) = {
+            let mut h = BTreeSet::new();
+            let mut e = BTreeSet::new();
+            for k in records.keys() {
+                match k.strip_suffix(".*") {
+                    Some(n) => e.insert(n),
+                    None => h.insert(k.as_str()),
+                };
+            }
+            (h, e)
         };
-        if !exclude.is_empty() {
-            entry["exclude_matches"] = json!(exclude);
+        let empty: Vec<String> = candidates
+            .iter()
+            .filter(|k| !records.contains_key(&table_key(k)) && under(k, &hosts, &entities))
+            .map(|k| table_key(k))
+            .collect();
+        for k in empty {
+            records.insert(k, json!({}));
         }
-        if !exclude_globs.is_empty() {
-            entry["exclude_globs"] = json!(exclude_globs);
+    }
+    let mut cls: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut ids: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut misc: Vec<&str> = Vec::new();
+    for s in &generic {
+        let token = |rest: &'_ str| -> String {
+            rest.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect()
+        };
+        match (s.strip_prefix('.'), s.strip_prefix('#')) {
+            (Some(rest), _) if !token(rest).is_empty() => {
+                let t = token(rest);
+                cls.entry(&s[1..1 + t.len()]).or_default().push(s)
+            }
+            (_, Some(rest)) if !token(rest).is_empty() => {
+                let t = token(rest);
+                ids.entry(&s[1..1 + t.len()]).or_default().push(s)
+            }
+            _ => misc.push(s),
         }
-        entry["run_at"] = json!("document_start");
-        entry["all_frames"] = json!(true);
-        entry["match_origin_as_fallback"] = json!(true);
-        if !c.selectors.is_empty() {
-            let css = stylesheet(&c.selectors).into_bytes();
-            let path = format!("h/{}.css", short_hash(&css));
-            entry["css"] = json!([path]);
-            files.insert(path, css);
+    }
+    let data = json!({ "keys": records, "cls": cls, "ids": ids, "misc": misc });
+    files.insert(
+        "data.json".into(),
+        serde_json::to_vec(&data).unwrap_or_default(),
+    );
+    files.insert("sw.js".into(), WORKER.as_bytes().to_vec());
+    files.insert("cs.js".into(), PAGE_SCRIPT.as_bytes().to_vec());
+    let mut page = json!({
+        "matches": ["<all_urls>"],
+        "js": ["cs.js"],
+        "run_at": "document_start",
+        "all_frames": true,
+        "match_origin_as_fallback": true,
+    });
+    if !paused.is_empty() {
+        page["exclude_matches"] = json!(paused);
+    }
+    entries.push(page);
+
+    // Scriptlets: one file per function, with each host's calls (FLT-17).
+    let mut groups: BTreeMap<String, BTreeMap<&Key, Vec<String>>> = BTreeMap::new();
+    for key in input.keys {
+        for (name, args) in calls(&code[key].script) {
+            groups
+                .entry(name)
+                .or_default()
+                .entry(key)
+                .or_default()
+                .push(args);
         }
-        if !c.script.trim().is_empty() {
-            // One function: nothing the scriptlets declare becomes a global (FLT-19).
-            let js = format!("(() => {{\n{}\n}})();\n", c.script).into_bytes();
-            let path = format!("s/{}.js", short_hash(&js));
+    }
+    for (name, using) in &groups {
+        let Some(library) = (input.library)(name) else {
+            tracing::warn!("scriptlet {name} has no definition; skipped");
+            continue;
+        };
+        let hosts: BTreeSet<&str> = using
+            .keys()
+            .filter_map(|k| match k {
+                Key::Host(h) => Some(h.as_str()),
+                Key::Entity(_) => None,
+            })
+            .collect();
+        let entities: BTreeSet<&str> = using
+            .keys()
+            .filter_map(|k| match k {
+                Key::Entity(n) => Some(n.as_str()),
+                Key::Host(_) => None,
+            })
+            .collect();
+        let mut table = String::from("{");
+        let mut push = |key: &Key, list: &[String]| {
+            if table.len() > 1 {
+                table.push(',');
+            }
+            table.push_str(&serde_json::to_string(&table_key(key)).unwrap_or_default());
+            table.push_str(":[");
+            let calls: Vec<String> = list.iter().map(|a| format!("[{a}]")).collect();
+            table.push_str(&calls.join(","));
+            table.push(']');
+        };
+        for (key, list) in using {
+            push(key, list);
+        }
+        // A key below a user of this function that does not call it stops the lookup there.
+        for key in input.keys {
+            if !using.contains_key(key) && under(key, &hosts, &entities) {
+                push(key, &[]);
+            }
+        }
+        table.push('}');
+        let js = format!(
+            "(() => {{\nconst T = {table};\n{LOOKUP}{library}\nfor (const a of calls) {{ try {{ {name}(...a); }} catch (e) {{ }} }}\n}})();\n"
+        );
+        let path = format!("s/{name}.js");
+        files.insert(path.clone(), js.into_bytes());
+        let common = |entry: &mut serde_json::Value, exclude: Vec<String>| {
+            if !exclude.is_empty() {
+                entry["exclude_matches"] = json!(exclude);
+            }
             entry["js"] = json!([path]);
             entry["world"] = json!("MAIN");
-            files.insert(path, js);
+            entry["run_at"] = json!("document_start");
+            entry["all_frames"] = json!(true);
+            entry["match_origin_as_fallback"] = json!(true);
+        };
+        // Globs, not match patterns: a match pattern is also a host permission, which Chromium
+        // copies into every renderer; with thousands of hosts that cost seconds and megabytes.
+        // Unlike a match pattern, a glob sees the port, hence the `:*` form. A glob also matches
+        // look-alike hosts and URLs that only name the host in their path; the file's own lookup
+        // of the page's host then finds nothing to run.
+        if !hosts.is_empty() {
+            let globs: Vec<String> = hosts
+                .iter()
+                .flat_map(|h| [format!("*://*{h}/*"), format!("*://*{h}:*")])
+                .collect();
+            let mut entry = json!({ "matches": ["<all_urls>"], "include_globs": globs });
+            common(&mut entry, paused.clone());
+            entries.push(entry);
         }
-        entries.push(entry);
+        if !entities.is_empty() {
+            let globs: Vec<String> = entities
+                .iter()
+                .flat_map(|n| [format!("*://{n}.*/*"), format!("*://*.{n}.*/*")])
+                .collect();
+            // Hosts the host entry covers stay out, so the file runs once.
+            let mut exclude = paused.clone();
+            for h in &hosts {
+                if entities
+                    .iter()
+                    .any(|n| Key::Entity((*n).to_owned()).covers_host(h))
+                {
+                    exclude.push(format!("*://*.{h}/*"));
+                }
+            }
+            let mut entry = json!({ "matches": ["<all_urls>"], "include_globs": globs });
+            common(&mut entry, exclude);
+            entries.push(entry);
+        }
     }
-    generic_entries(input, &generic, &paused, &mut entries, &mut files);
     let manifest = json!({
         "manifest_version": 3,
         "name": NAME,
         "version": format!("1.{}.{}", generation / 65_536, generation % 65_536),
         "key": PUBLIC_KEY,
+        "permissions": ["scripting"],
+        "host_permissions": ["<all_urls>"],
+        "background": { "service_worker": "sw.js" },
         "content_scripts": entries,
     });
     files.insert(
@@ -412,110 +593,6 @@ pub fn files(input: &Input<'_>, generation: u32) -> BTreeMap<String, Vec<u8>> {
         serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
     );
     files
-}
-
-/// The generic stylesheets: every host gets them except paused and generichide hosts, and a
-/// host with excepted selectors gets copies of the affected chunks without them (FLT-18).
-fn generic_entries(
-    input: &Input<'_>,
-    generic: &BTreeSet<&str>,
-    paused: &[String],
-    entries: &mut Vec<serde_json::Value>,
-    files: &mut BTreeMap<String, Vec<u8>>,
-) {
-    if generic.is_empty() {
-        return;
-    }
-    // Every key that may change generic hiding, with its engine answer.
-    let candidates: BTreeSet<&Key> = input
-        .keys
-        .iter()
-        .chain(input.generic.not_on.keys())
-        .chain(input.generic.generichide.iter())
-        .collect();
-    let mut off: BTreeSet<&Key> = BTreeSet::new();
-    let mut excepted: BTreeMap<&Key, BTreeSet<&str>> = BTreeMap::new();
-    for key in candidates {
-        let c = (input.code)(&key.url());
-        if c.generichide {
-            off.insert(key);
-            continue;
-        }
-        let mut set: BTreeSet<&str> = BTreeSet::new();
-        for s in &c.exceptions {
-            if let Some(g) = generic.get(s.as_str()) {
-                set.insert(g);
-            }
-        }
-        // `~host##sel` also leaves `sel` out on the host's subdomains.
-        for (negated, sels) in &input.generic.not_on {
-            if negated.covers(key) {
-                set.extend(sels.iter().filter_map(|s| generic.get(s.as_str()).copied()));
-            }
-        }
-        if !set.is_empty() {
-            excepted.insert(key, set);
-        }
-    }
-    let all: Vec<&str> = generic.iter().copied().collect();
-    let with =
-        |entry: &mut serde_json::Value, exclude: Vec<String>, globs: Vec<String>, css: &str| {
-            if !exclude.is_empty() {
-                entry["exclude_matches"] = json!(exclude);
-            }
-            if !globs.is_empty() {
-                entry["exclude_globs"] = json!(globs);
-            }
-            entry["run_at"] = json!("document_start");
-            entry["all_frames"] = json!(true);
-            entry["match_origin_as_fallback"] = json!(true);
-            entry["css"] = json!([css]);
-        };
-    for (i, chunk) in all.chunks(CHUNK).enumerate() {
-        let chunk_set: BTreeSet<&str> = chunk.iter().copied().collect();
-        let touching: Vec<&Key> = excepted
-            .iter()
-            .filter(|(_, set)| !set.is_disjoint(&chunk_set))
-            .map(|(k, _)| *k)
-            .collect();
-        let path = format!("g/{i}.css");
-        let owned: Vec<String> = chunk.iter().map(|s| (*s).to_owned()).collect();
-        files.insert(path.clone(), stylesheet(&owned).into_bytes());
-        let (mut exclude, mut globs) = (paused.to_vec(), Vec::new());
-        for key in off.iter().chain(touching.iter()) {
-            let (m, g) = key.excluded();
-            exclude.extend(m);
-            globs.extend(g);
-        }
-        let mut entry = json!({ "matches": ["<all_urls>"] });
-        with(&mut entry, exclude, globs, &path);
-        entries.push(entry);
-        for key in &touching {
-            let rest: Vec<String> = chunk
-                .iter()
-                .filter(|s| !excepted[key].contains(*s))
-                .map(|s| (*s).to_owned())
-                .collect();
-            if rest.is_empty() {
-                continue;
-            }
-            let css = stylesheet(&rest).into_bytes();
-            let path = format!("g/{}.css", short_hash(&css));
-            files.insert(path.clone(), css);
-            // Narrower keys with their own copy, or no generic hiding, stay out of this one.
-            let (mut exclude, mut globs) = (paused.to_vec(), Vec::new());
-            for other in off.iter().chain(touching.iter()) {
-                if other != key && key.covers(other) {
-                    let (m, g) = other.excluded();
-                    exclude.extend(m);
-                    globs.extend(g);
-                }
-            }
-            let mut entry = key.entry();
-            with(&mut entry, exclude, globs, &path);
-            entries.push(entry);
-        }
-    }
 }
 
 /// The newest generation folder under `adblock_dir`, if any.
@@ -600,9 +677,9 @@ mod tests {
         ] {
             assert!(safe_selector(good), "{good:?}");
         }
+        // Only safe selectors reach the worker's tables, which become a stylesheet.
         let keys = BTreeSet::from([Key::Host("news.example".into())]);
         let code = |_: &str| HostCode {
-            script: String::new(),
             selectors: vec![
                 ".ad".into(),
                 "}body{display:none".into(),
@@ -617,18 +694,14 @@ mod tests {
                 code: &code,
                 paused: &paused,
                 generic: &Default::default(),
+                library: &|_: &str| None,
             },
             1,
         );
-        let css: Vec<&Vec<u8>> = files
-            .iter()
-            .filter(|(p, _)| p.ends_with(".css"))
-            .map(|(_, b)| b)
-            .collect();
-        assert_eq!(css.len(), 1);
+        let data: serde_json::Value = serde_json::from_slice(&files["data.json"]).expect("data");
         assert_eq!(
-            String::from_utf8_lossy(css[0]),
-            ".ad { display: none !important; }\n"
+            data["keys"]["news.example"]["s"],
+            serde_json::json!([".ad"])
         );
     }
 
@@ -656,28 +729,24 @@ mod tests {
             Key::Entity("tube".into()),
             Key::Host("www.tube.example".into()),
         ]);
-        let code = |url: &str| match url {
-            "https://news.example/" => HostCode {
-                script: "parent();".into(),
-                selectors: vec![".ad".into()],
+        let call =
+            |name: &str, args: &str| format!("try {{\n{name}({args})\n}} catch ( e ) {{ }}\n");
+        let code = |url: &str| {
+            let script = match url {
+                "https://news.example/" => call("setFlag", "'a', '1'"),
+                "https://sub.news.example/" => call("setFlag", "'a', '2'") + &call("other", "'x'"),
+                "https://tube.com/" => call("setFlag", "'t', '1'"),
+                "https://www.tube.example/" => call("setFlag", "'w', '1'"),
+                _ => String::new(),
+            };
+            HostCode {
+                script: format!("function setFlag(n, v) {{ window[n] = v; }}\n{script}"),
                 ..HostCode::default()
-            },
-            "https://sub.news.example/" => HostCode {
-                script: "child();".into(),
-                selectors: vec![],
-                ..HostCode::default()
-            },
-            "https://tube.com/" => HostCode {
-                script: "entity();".into(),
-                selectors: vec![],
-                ..HostCode::default()
-            },
-            "https://www.tube.example/" => HostCode {
-                script: "entity();\nhost();".into(),
-                selectors: vec![],
-                ..HostCode::default()
-            },
-            _ => HostCode::default(),
+            }
+        };
+        let library = |name: &str| match name {
+            "setFlag" => Some("function setFlag(n, v) { window[n] = v; }".to_owned()),
+            _ => None,
         };
         let paused = BTreeSet::from(["paused.example".to_owned()]);
         let files = files(
@@ -686,6 +755,7 @@ mod tests {
                 code: &code,
                 paused: &paused,
                 generic: &Default::default(),
+                library: &library,
             },
             7,
         );
@@ -694,58 +764,67 @@ mod tests {
         assert_eq!(m["name"], NAME);
         assert_eq!(m["key"], PUBLIC_KEY);
         assert_eq!(m["version"], "1.0.7");
-        assert!(
-            m.get("permissions").is_none()
-                && m.get("background").is_none()
-                && m.get("action").is_none()
-        );
+        assert_eq!(m["permissions"], serde_json::json!(["scripting"]));
+        assert!(m.get("action").is_none(), "no toolbar UI");
         let entries = m["content_scripts"].as_array().expect("entries");
-        let find = |pattern: &str| {
-            entries
-                .iter()
-                .find(|e| e["matches"][0] == pattern || e["include_globs"][0] == pattern)
-                .unwrap_or_else(|| panic!("no entry for {pattern}: {entries:?}"))
-        };
-        let parent = find("*://*.news.example/*");
-        let excluded: Vec<&str> = parent["exclude_matches"]
-            .as_array()
-            .expect("ex")
+        // One file per scriptlet function; `other` has no definition and is skipped.
+        assert!(files.contains_key("s/setFlag.js") && !files.contains_key("s/other.js"));
+        let js = String::from_utf8_lossy(&files["s/setFlag.js"]).into_owned();
+        // Each host's own calls; a key below a caller that does not call it stops the lookup.
+        assert!(js.starts_with("(() => {\nconst T = {"), "{js}");
+        for row in [
+            "\"news.example\":[['a', '1']]",
+            "\"sub.news.example\":[['a', '2']]",
+            "\"quiet.news.example\":[]",
+            "\"tube.*\":[['t', '1']]",
+            "\"www.tube.example\":[['w', '1']]",
+        ] {
+            assert!(js.contains(row), "{row} in {js}");
+        }
+        assert!(js.contains("function setFlag(n, v)") && js.ends_with("})();\n"));
+        let of_file: Vec<&serde_json::Value> = entries
             .iter()
-            .filter_map(|v| v.as_str())
+            .filter(|e| e["js"][0] == "s/setFlag.js")
             .collect();
+        assert_eq!(of_file.len(), 2, "a host entry and an entity entry");
+        for e in &of_file {
+            assert_eq!(e["world"], "MAIN");
+            assert_eq!(e["run_at"], "document_start");
+            assert_eq!(e["all_frames"], true);
+            assert_eq!(e["match_origin_as_fallback"], true);
+            assert_eq!(e["matches"], serde_json::json!(["<all_urls>"]));
+        }
+        let globs = of_file[0]["include_globs"].as_array().expect("globs");
+        assert!(globs.contains(&serde_json::json!("*://*news.example/*")));
+        assert!(globs.contains(&serde_json::json!("*://*news.example:*")));
         assert_eq!(
-            excluded,
+            of_file[0]["exclude_matches"],
+            serde_json::json!(["*://paused.example/*", "*://*.paused.example/*"])
+        );
+        assert_eq!(
+            of_file[1]["include_globs"],
+            serde_json::json!(["*://tube.*/*", "*://*.tube.*/*"])
+        );
+        // The entity entry leaves out the host the host entry already covers: it runs once.
+        assert!(
+            of_file[1]["exclude_matches"]
+                .as_array()
+                .expect("ex")
+                .contains(&serde_json::json!("*://*.www.tube.example/*"))
+        );
+    }
+
+    #[test]
+    fn flt_17_calls_are_read_from_the_engines_script() {
+        let script = "function a(x) {\n  try {\n} catch ( e ) { }\n}\ntry {\nsetFlag('a', '1')\n} catch ( e ) { }\ntry {\nabort$On('x, y', \"z\")\n} catch ( e ) { }\n";
+        assert_eq!(
+            calls(script),
             vec![
-                "*://*.quiet.news.example/*",
-                "*://*.sub.news.example/*",
-                "*://paused.example/*",
-                "*://*.paused.example/*"
-            ],
-            "the narrower keys and paused hosts"
+                ("setFlag".to_owned(), "'a', '1'".to_owned()),
+                ("abort$On".to_owned(), "'x, y', \"z\"".to_owned()),
+            ]
         );
-        assert_eq!(parent["run_at"], "document_start");
-        assert_eq!(parent["world"], "MAIN");
-        assert_eq!(parent["all_frames"], true);
-        assert_eq!(parent["match_origin_as_fallback"], true);
-        let js = &files[parent["js"][0].as_str().expect("js")];
-        assert_eq!(String::from_utf8_lossy(js), "(() => {\nparent();\n})();\n");
-        assert!(parent["css"][0].as_str().expect("css").starts_with("h/"));
-        let child = find("*://*.sub.news.example/*");
-        assert!(
-            child.get("css").is_none(),
-            "the parent's selector is not repeated"
-        );
-        // A key with nothing to run has no entry; the parent still stays out of it.
-        assert!(
-            entries
-                .iter()
-                .all(|e| e["matches"][0] != "*://*.quiet.news.example/*")
-        );
-        let entity = find("*://tube.*/*");
-        assert_eq!(entity["matches"][0], "<all_urls>");
-        assert_eq!(entity["include_globs"][1], "*://*.tube.*/*");
-        assert_eq!(entity["exclude_globs"][0], "*://www.tube.example/*");
-        assert_eq!(entries.len(), 4);
+        assert!(calls("function a() {}\n").is_empty());
     }
 
     #[test]
@@ -778,21 +857,30 @@ mod tests {
 
     #[test]
     fn flt_18_generic_hiding_covers_every_host_but_exceptions_and_paused_hosts() {
-        let selectors: Vec<String> = (0..CHUNK + 2).map(|i| format!(".g{i:04}")).collect();
         let g = Generic {
-            selectors: selectors.clone(),
+            selectors: vec![
+                "#sponsor".into(),
+                "#sponsor > div".into(),
+                ".ad-slot".into(),
+                ".ad-slot.big".into(),
+                "AMP-AD".into(),
+                "[data-ad]".into(),
+            ],
             not_on: BTreeMap::from([(
                 Key::Host("quiet.example".into()),
-                BTreeSet::from([".g0000".to_owned()]),
+                BTreeSet::from([".ad-slot".to_owned()]),
             )]),
             generichide: BTreeSet::from([Key::Host("nohide.example".into())]),
         };
-        let keys = BTreeSet::from([Key::Host("site.example".into())]);
+        let keys = BTreeSet::from([
+            Key::Host("site.example".into()),
+            Key::Host("www.site.example".into()),
+        ]);
         let code = |url: &str| match url {
-            // A site rule and a generic one; the generic one is not repeated per site.
+            // A site rule and a generic one: the generic one is not repeated per site.
             "https://site.example/" => HostCode {
-                selectors: vec![".only-here".into(), ".g0001".into()],
-                exceptions: vec![format!(".g{:04}", CHUNK + 1)],
+                selectors: vec![".only-here".into(), ".ad-slot".into()],
+                exceptions: vec!["[data-ad]".into()],
                 ..HostCode::default()
             },
             "https://nohide.example/" => HostCode {
@@ -808,79 +896,58 @@ mod tests {
                 code: &code,
                 paused: &paused,
                 generic: &g,
+                library: &|_: &str| None,
             },
             1,
         );
-        let m = manifest(&files);
-        let entries = m["content_scripts"].as_array().expect("entries");
-        let css_of = |e: &serde_json::Value| {
-            String::from_utf8_lossy(&files[e["css"][0].as_str().expect("css")]).into_owned()
-        };
-        let site = entries
-            .iter()
-            .find(|e| {
-                e["matches"][0] == "*://*.site.example/*"
-                    && e.get("js").is_none()
-                    && !css_of(e).contains(".g0")
-            })
-            .expect("site entry");
-        assert_eq!(css_of(site), ".only-here { display: none !important; }\n");
-        // Two chunks for every page; CSS also hides elements added later, so no script runs.
-        let chunks: Vec<&serde_json::Value> = entries
-            .iter()
-            .filter(|e| e["matches"][0] == "<all_urls>")
-            .collect();
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0]["css"][0], "g/0.css");
-        assert_eq!(css_of(chunks[0]).lines().count(), CHUNK);
-        assert!(
-            chunks
-                .iter()
-                .all(|c| c.get("js").is_none() && c["all_frames"] == true)
-        );
-        let excluded = |c: &serde_json::Value| -> Vec<String> {
-            c["exclude_matches"]
-                .as_array()
-                .expect("excludes")
-                .iter()
-                .map(|v| v.as_str().unwrap_or_default().to_owned())
-                .collect()
-        };
-        // Chunk 0 holds .g0000 (excepted on quiet.example); chunk 1 holds the selector
-        // site.example excepts. Paused and generichide hosts are out of both.
-        for (chunk, host) in [(chunks[0], "quiet.example"), (chunks[1], "site.example")] {
-            let ex = excluded(chunk);
-            for want in [
-                "*://paused.example/*",
-                "*://*.paused.example/*",
-                "*://*.nohide.example/*",
-                &format!("*://*.{host}/*"),
-            ] {
-                assert!(ex.iter().any(|e| e == want), "{want} not in {ex:?}");
-            }
-        }
-        assert!(!excluded(chunks[0]).contains(&"*://*.site.example/*".to_owned()));
-        // Each excepting host gets its chunk back without the excepted selector.
-        let copy = |host: &str| {
-            entries
-                .iter()
-                .find(|e| e["matches"][0] == format!("*://*.{host}/*") && css_of(e).contains(".g0"))
-                .unwrap_or_else(|| panic!("no copy for {host}"))
-        };
-        let quiet = css_of(copy("quiet.example"));
-        assert_eq!(quiet.lines().count(), CHUNK - 1);
-        assert!(!quiet.contains(".g0000 "));
-        let site_copy = css_of(copy("site.example"));
+        let data: serde_json::Value = serde_json::from_slice(&files["data.json"]).expect("data");
+        // Generic selectors by the class or id they start with, the rest for every page.
         assert_eq!(
-            site_copy,
-            format!(".g{:04} {{ display: none !important; }}\n", CHUNK)
+            data["cls"],
+            serde_json::json!({ "ad-slot": [".ad-slot", ".ad-slot.big"] })
         );
+        assert_eq!(
+            data["ids"],
+            serde_json::json!({ "sponsor": ["#sponsor", "#sponsor > div"] })
+        );
+        assert_eq!(data["misc"], serde_json::json!(["AMP-AD", "[data-ad]"]));
+        // Per host: its own selectors, the generic ones it excepts, and generichide.
+        assert_eq!(
+            data["keys"]["site.example"],
+            serde_json::json!({ "s": [".only-here"], "x": ["[data-ad]"] })
+        );
+        assert_eq!(
+            data["keys"]["quiet.example"],
+            serde_json::json!({ "x": [".ad-slot"] })
+        );
+        assert_eq!(
+            data["keys"]["nohide.example"],
+            serde_json::json!({ "g": 1 })
+        );
+        // A host below one with a record keeps its own complete (here empty) answer.
+        assert_eq!(data["keys"]["www.site.example"], serde_json::json!({}));
+        // The page script runs everywhere but paused hosts, in the extension's own world.
+        let m = manifest(&files);
+        let page = &m["content_scripts"][0];
+        assert_eq!(page["js"], serde_json::json!(["cs.js"]));
         assert!(
-            entries
-                .iter()
-                .all(|e| e["matches"][0] != "*://*.nohide.example/*"),
-            "nothing generic on a generichide host"
+            page.get("world").is_none(),
+            "isolated, not the page's world"
         );
+        assert_eq!(page["matches"], serde_json::json!(["<all_urls>"]));
+        assert_eq!(page["all_frames"], true);
+        assert_eq!(
+            page["exclude_matches"],
+            serde_json::json!(["*://paused.example/*", "*://*.paused.example/*"])
+        );
+        assert_eq!(m["background"]["service_worker"], "sw.js");
+        assert!(files.contains_key("sw.js") && files.contains_key("cs.js"));
+        // Rules go in as a user stylesheet, which a page cannot read (FLT-19).
+        let sw = String::from_utf8_lossy(&files["sw.js"]).into_owned();
+        assert!(sw.contains("origin: 'USER'") && sw.contains("insertCSS"));
+        // The page script reports names and adds nothing to the page.
+        let cs = String::from_utf8_lossy(&files["cs.js"]).into_owned();
+        assert!(cs.contains("MutationObserver") && !cs.contains("createElement"));
     }
 
     #[test]
@@ -898,6 +965,7 @@ mod tests {
             code: &code,
             paused: &paused,
             generic: &Default::default(),
+            library: &|_: &str| None,
         };
         let first = write(dir.path(), &input).expect("first");
         assert_eq!(first, dir.path().join("companion-1"));

@@ -321,6 +321,52 @@ impl AdBlocker {
         }
     }
 
+    /// The definition of the scriptlet function `name`, after the definitions it depends on,
+    /// from the uBlock Origin resources in use (FLT-17).
+    pub fn scriptlet_library(&self, name: &str) -> Option<String> {
+        use base64::Engine as _;
+        let text = |r: &::adblock::resources::Resource| {
+            base64::engine::general_purpose::STANDARD
+                .decode(&r.content)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+        };
+        let function = |t: &str| -> Option<String> {
+            let rest = t.trim_start().strip_prefix("function ")?;
+            let end = rest.find('(')?;
+            Some(rest[..end].trim().to_owned())
+        };
+        let by_name = |n: &str| {
+            self.resources
+                .iter()
+                .find(|r| r.name == n || r.aliases.iter().any(|a| a == n))
+        };
+        let root = self
+            .resources
+            .iter()
+            .find(|r| text(r).as_deref().and_then(function).as_deref() == Some(name))?;
+        fn visit<'r>(
+            r: &'r ::adblock::resources::Resource,
+            by_name: &dyn Fn(&str) -> Option<&'r ::adblock::resources::Resource>,
+            seen: &mut BTreeSet<String>,
+            order: &mut Vec<&'r ::adblock::resources::Resource>,
+        ) {
+            if !seen.insert(r.name.clone()) {
+                return;
+            }
+            for dep in &r.dependencies {
+                if let Some(d) = by_name(dep) {
+                    visit(d, by_name, seen, order);
+                }
+            }
+            order.push(r);
+        }
+        let mut order = Vec::new();
+        visit(root, &by_name, &mut BTreeSet::new(), &mut order);
+        let parts: Option<Vec<String>> = order.into_iter().map(text).collect();
+        Some(parts?.join("\n"))
+    }
+
     /// The scriptlets and hiding selectors the lists give `url`, ignoring pauses (FLT-17).
     pub fn host_code(&self, url: &str) -> crate::companion::HostCode {
         let Some(engine) = &self.engine else {
@@ -627,6 +673,7 @@ pub fn generate_companion(
     let keys = crate::companion::keys(texts.iter().map(String::as_str));
     let generic = crate::companion::generic(texts.iter().map(String::as_str));
     let code = |url: &str| blocker.host_code(url);
+    let library = |name: &str| blocker.scriptlet_library(name);
     let path = crate::companion::write(
         dir,
         &crate::companion::Input {
@@ -634,6 +681,7 @@ pub fn generate_companion(
             code: &code,
             paused,
             generic: &generic,
+            library: &library,
         },
     )?;
     let json = serde_json::to_vec(paused).map_err(|e| e.to_string())?;
@@ -809,7 +857,7 @@ mod tests {
                 .selectors
                 .is_empty()
         );
-        // The companion's stylesheet for the host carries them (FLT-19).
+        // The companion's tables give the host them, and only it (FLT-19).
         let keys = crate::companion::keys([RULES]);
         let code = |url: &str| blocker.host_code(url);
         let paused = BTreeSet::new();
@@ -819,23 +867,19 @@ mod tests {
                 code: &code,
                 paused: &paused,
                 generic: &Default::default(),
+                library: &|_: &str| None,
             },
             1,
         );
-        let css: Vec<String> = files
-            .iter()
-            .filter(|(p, _)| p.starts_with("h/"))
-            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
-            .collect();
+        let data: serde_json::Value = serde_json::from_slice(&files["data.json"]).expect("data");
         assert_eq!(
-            css,
-            vec![".ad-banner { display: none !important; }\n".to_owned()]
+            data["keys"]["news.example"]["s"],
+            serde_json::json!([".ad-banner"])
         );
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&files["manifest.json"]).expect("manifest");
         assert_eq!(
-            manifest["content_scripts"][0]["matches"][0],
-            "*://*.news.example/*"
+            data["keys"].as_object().expect("keys").len(),
+            1,
+            "nothing for other hosts"
         );
     }
 
@@ -864,7 +908,7 @@ mod tests {
             Source::Document(PAGE),
             "script"
         ));
-        // Hiding: the companion entry for the host stays out of a paused host.
+        // Hiding: the companion's page script stays out of a paused host.
         let keys = crate::companion::keys([RULES]);
         let code = |url: &str| blocker.host_code(url);
         let files = crate::companion::files(
@@ -873,6 +917,7 @@ mod tests {
                 code: &code,
                 paused: &paused,
                 generic: &Default::default(),
+                library: &|_: &str| None,
             },
             1,
         );
@@ -1531,22 +1576,33 @@ mod tests {
         )
         .expect("json");
         let entries = manifest["content_scripts"].as_array().expect("entries");
-        let entry = |host: &str| {
-            entries
-                .iter()
-                .find(|e| e["matches"][0] == format!("*://*.{host}/*"))
-                .unwrap_or_else(|| panic!("no entry for {host}: {entries:?}"))
-        };
-        let news = entry("news.example");
-        let js = std::fs::read_to_string(generation.join(news["js"][0].as_str().expect("js")))
-            .expect("script");
-        assert!(js.contains("adFlag"), "{js}");
+        let scriptlets: Vec<&serde_json::Value> =
+            entries.iter().filter(|e| e["world"] == "MAIN").collect();
+        assert_eq!(scriptlets.len(), 1, "{entries:?}");
+        assert_eq!(
+            scriptlets[0]["include_globs"],
+            serde_json::json!(["*://*news.example/*", "*://*news.example:*"])
+        );
+        let js =
+            std::fs::read_to_string(generation.join(scriptlets[0]["js"][0].as_str().expect("js")))
+                .expect("script");
+        assert!(js.contains(r#""news.example":[["adFlag", "1"]]"#), "{js}");
         // FLT-13: the list the user added hides, but its scriptlet runs nothing.
-        let blog = entry("blog.example");
-        assert!(blog.get("js").is_none(), "{blog}");
-        let css = std::fs::read_to_string(generation.join(blog["css"][0].as_str().expect("css")))
-            .expect("css");
-        assert_eq!(css, ".promo { display: none !important; }\n");
+        assert!(
+            !js.contains("stolen") && !js.contains("blog.example"),
+            "{js}"
+        );
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(generation.join("data.json")).expect("data"))
+                .expect("json");
+        assert_eq!(
+            data["keys"]["blog.example"]["s"],
+            serde_json::json!([".promo"])
+        );
+        assert_eq!(
+            data["keys"]["news.example"]["s"],
+            serde_json::json!([".ad-box"])
+        );
         // Nothing changed: no new generation.
         let again = refresh_all(
             dir.path(),
@@ -1567,17 +1623,10 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(next.join("manifest.json")).expect("manifest"))
                 .expect("json");
-        let news = manifest["content_scripts"]
-            .as_array()
-            .expect("entries")
-            .iter()
-            .find(|e| e["matches"][0] == "*://*.news.example/*")
-            .expect("news")
-            .clone();
-        assert_eq!(
-            news["exclude_matches"],
-            serde_json::json!(["*://news.example/*", "*://*.news.example/*"])
-        );
+        let excluded = serde_json::json!(["*://news.example/*", "*://*.news.example/*"]);
+        for entry in manifest["content_scripts"].as_array().expect("entries") {
+            assert_eq!(entry["exclude_matches"], excluded, "{entry}");
+        }
     }
 
     #[test]
