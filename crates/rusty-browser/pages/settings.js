@@ -22,11 +22,14 @@
   const add = document.getElementById('add');
   const url = document.getElementById('url');
   const added = document.getElementById('added');
+  const update = document.getElementById('update');
+  update.addEventListener('click', () => rusty.send({ cmd: 'updateFilterLists' }));
 
   const updated = (ms) => (ms ? `Updated ${new Date(ms).toLocaleString()}` : 'Not downloaded yet');
 
   rusty.on('filterLists', (reply) => {
     engine.textContent = `Filter engine: ${reply.engineMb} MB${reply.updating ? ' (updating…)' : ''}`;
+    update.disabled = reply.updating;
     added.className = reply.error ? 'error' : '';
     added.textContent = reply.error || '';
     if (!reply.error && add.dataset.sent) url.value = '';

@@ -53,7 +53,7 @@ mod windows_only {
                 flt_05,
             ),
             (
-                "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 the settings page shows each list and sends its changes",
+                "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 FLT-10 the settings page shows each list and sends its changes",
                 flt_01,
             ),
             (
@@ -504,6 +504,9 @@ mod windows_only {
              |[x] / Broken / https://lists.example/Broken.txt / Not downloaded yet / Download failed: HTTP 404 / Remove\
              |[ ] / Off / https://lists.example/Off.txt / 1 rules · Updated <time> / Remove",
         )?;
+        engine.eval(view, "window.ipc.postMessage(String(update.disabled))");
+        let (_, disabled) = wait_ipc(&rx, view, "the update button")?;
+        expect(disabled, "true")?;
         engine.eval(view, "lists.children[0].querySelector('input').click()");
         let (_, sent) = wait_ipc(&rx, view, "the switch command")?;
         expect(
@@ -540,7 +543,10 @@ mod windows_only {
         expect(
             shown,
             "That list is already added|https://lists.example/new.txt",
-        )
+        )?;
+        engine.eval(view, "update.click()");
+        let (_, sent) = wait_ipc(&rx, view, "the update command")?;
+        expect(sent, r#"{"cmd":"updateFilterLists"}"#)
     }
 
     fn book_04() -> Outcome {

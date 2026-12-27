@@ -100,6 +100,13 @@ pub struct ListStatus {
     pub error: Option<String>,
 }
 
+/// When every enabled list was last checked, from what is cached in `dir` (FLT-10).
+pub fn fetched_at(dir: &Path) -> i64 {
+    store::load_json::<ListsState>(&dir.join(STATE_FILE), 0)
+        .value
+        .fetched_at
+}
+
 /// The rows for `lists`, from what is cached in `dir`.
 pub fn statuses(dir: &Path, lists: &[FilterList]) -> Vec<ListStatus> {
     let state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
@@ -317,6 +324,8 @@ pub struct Report {
     pub rows: Vec<ListStatus>,
     /// The size of the engine in use, serialized (FLT-01).
     pub engine_bytes: u64,
+    /// When every enabled list was last checked; 0 when never (FLT-10).
+    pub fetched_at: i64,
 }
 
 /// Bring the cached lists and engine in `dir` up to date for `lists` (ADB-03…ADB-06, FLT-04).
@@ -365,40 +374,54 @@ pub fn refresh(
         .iter()
         .filter(|u| everything || missing(&state, u))
         .collect();
-    let mut fetched = Vec::new();
-    for url in &wanted {
+    // Each list stands alone: a failed one keeps its last copy and shows why, and the others
+    // still update (FLT-08, FLT-09).
+    let mut changed = false;
+    let mut failed = false;
+    for url in wanted {
         let file = list_file(url);
         let etag = state
             .lists
-            .get(*url)
+            .get(url)
             .filter(|c| dir.join(&c.file).exists())
-            .and_then(|c| c.etag.as_deref());
-        match downloader.fetch(url, etag, MAX_LIST_BYTES) {
-            Ok(Fetched::NotModified) => {}
-            Ok(Fetched::Body { bytes, etag }) => fetched.push(((*url).clone(), file, bytes, etag)),
-            Err(e) => return Err(describe(url, &e)),
+            .and_then(|c| c.etag.clone());
+        match downloader.fetch(url, etag.as_deref(), MAX_LIST_BYTES) {
+            Ok(Fetched::NotModified) => {
+                if let Some(cache) = state.lists.get_mut(url) {
+                    cache.error = None;
+                }
+            }
+            Ok(Fetched::Body { bytes, etag }) => {
+                store::atomic_write(&dir.join(&file), &bytes).map_err(|e| e.to_string())?;
+                let text = String::from_utf8_lossy(&bytes);
+                let format = filters::detect(&text);
+                state.lists.insert(
+                    url.clone(),
+                    ListCache {
+                        file,
+                        etag,
+                        title: filters::title(&text, url),
+                        rules: filters::rule_count(&text, format),
+                        format,
+                        updated_at: now_ms,
+                        error: None,
+                    },
+                );
+                changed = true;
+            }
+            Err(e) => {
+                tracing::warn!("{}", describe(url, &e));
+                failed = true;
+                let cache = state.lists.entry(url.clone()).or_insert_with(|| ListCache {
+                    file,
+                    ..ListCache::default()
+                });
+                cache.error = Some(download_failed(&e));
+            }
         }
     }
-    // Every list arrived: only now is the cache changed.
-    let changed = !fetched.is_empty();
-    for (url, file, bytes, etag) in fetched {
-        store::atomic_write(&dir.join(&file), &bytes).map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&bytes);
-        let format = filters::detect(&text);
-        state.lists.insert(
-            url.clone(),
-            ListCache {
-                file,
-                etag,
-                title: filters::title(&text, &url),
-                rules: filters::rule_count(&text, format),
-                format,
-                updated_at: now_ms,
-                error: None,
-            },
-        );
-    }
-    if everything {
+    // A failed check is tried again at the next start (ADB-06).
+    if everything && !failed {
         state.fetched_at = now_ms;
     }
     let stale = state.engine_version != ENGINE_VERSION
@@ -415,6 +438,8 @@ pub fn refresh(
             }
         }
         if texts.is_empty() && !enabled.is_empty() {
+            let json = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
+            store::atomic_write(&dir.join(STATE_FILE), &json).map_err(|e| e.to_string())?;
             return Err(UNAVAILABLE.to_owned());
         }
         let serialized = build(&texts).serialize();
@@ -435,7 +460,17 @@ pub fn refresh(
         engine,
         rows: rows(&state, lists),
         engine_bytes,
+        fetched_at: state.fetched_at,
     })
+}
+
+/// The row's message for a failed download (FLT-08).
+fn download_failed(error: &NetError) -> String {
+    let reason = match error {
+        NetError::TooLarge { limit_mib } => format!("list larger than {limit_mib} MiB"),
+        other => other.to_string(),
+    };
+    format!("Download failed: {reason}")
 }
 
 fn describe(url: &str, error: &NetError) -> String {
@@ -784,19 +819,17 @@ mod tests {
     fn adb_06_a_failed_download_keeps_the_cache_and_retries_next_start() {
         let dir = tempfile::tempdir().expect("tempdir");
         let failing = Lists::new(vec![
-            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[0].0, Err(NetError::Other("timed out".into()))),
             (DEFAULTS[1].0, Err(NetError::TooLarge { limit_mib: 16 })),
         ]);
         assert_eq!(
             refresh(dir.path(), &failing, 1, &two(), Fetch::Due, false),
-            Err(format!("{}: list larger than 16 MiB", DEFAULTS[1].0))
+            Err(UNAVAILABLE.to_owned()),
+            "no list has a copy"
         );
         assert_eq!(cached_engine(dir.path(), &two()), None);
         assert!(due(dir.path(), 2, &two()), "tried again at the next start");
-        assert!(
-            !dir.path().join(list_file(DEFAULTS[0].0)).exists(),
-            "a half-fetched set changes nothing"
-        );
+        assert!(!dir.path().join(list_file(DEFAULTS[0].0)).exists());
         // With a cached engine, a later failure leaves it in place.
         let good = Lists::new(vec![
             (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
@@ -805,11 +838,148 @@ mod tests {
         refresh(dir.path(), &good, 3, &two(), Fetch::Due, false).expect("good");
         let cached = cached_engine(dir.path(), &two()).expect("cached");
         let down = Lists::new(vec![]);
-        assert!(refresh(dir.path(), &down, 10 * DAY, &two(), Fetch::Due, false).is_err());
+        let report = refresh(dir.path(), &down, 10 * DAY, &two(), Fetch::Due, false)
+            .expect("the cached lists serve");
+        assert_eq!(report.engine, None, "nothing changed");
         assert_eq!(cached_engine(dir.path(), &two()), Some(cached));
-        assert!(due(dir.path(), 10 * DAY, &two()));
+        assert!(
+            due(dir.path(), 10 * DAY, &two()),
+            "tried again at the next start"
+        );
         assert_eq!(UNAVAILABLE, "Ad blocker: filter lists unavailable");
     }
+
+    #[test]
+    fn flt_08_a_failed_list_keeps_its_copy_and_shows_why_until_a_download_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Lists::new(vec![
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("||t.example^\n", "p1")),
+        ]);
+        refresh(dir.path(), &first, 1, &two(), Fetch::Due, false).expect("first");
+        let mixed = Lists::new(vec![
+            (DEFAULTS[0].0, body("||new.example^\n", "e2")),
+            (DEFAULTS[1].0, Err(NetError::Status(404))),
+        ]);
+        let report = refresh(dir.path(), &mixed, 2, &two(), Fetch::All, false).expect("mixed");
+        assert_eq!(
+            report.rows[1].error.as_deref(),
+            Some("Download failed: HTTP 404")
+        );
+        assert_eq!(report.rows[1].updated_at, 1, "the old copy's time");
+        assert_eq!(report.rows[0].error, None);
+        let mut blocker = AdBlocker::default();
+        blocker
+            .load(&report.engine.expect("rebuilt"))
+            .expect("load");
+        assert!(
+            blocker.should_block("https://t.example/x", Source::Document(PAGE), "script"),
+            "the failed list's last copy still applies"
+        );
+        assert!(blocker.should_block("https://new.example/x", Source::Document(PAGE), "script"));
+        for (error, shown) in [
+            (
+                NetError::TooLarge { limit_mib: 16 },
+                "Download failed: list larger than 16 MiB",
+            ),
+            (
+                NetError::Other("timed out".into()),
+                "Download failed: timed out",
+            ),
+        ] {
+            let failing = Lists::new(vec![
+                (DEFAULTS[0].0, Ok(Fetched::NotModified)),
+                (DEFAULTS[1].0, Err(error)),
+            ]);
+            let report = refresh(dir.path(), &failing, 3, &two(), Fetch::All, false).expect("kept");
+            assert_eq!(report.rows[1].error.as_deref(), Some(shown));
+            assert_eq!(
+                statuses(dir.path(), &two())[1].error.as_deref(),
+                Some(shown),
+                "saved"
+            );
+        }
+        let fixed = Lists::new(vec![
+            (DEFAULTS[0].0, Ok(Fetched::NotModified)),
+            (DEFAULTS[1].0, Ok(Fetched::NotModified)),
+        ]);
+        let report = refresh(dir.path(), &fixed, 4, &two(), Fetch::All, false).expect("fixed");
+        assert_eq!(report.rows[1].error, None, "cleared by a later success");
+    }
+
+    #[test]
+    fn flt_08_flt_09_a_list_with_no_copy_is_left_out_while_the_others_apply() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lists = Lists::new(vec![
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, Err(NetError::Status(503))),
+        ]);
+        let report = refresh(dir.path(), &lists, 1, &two(), Fetch::Due, false).expect("partial");
+        let mut blocker = AdBlocker::default();
+        blocker.load(&report.engine.expect("built")).expect("load");
+        assert!(blocker.should_block("https://ads.example/x", Source::Document(PAGE), "script"));
+        assert!(
+            dir.path().join(list_file(DEFAULTS[0].0)).exists(),
+            "the good list is stored"
+        );
+        assert_eq!(report.rows[1].rules, None);
+        assert_eq!(
+            report.rows[1].error.as_deref(),
+            Some("Download failed: HTTP 503")
+        );
+        // The next start asks again only for the one that failed.
+        assert!(due(dir.path(), 2, &two()));
+        let retry = Lists::new(vec![(DEFAULTS[1].0, body("||t.example^\n", "p1"))]);
+        let report = refresh(dir.path(), &retry, 2, &two(), Fetch::Due, false).expect("retry");
+        assert_eq!(report.rows[1].rules, Some(1));
+    }
+
+    #[test]
+    fn flt_10_update_now_checks_every_enabled_list_with_its_etag_and_records_the_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Lists::new(vec![
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("||t.example^\n", "p1")),
+        ]);
+        refresh(dir.path(), &first, 1, &two(), Fetch::Due, false).expect("first");
+        // A day later the weekly check is not due: nothing is requested.
+        let quiet = Lists::new(vec![]);
+        refresh(dir.path(), &quiet, DAY, &two(), Fetch::Due, false).expect("not due");
+        assert!(quiet.asked.borrow().is_empty());
+        let now = Lists::new(vec![
+            (DEFAULTS[0].0, Ok(Fetched::NotModified)),
+            (DEFAULTS[1].0, body("||t2.example^\n", "p2")),
+        ]);
+        let report = refresh(dir.path(), &now, DAY, &two(), Fetch::All, false).expect("now");
+        let asked: Vec<(String, Option<String>)> = now
+            .asked
+            .borrow()
+            .iter()
+            .map(|(u, e, _)| (u.clone(), e.clone()))
+            .collect();
+        assert_eq!(
+            asked,
+            vec![
+                (DEFAULTS[0].0.to_owned(), Some("e1".into())),
+                (DEFAULTS[1].0.to_owned(), Some("p1".into())),
+            ]
+        );
+        let mut blocker = AdBlocker::default();
+        blocker
+            .load(&report.engine.expect("changed"))
+            .expect("load");
+        assert!(blocker.should_block("https://t2.example/x", Source::Document(PAGE), "script"));
+        assert_eq!(
+            (report.rows[0].updated_at, report.rows[1].updated_at),
+            (1, DAY)
+        );
+        assert!(
+            !due(dir.path(), DAY + 6 * DAY, &two()),
+            "the check time is recorded"
+        );
+        assert_eq!(report.fetched_at, DAY);
+    }
+
     #[test]
     fn flt_04_an_added_list_is_the_only_download_and_the_engine_has_every_enabled_list() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -977,6 +1147,31 @@ mod tests {
     }
 
     #[test]
+    fn flt_14_a_refresh_requests_only_the_enabled_lists_urls() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut set = two();
+        set.push(FilterList {
+            url: "https://lists.example/off.txt".into(),
+            enabled: false,
+        });
+        let lists = Lists::new(vec![
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("||t.example^\n", "p1")),
+        ]);
+        refresh(dir.path(), &lists, 1, &set, Fetch::All, false).expect("refresh");
+        let mut asked: Vec<String> = lists
+            .asked
+            .borrow()
+            .iter()
+            .map(|(u, _, _)| u.clone())
+            .collect();
+        asked.sort();
+        let mut expected = vec![DEFAULTS[0].0.to_owned(), DEFAULTS[1].0.to_owned()];
+        expected.sort();
+        assert_eq!(asked, expected);
+    }
+
+    #[test]
     fn flt_01_each_list_has_its_own_hashed_cache_file() {
         let a = list_file("https://lists.example/a.txt");
         assert_ne!(a, list_file("https://lists.example/b.txt"));
@@ -1054,6 +1249,7 @@ mod controller_tests {
             engine: Some(engine_bytes()),
             rows: vec![],
             engine_bytes: 0,
+            fetched_at: 1,
         }));
         browser.handle(AppEvent::Job(job), &mut rig.ports());
         assert!(browser.blocker().borrow().is_loaded());

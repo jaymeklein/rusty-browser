@@ -140,6 +140,30 @@ mod tests {
     }
 
     #[test]
+    fn flt_14_a_list_download_requests_exactly_its_url_without_cookies() {
+        use browser_core::install::Downloader as _;
+        let downloader = UreqDownloader::default();
+        // The first answer sets a cookie; the second request must not send it back.
+        for _ in 0..2 {
+            let (base, headers) = serve_once(http("200 OK", b"||ads.example^\n"));
+            let url = base.replace("/crx", "/lists/pro.txt?v=1");
+            let fetched = downloader.fetch(&url, None, 16 * 1024 * 1024);
+            assert!(matches!(fetched, Ok(Fetched::Body { .. })), "{fetched:?}");
+            let headers = headers.recv().expect("headers");
+            assert_eq!(
+                headers.first().map(String::as_str),
+                Some("GET /lists/pro.txt?v=1 HTTP/1.1")
+            );
+            assert!(
+                !headers
+                    .iter()
+                    .any(|h| h.to_ascii_lowercase().starts_with("cookie")),
+                "{headers:?}"
+            );
+        }
+    }
+
+    #[test]
     fn adb_04_sends_the_stored_etag_and_reads_304_and_the_new_etag() {
         let downloader = UreqDownloader::default();
         let (url, headers) =

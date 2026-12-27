@@ -234,7 +234,7 @@ fn run_window() -> anyhow::Result<()> {
         let due = adblock::due(&paths.adblock, now, &lists);
         let rows = adblock::statuses(&paths.adblock, &lists);
         let engine_bytes = cached.as_ref().map_or(0, |b| b.len() as u64);
-        browser.set_filter_rows(rows, engine_bytes);
+        browser.set_filter_rows(rows, engine_bytes, adblock::fetched_at(&paths.adblock));
         browser.start_adblock(cached, due, &mut ports);
     }
     APP.set(Some(app));

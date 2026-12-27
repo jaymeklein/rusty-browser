@@ -34,6 +34,8 @@ pub enum Command {
     SetFilterListEnabled { url: String, enabled: bool },
     /// Remove a filter list the user added (FLT-07).
     RemoveFilterList { url: String },
+    /// Check every enabled list now (FLT-10).
+    UpdateFilterLists,
     /// Install from a store link or ID (EXT-02, EXT-03).
     InstallExtension { input: String },
     /// List installed extensions (EXTM-01, EXTM-02).

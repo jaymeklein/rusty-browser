@@ -193,7 +193,16 @@ struct FilterState {
     queued: Option<(adblock::Fetch, bool)>,
     rows: Vec<adblock::ListStatus>,
     engine_bytes: u64,
+    /// When every enabled list was last checked (FLT-10).
+    fetched_at: i64,
+    /// The ad blocker has started; until then the tick starts no job.
+    started: bool,
+    /// When the tick last started a weekly check, so a failing one runs at most hourly.
+    tick_check_at: i64,
 }
+
+/// How often the tick looks for a due weekly check (FLT-10).
+const LIST_CHECK_EVERY_MS: i64 = 60 * 60 * 1000;
 
 impl Browser {
     pub fn new() -> Self {
@@ -299,6 +308,7 @@ impl Browser {
                         }
                         self.filters.rows = report.rows;
                         self.filters.engine_bytes = report.engine_bytes;
+                        self.filters.fetched_at = report.fetched_at;
                     }
                     Err(e) => tracing::warn!("filter lists: {e}"),
                 }
@@ -491,6 +501,7 @@ impl Browser {
             AppEvent::Engine(view, event) => self.engine_event(view, event, out),
             AppEvent::Tick => {
                 self.tick(out);
+                self.check_lists_due(out);
                 self.flush(out);
             }
             AppEvent::Ipc { view, source, body } => self.ipc(view, &source, &body, out),
@@ -659,6 +670,10 @@ impl Browser {
                 }
                 self.filters_reply(None)
             }
+            Command::UpdateFilterLists => {
+                self.filter_job(adblock::Fetch::All, false, out);
+                self.filters_reply(None)
+            }
             Command::RemoveFilterList { url } => {
                 if self.settings.remove_list(&url) {
                     self.filters.rows.retain(|r| r.url != url);
@@ -787,10 +802,31 @@ impl Browser {
             .filter_lists(self.settings.filter_lists(), fetch, rebuild);
     }
 
-    /// The rows saved by the last refresh, shown until the first job reports (FLT-01).
-    pub fn set_filter_rows(&mut self, rows: Vec<adblock::ListStatus>, engine_bytes: u64) {
+    /// The rows saved by the last refresh, shown until the first job reports (FLT-01), and
+    /// when the lists were last checked (FLT-10).
+    pub fn set_filter_rows(
+        &mut self,
+        rows: Vec<adblock::ListStatus>,
+        engine_bytes: u64,
+        fetched_at: i64,
+    ) {
         self.filters.rows = rows;
         self.filters.engine_bytes = engine_bytes;
+        self.filters.fetched_at = fetched_at;
+    }
+
+    /// Start the weekly check when it falls due while the browser stays open (FLT-10).
+    fn check_lists_due(&mut self, out: &mut Ports<'_>) {
+        let now = out.clock.unix_ms();
+        if !self.filters.started
+            || self.filters.running
+            || now - self.filters.tick_check_at < LIST_CHECK_EVERY_MS
+            || now - self.filters.fetched_at <= adblock::REFRESH_AFTER_MS
+        {
+            return;
+        }
+        self.filters.tick_check_at = now;
+        self.filter_job(adblock::Fetch::Due, false, out);
     }
 
     fn settings_reply(&self, error: Option<&str>, saved: bool) -> Reply {
@@ -888,6 +924,8 @@ impl Browser {
             },
             None => false,
         };
+        self.filters.started = true;
+        self.filters.tick_check_at = out.clock.unix_ms();
         if due || !loaded {
             let fetch = if due {
                 adblock::Fetch::Due
@@ -2174,6 +2212,7 @@ mod tests {
             engine_bytes: engine.len() as u64,
             engine: Some(engine),
             rows,
+            fetched_at: 1,
         }))
     }
 
@@ -2223,6 +2262,7 @@ mod tests {
             engine: None,
             rows: vec![row],
             engine_bytes: 3_250_000,
+            fetched_at: 1,
         }));
         b.handle(AppEvent::Job(done), &mut rig.ports());
         let reply = last_reply(&rig, view);
@@ -2438,5 +2478,57 @@ mod tests {
         let saved = rig.storage.json(StoreId::Settings.file());
         assert_eq!(saved["filter_lists"][6]["url"], HOSTS_LIST);
         assert_eq!(rig.shell.status, "");
+    }
+
+    #[test]
+    fn flt_10_update_now_checks_every_list_and_the_weekly_check_runs_while_open() {
+        let (mut b, mut rig) = started();
+        b.set_filter_rows(vec![], 0, crate::ports::Clock::unix_ms(&rig.clock));
+        b.start_adblock(
+            Some(crate::adblock::build(&[]).serialize()),
+            false,
+            &mut rig.ports(),
+        );
+        assert!(rig.jobs.filter_lists.is_empty(), "checked recently");
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        let reply = send(
+            &mut b,
+            &mut rig,
+            serde_json::json!({"cmd": "updateFilterLists"}),
+        );
+        assert_eq!(reply["updating"], true);
+        assert_eq!(
+            rig.jobs.filter_lists,
+            vec![(crate::adblock::Fetch::All, false)]
+        );
+        let mut done = filter_report(&[], vec![]);
+        if let JobResult::FilterEngine(Ok(report)) = &mut done {
+            report.fetched_at = crate::ports::Clock::unix_ms(&rig.clock);
+        }
+        b.handle(AppEvent::Job(done), &mut rig.ports());
+        // Six days on: not due.
+        rig.clock
+            .advance(std::time::Duration::from_secs(6 * 24 * 3600));
+        tick(&mut b, &mut rig);
+        assert_eq!(rig.jobs.filter_lists.len(), 1);
+        // Past seven days: the tick starts the weekly check, then waits an hour to try again.
+        rig.clock
+            .advance(std::time::Duration::from_secs(24 * 3600 + 1));
+        tick(&mut b, &mut rig);
+        assert_eq!(rig.jobs.filter_lists.len(), 2);
+        assert_eq!(
+            rig.jobs.filter_lists[1],
+            (crate::adblock::Fetch::Due, false)
+        );
+        b.handle(
+            AppEvent::Job(JobResult::FilterEngine(Err("offline".into()))),
+            &mut rig.ports(),
+        );
+        rig.clock.advance(std::time::Duration::from_secs(30 * 60));
+        tick(&mut b, &mut rig);
+        assert_eq!(rig.jobs.filter_lists.len(), 2, "at most hourly");
+        rig.clock.advance(std::time::Duration::from_secs(31 * 60));
+        tick(&mut b, &mut rig);
+        assert_eq!(rig.jobs.filter_lists.len(), 3);
     }
 }
