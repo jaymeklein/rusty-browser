@@ -12,7 +12,7 @@ Before S1, one scaffolding commit holds the specs, `scripts/cargo.sh`, `scripts/
 
 - [x] **S1** Walking skeleton: the native window opens with one tab in the shared engine, and the address bar navigates it - TAB-01, NAV-01..05, MEM-01, MEM-02, SESS-01
   Where: `browser-core/{browser,ports,tabs,omnibox}.rs`; `rusty-browser/{lib,main,paths}.rs`, `win/`, `engine/` (environment, tab view), `build.rs` + app manifest; `tests/engine.rs` harness; `scripts/measure-shell-memory.ps1`
-- [ ] **S2** Tabs and navigation: new, close, select, titles, popups-as-tabs, back/forward/reload/stop, address-bar focus and URL sync - TAB-02..07, NAV-06..09
+- [x] **S2** Tabs and navigation: new, close, select, titles, popups-as-tabs, back/forward/reload/stop, address-bar focus and URL sync - TAB-02..07, NAV-06..09
   Where: `browser.rs`, `tabs.rs`; `win/` tab control, buttons, accelerators, AcceleratorKeyPressed; `engine/` navigation events (design R2)
 - [ ] **S3** Memory policy: suspend, discard, re-create, audio exemption, keep awake - MEM-03..07, MEM-10
   Where: `memory.rs`, `browser.rs` tick; `win/` tab context menu and WM_TIMER; `engine/` TrySuspend, audio events
@@ -44,6 +44,6 @@ Proof: walk
 
 ## Handoff
 
-**Settled mid-build:** none
+**Settled mid-build:** push each slice commit to GitHub - user: "start commiting to github", then "Start commiting to github: https://github.com/jaymeklein/rusty-browser" (remote `origin`, branch `main`)
 **Dispatched:** none
 **Walked:** not yet

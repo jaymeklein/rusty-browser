@@ -4,6 +4,7 @@
 //! be tested without a window or a web engine.
 
 pub mod browser;
+pub mod keys;
 pub mod omnibox;
 pub mod ports;
 pub mod tabs;

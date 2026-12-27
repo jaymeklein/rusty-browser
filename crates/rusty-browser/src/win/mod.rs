@@ -1,4 +1,4 @@
-//! The native Win32 browser window (MEM-02): tab strip and address bar drawn by the OS.
+//! The native Win32 browser window (MEM-02): tab strip, buttons and address bar drawn by the OS.
 //!
 //! The window procedure never touches the controller. It lays out the native controls itself
 //! and turns user input into queued messages.
@@ -6,28 +6,32 @@
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::Sender;
 
+use browser_core::keys::{self, Key};
 use browser_core::{Action, AppEvent, Shell, TabView};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HFONT, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     EM_SETSEL, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_INSERTITEMW, TCM_SETCURSEL, TCS_FOCUSNEVER,
-    WC_TABCONTROLW,
+    NMHDR, TCHITTESTINFO, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_HITTEST,
+    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCS_FOCUSNEVER, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    ES_AUTOHSCROLL, GetClientRect, GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, LoadCursorW,
-    MoveWindow, NONCLIENTMETRICSW, PostQuitMessage, RegisterClassExW, SPI_GETNONCLIENTMETRICS,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_SETFONT, WM_SIZE,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW,
-    WS_TABSTOP, WS_VISIBLE,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, ES_AUTOHSCROLL, GetClientRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
+    IDC_ARROW, IsChild, LoadCursorW, MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY, WM_SETFONT,
+    WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -38,7 +42,25 @@ const CLASS_NAME: PCWSTR = w!("RustyBrowserMainWindow");
 /// Logical (96-dpi) sizes of the browser chrome.
 const TAB_STRIP_HEIGHT: i32 = 28;
 const TOOLBAR_HEIGHT: i32 = 34;
+const BUTTON_WIDTH: i32 = 32;
 const MARGIN: i32 = 4;
+
+/// Control IDs, delivered with WM_COMMAND.
+const ID_TABS: u16 = 100;
+const ID_BACK: u16 = 101;
+const ID_FORWARD: u16 = 102;
+const ID_RELOAD: u16 = 103;
+const ID_NEW_TAB: u16 = 104;
+const ID_CLOSE_TAB: u16 = 105;
+const ID_ADDRESS: u16 = 106;
+
+/// Edit-control notification codes (HIWORD of WM_COMMAND's wparam).
+const EN_SETFOCUS: u16 = 0x0100;
+const EN_KILLFOCUS: u16 = 0x0200;
+const EN_CHANGE: u16 = 0x0300;
+
+const RELOAD_GLYPH: &str = "⟳";
+const STOP_GLYPH: &str = "✕";
 
 /// The native controls of the main window.
 #[derive(Debug, Clone, Copy)]
@@ -46,13 +68,34 @@ pub struct Controls {
     pub main: HWND,
     pub tabs: HWND,
     pub address: HWND,
+    back: HWND,
+    forward: HWND,
+    reload: HWND,
+    new_tab: HWND,
+    close_tab: HWND,
     font: HFONT,
+}
+
+impl Controls {
+    fn children(&self) -> [HWND; 7] {
+        [
+            self.tabs,
+            self.address,
+            self.back,
+            self.forward,
+            self.reload,
+            self.new_tab,
+            self.close_tab,
+        ]
+    }
 }
 
 thread_local! {
     static CONTROLS: Cell<Option<Controls>> = const { Cell::new(None) };
     static SINK: RefCell<Option<EventSink>> = const { RefCell::new(None) };
     static ON_WAKE: Cell<Option<fn()>> = const { Cell::new(None) };
+    /// Set while the browser itself writes the address bar, so EN_CHANGE is not a user edit.
+    static WRITING_ADDRESS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Register the function the window procedure calls on [`WM_APP_WAKE`].
@@ -68,6 +111,73 @@ fn queue(msg: Msg) {
     });
 }
 
+fn queue_action(action: Action) {
+    queue(Msg::Core(AppEvent::Action(action)));
+}
+
+/// The current modifier state for a key press.
+pub fn key_with_modifiers(vk: u16) -> Key {
+    // SAFETY: GetKeyState only reads this thread's keyboard state.
+    let down = |k: u16| unsafe { GetKeyState(i32::from(k)) } < 0;
+    Key {
+        vk,
+        ctrl: down(VK_CONTROL.0),
+        shift: down(VK_SHIFT.0),
+        alt: down(VK_MENU.0),
+    }
+}
+
+/// Handle a browser shortcut typed while a native control has focus (NAV-06, NAV-08, TAB-02,
+/// TAB-03, TAB-05). Returns true when the message was consumed.
+pub fn translate_shortcut(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
+        return false;
+    }
+    let Some(c) = CONTROLS.get() else {
+        return false;
+    };
+    // SAFETY: IsChild only reads window relationships.
+    let ours = msg.hwnd == c.main || unsafe { IsChild(c.main, msg.hwnd) }.as_bool();
+    if !ours {
+        return false;
+    }
+    match keys::shortcut(key_with_modifiers(msg.wParam.0 as u16)) {
+        Some(action) => {
+            queue_action(action);
+            true
+        }
+        None => false,
+    }
+}
+
+fn child(
+    instance: HINSTANCE,
+    parent: HWND,
+    class: PCWSTR,
+    text: &str,
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+    id: u16,
+) -> windows_core::Result<HWND> {
+    // SAFETY: creates a child of a live window; the HSTRING outlives the call.
+    unsafe {
+        CreateWindowExW(
+            ex_style,
+            class,
+            &HSTRING::from(text),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            Some(HMENU(usize::from(id) as _)),
+            Some(instance),
+            None,
+        )
+    }
+}
+
 /// Create the (hidden) main window and its controls. Input is queued on `tx`.
 pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
     // SAFETY: plain Win32 calls on the UI thread with valid, live arguments; every handle
@@ -78,12 +188,12 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             dwICC: ICC_TAB_CLASSES | ICC_STANDARD_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
-        let instance = GetModuleHandleW(None)?;
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(main_proc),
-            hInstance: instance.into(),
+            hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
             lpszClassName: CLASS_NAME,
@@ -102,43 +212,64 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             860,
             None,
             None,
-            Some(instance.into()),
+            Some(instance),
             None,
         )?;
         SINK.set(Some(EventSink::new(tx, main)));
-        let tabs = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+        let plain = WINDOW_EX_STYLE(0);
+        let button = WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32);
+        let tab_style = WINDOW_STYLE(TCS_FOCUSNEVER);
+        let tabs = child(
+            instance,
+            main,
             WC_TABCONTROLW,
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WINDOW_STYLE(TCS_FOCUSNEVER),
-            0,
-            0,
-            0,
-            0,
-            Some(main),
-            None,
-            Some(instance.into()),
-            None,
+            "",
+            tab_style,
+            plain,
+            ID_TABS,
         )?;
-        let address = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+        let back = child(instance, main, w!("BUTTON"), "←", button, plain, ID_BACK)?;
+        let forward = child(instance, main, w!("BUTTON"), "→", button, plain, ID_FORWARD)?;
+        let reload = child(
+            instance,
+            main,
+            w!("BUTTON"),
+            RELOAD_GLYPH,
+            button,
+            plain,
+            ID_RELOAD,
+        )?;
+        let new_tab = child(instance, main, w!("BUTTON"), "+", button, plain, ID_NEW_TAB)?;
+        let close_tab = child(
+            instance,
+            main,
+            w!("BUTTON"),
+            "✕",
+            button,
+            plain,
+            ID_CLOSE_TAB,
+        )?;
+        let edit_style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+        let address = child(
+            instance,
+            main,
             w!("EDIT"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            0,
-            0,
-            0,
-            0,
-            Some(main),
-            None,
-            Some(instance.into()),
-            None,
+            "",
+            edit_style,
+            WS_EX_CLIENTEDGE,
+            ID_ADDRESS,
         )?;
         let _ = SetWindowSubclass(address, Some(address_proc), 1, 0);
+        let _ = SetWindowSubclass(tabs, Some(tabs_proc), 2, 0);
         let controls = Controls {
             main,
             tabs,
             address,
+            back,
+            forward,
+            reload,
+            new_tab,
+            close_tab,
             font: HFONT::default(),
         };
         let controls = apply_font(controls);
@@ -179,15 +310,20 @@ fn layout(c: Controls) {
         let tabs_h = scale(c.main, TAB_STRIP_HEIGHT);
         let bar_h = scale(c.main, TOOLBAR_HEIGHT);
         let margin = scale(c.main, MARGIN);
-        let _ = MoveWindow(c.tabs, 0, 0, width, tabs_h, true);
-        let _ = MoveWindow(
-            c.address,
-            margin,
-            tabs_h + margin,
-            (width - 2 * margin).max(0),
-            bar_h - 2 * margin,
-            true,
-        );
+        let button = scale(c.main, BUTTON_WIDTH);
+        let strip_w = (width - 2 * button - margin).max(0);
+        let _ = MoveWindow(c.tabs, 0, 0, strip_w, tabs_h, true);
+        let _ = MoveWindow(c.new_tab, strip_w, 1, button, tabs_h - 2, true);
+        let _ = MoveWindow(c.close_tab, strip_w + button, 1, button, tabs_h - 2, true);
+        let row_y = tabs_h + margin;
+        let row_h = bar_h - 2 * margin;
+        for (i, hwnd) in [c.back, c.forward, c.reload].into_iter().enumerate() {
+            let x = margin + i as i32 * (button + margin);
+            let _ = MoveWindow(hwnd, x, row_y, button, row_h, true);
+        }
+        let address_x = margin + 3 * (button + margin);
+        let address_w = (width - address_x - margin).max(0);
+        let _ = MoveWindow(c.address, address_x, row_y, address_w, row_h, true);
     }
 }
 
@@ -211,7 +347,7 @@ fn apply_font(mut c: Controls) -> Controls {
         .is_ok()
         {
             let font = CreateFontIndirectW(&metrics.lfMessageFont);
-            for hwnd in [c.tabs, c.address] {
+            for hwnd in c.children() {
                 SendMessageW(
                     hwnd,
                     WM_SETFONT,
@@ -236,6 +372,21 @@ fn window_text(hwnd: HWND) -> String {
         let copied = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
         String::from_utf16_lossy(&buf[..copied])
     }
+}
+
+fn on_command(id: u16, code: u16) {
+    let action = match (id, code) {
+        (ID_BACK, _) => Action::Back,
+        (ID_FORWARD, _) => Action::Forward,
+        (ID_RELOAD, _) => Action::ReloadOrStop,
+        (ID_NEW_TAB, _) => Action::NewTab,
+        (ID_CLOSE_TAB, _) => Action::CloseActive,
+        (ID_ADDRESS, EN_SETFOCUS) => Action::AddressFocused,
+        (ID_ADDRESS, EN_KILLFOCUS) => Action::AddressBlurred,
+        (ID_ADDRESS, EN_CHANGE) if !WRITING_ADDRESS.get() => Action::AddressEdited,
+        _ => return,
+    };
+    queue_action(action);
 }
 
 unsafe extern "system" fn main_proc(
@@ -274,6 +425,28 @@ unsafe extern "system" fn main_proc(
             queue(Msg::Resized);
             LRESULT(0)
         }
+        WM_COMMAND => {
+            on_command(
+                (wparam.0 & 0xFFFF) as u16,
+                ((wparam.0 >> 16) & 0xFFFF) as u16,
+            );
+            LRESULT(0)
+        }
+        WM_NOTIFY => {
+            // SAFETY: for WM_NOTIFY, lparam points to an NMHDR owned by the sender.
+            let header = unsafe { &*(lparam.0 as *const NMHDR) };
+            if let Some(c) = CONTROLS.get()
+                && header.hwndFrom == c.tabs
+                && header.code == TCN_SELCHANGE
+            {
+                // SAFETY: querying our own tab control.
+                let index = unsafe { SendMessageW(c.tabs, TCM_GETCURSEL, None, None) }.0;
+                if index >= 0 {
+                    queue_action(Action::SelectAt(index as usize));
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_WAKE => {
             if let Some(handler) = ON_WAKE.get() {
                 handler();
@@ -307,9 +480,7 @@ unsafe extern "system" fn address_proc(
 ) -> LRESULT {
     match msg {
         WM_KEYDOWN if wparam.0 == usize::from(VK_RETURN.0) => {
-            queue(Msg::Core(AppEvent::Action(Action::Submit(window_text(
-                hwnd,
-            )))));
+            queue_action(Action::Submit(window_text(hwnd)));
             LRESULT(0)
         }
         // Swallow the Enter character so the edit control does not beep.
@@ -317,6 +488,34 @@ unsafe extern "system" fn address_proc(
         // SAFETY: default handling by the edit control.
         _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Middle-clicking a tab closes it (TAB-03).
+unsafe extern "system" fn tabs_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_MBUTTONUP {
+        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        let mut hit = TCHITTESTINFO {
+            pt: POINT { x, y },
+            ..Default::default()
+        };
+        let hit_ptr = LPARAM(&mut hit as *mut _ as isize);
+        // SAFETY: `hit` lives across the call to our own tab control.
+        let index = unsafe { SendMessageW(hwnd, TCM_HITTEST, None, Some(hit_ptr)) }.0;
+        if index >= 0 {
+            queue_action(Action::CloseAt(index as usize));
+        }
+        return LRESULT(0);
+    }
+    // SAFETY: default handling by the tab control.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 /// Implements [`Shell`] on the native controls.
@@ -344,22 +543,20 @@ impl Shell for Win32Shell {
                     pszText: PWSTR(text.as_mut_ptr()),
                     ..Default::default()
                 };
-                SendMessageW(
-                    hwnd,
-                    TCM_INSERTITEMW,
-                    Some(WPARAM(index)),
-                    Some(LPARAM(&item as *const _ as isize)),
-                );
+                let item_ptr = LPARAM(&item as *const _ as isize);
+                SendMessageW(hwnd, TCM_INSERTITEMW, Some(WPARAM(index)), Some(item_ptr));
             }
             SendMessageW(hwnd, TCM_SETCURSEL, Some(WPARAM(active)), None);
         }
     }
 
     fn set_address(&mut self, text: &str) {
+        WRITING_ADDRESS.set(true);
         // SAFETY: the HSTRING outlives the call.
         unsafe {
             let _ = SetWindowTextW(self.controls.address, &HSTRING::from(text));
         }
+        WRITING_ADDRESS.set(false);
     }
 
     fn focus_address(&mut self, select_all: bool) {
@@ -374,6 +571,23 @@ impl Shell for Win32Shell {
                     Some(LPARAM(-1)),
                 );
             }
+        }
+    }
+
+    fn set_nav(&mut self, can_back: bool, can_fwd: bool, loading: bool) {
+        // SAFETY: enabling and relabelling our own buttons.
+        unsafe {
+            let _ = EnableWindow(self.controls.back, can_back);
+            let _ = EnableWindow(self.controls.forward, can_fwd);
+            let glyph = if loading { STOP_GLYPH } else { RELOAD_GLYPH };
+            let _ = SetWindowTextW(self.controls.reload, &HSTRING::from(glyph));
+        }
+    }
+
+    fn close_window(&mut self) {
+        // SAFETY: asks our own window to close once the current message is done.
+        unsafe {
+            let _ = PostMessageW(Some(self.controls.main), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
 }

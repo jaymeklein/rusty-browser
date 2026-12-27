@@ -2,22 +2,56 @@
 
 use crate::omnibox;
 use crate::ports::{Ports, ViewId, ViewKind};
-use crate::tabs::{Tab, TabId, TabStrip};
+use crate::tabs::{Closed, Tab, TabId, TabStrip};
 
 /// What a new tab loads (TAB-01, TAB-02).
 pub const NEW_TAB_URL: &str = "https://duckduckgo.com/";
 
-/// Something the user did in the native window.
+/// Something the user did in the native window or with a shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// The user pressed Enter in the address bar with this text.
     Submit(String),
+    NewTab,
+    CloseActive,
+    /// Close the tab at this strip position (close control, middle click).
+    CloseAt(usize),
+    /// Select the tab at this strip position (click, Ctrl+1…Ctrl+8).
+    SelectAt(usize),
+    SelectLast,
+    NextTab,
+    PrevTab,
+    Back,
+    Forward,
+    /// F5 or Ctrl+R.
+    Reload,
+    /// The reload button: Stop while loading (NAV-07).
+    ReloadOrStop,
+    FocusAddress,
+    /// The address bar gained keyboard focus.
+    AddressFocused,
+    /// The address bar lost keyboard focus.
+    AddressBlurred,
+    /// The user changed the address-bar text.
+    AddressEdited,
 }
 
 /// Something a web view reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     TitleChanged(String),
+    /// The view's top-level URL changed, including same-document navigations.
+    UrlChanged(String),
+    HistoryChanged {
+        can_back: bool,
+        can_fwd: bool,
+    },
+    LoadStarted,
+    LoadFinished {
+        ok: bool,
+    },
+    /// The page asked to open a new window (`target="_blank"`, `window.open`).
+    NewWindowRequested(String),
 }
 
 /// One input to the controller.
@@ -32,6 +66,9 @@ pub enum AppEvent {
 pub struct Browser {
     tabs: TabStrip,
     next_id: u64,
+    address_focused: bool,
+    /// The user edited the address bar since it gained focus (NAV-09).
+    address_dirty: bool,
 }
 
 impl Browser {
@@ -45,19 +82,101 @@ impl Browser {
 
     /// Open the window's first tab (TAB-01).
     pub fn start(&mut self, out: &mut Ports<'_>) {
-        self.open_tab(NEW_TAB_URL, out);
+        self.open_tab(None, NEW_TAB_URL, out);
         out.shell.focus_address(true);
     }
 
     pub fn handle(&mut self, event: AppEvent, out: &mut Ports<'_>) {
         match event {
-            AppEvent::Action(Action::Submit(text)) => self.submit(&text, out),
-            AppEvent::Engine(view, EngineEvent::TitleChanged(title)) => {
+            AppEvent::Action(action) => self.act(action, out),
+            AppEvent::Engine(view, event) => self.engine_event(view, event, out),
+        }
+    }
+
+    fn act(&mut self, action: Action, out: &mut Ports<'_>) {
+        match action {
+            Action::Submit(text) => self.submit(&text, out),
+            Action::NewTab => {
+                self.open_tab(Some(self.tabs.active_index()), NEW_TAB_URL, out);
+                out.shell.focus_address(true);
+            }
+            Action::CloseActive => self.close(self.tabs.active_index(), out),
+            Action::CloseAt(index) => self.close(index, out),
+            Action::SelectAt(index) => self.select(index, out),
+            Action::SelectLast => self.select(self.tabs.len().saturating_sub(1), out),
+            Action::NextTab => {
+                let n = self.tabs.len().max(1);
+                self.select((self.tabs.active_index() + 1) % n, out);
+            }
+            Action::PrevTab => {
+                let n = self.tabs.len().max(1);
+                self.select((self.tabs.active_index() + n - 1) % n, out);
+            }
+            Action::Back => self.with_active_view(out, |out, v| out.engine.back(v)),
+            Action::Forward => self.with_active_view(out, |out, v| out.engine.forward(v)),
+            Action::Reload => self.with_active_view(out, |out, v| out.engine.reload(v)),
+            Action::ReloadOrStop => {
+                let loading = self.tabs.active().is_some_and(|t| t.loading);
+                self.with_active_view(out, |out, v| {
+                    if loading {
+                        out.engine.stop(v)
+                    } else {
+                        out.engine.reload(v)
+                    }
+                });
+            }
+            Action::FocusAddress => out.shell.focus_address(true),
+            Action::AddressFocused => {
+                self.address_focused = true;
+                self.address_dirty = false;
+            }
+            Action::AddressBlurred => {
+                self.address_focused = false;
+                self.address_dirty = false;
+            }
+            Action::AddressEdited => self.address_dirty = self.address_focused,
+        }
+    }
+
+    fn engine_event(&mut self, view: ViewId, event: EngineEvent, out: &mut Ports<'_>) {
+        let Some(index) = self.tabs.index_of_view(view) else {
+            return;
+        };
+        let is_active = index == self.tabs.active_index();
+        match event {
+            EngineEvent::NewWindowRequested(url) => {
+                self.open_tab(Some(index), &url, out);
+                return;
+            }
+            EngineEvent::TitleChanged(title) => {
                 if let Some(tab) = self.tabs.by_view_mut(view) {
                     tab.title = title;
                 }
                 self.show_tabs(out);
             }
+            EngineEvent::UrlChanged(url) => {
+                if let Some(tab) = self.tabs.by_view_mut(view) {
+                    tab.url = url.clone();
+                }
+                if is_active && !(self.address_focused && self.address_dirty) {
+                    out.shell.set_address(&url);
+                }
+                self.show_tabs(out);
+            }
+            EngineEvent::HistoryChanged { can_back, can_fwd } => {
+                if let Some(tab) = self.tabs.by_view_mut(view) {
+                    tab.can_back = can_back;
+                    tab.can_fwd = can_fwd;
+                }
+            }
+            EngineEvent::LoadStarted | EngineEvent::LoadFinished { .. } => {
+                if let Some(tab) = self.tabs.by_view_mut(view) {
+                    tab.loading = matches!(event, EngineEvent::LoadStarted);
+                }
+            }
+        }
+        if is_active {
+            self.show_nav(out);
         }
     }
 
@@ -72,26 +191,87 @@ impl Browser {
         if let Some(view) = tab.view {
             out.engine.navigate(view, &url);
         }
+        self.address_dirty = false;
         out.shell.set_address(&url);
     }
 
-    fn open_tab(&mut self, url: &str, out: &mut Ports<'_>) {
+    /// Open `url` in a new tab directly after the tab at `after`, and make it active.
+    fn open_tab(&mut self, after: Option<usize>, url: &str, out: &mut Ports<'_>) {
+        self.hide_active(out);
         let id = self.next_id();
         let view = ViewId(id);
         out.engine.create(view, ViewKind::Tab, url);
-        self.tabs.push_active(Tab {
-            id: TabId(id),
-            view: Some(view),
-            url: url.to_owned(),
-            title: String::new(),
-        });
-        out.shell.set_address(url);
+        self.tabs
+            .insert_after(after, Tab::new(TabId(id), Some(view), url));
+        self.show_active(out);
+    }
+
+    fn close(&mut self, index: usize, out: &mut Ports<'_>) {
+        let was_active = index == self.tabs.active_index();
+        match self.tabs.remove(index) {
+            None => {}
+            Some(Closed::Empty(tab)) => {
+                if let Some(view) = tab.view {
+                    out.engine.destroy(view);
+                }
+                out.shell.close_window();
+            }
+            Some(Closed::Remaining(tab)) => {
+                if let Some(view) = tab.view {
+                    out.engine.destroy(view);
+                }
+                if was_active {
+                    self.show_active(out);
+                } else {
+                    self.show_tabs(out);
+                }
+            }
+        }
+    }
+
+    fn select(&mut self, index: usize, out: &mut Ports<'_>) {
+        if index >= self.tabs.len() || index == self.tabs.active_index() {
+            return;
+        }
+        self.hide_active(out);
+        self.tabs.set_active(index);
+        self.show_active(out);
+    }
+
+    fn hide_active(&self, out: &mut Ports<'_>) {
+        if let Some(view) = self.tabs.active().and_then(|t| t.view) {
+            out.engine.set_visible(view, false);
+        }
+    }
+
+    /// Show the active tab's page, URL, navigation state and the strip (TAB-05).
+    fn show_active(&mut self, out: &mut Ports<'_>) {
+        self.address_dirty = false;
+        if let Some(tab) = self.tabs.active() {
+            if let Some(view) = tab.view {
+                out.engine.set_visible(view, true);
+            }
+            out.shell.set_address(&tab.url);
+        }
+        self.show_nav(out);
         self.show_tabs(out);
+    }
+
+    fn show_nav(&self, out: &mut Ports<'_>) {
+        if let Some(tab) = self.tabs.active() {
+            out.shell.set_nav(tab.can_back, tab.can_fwd, tab.loading);
+        }
     }
 
     fn show_tabs(&self, out: &mut Ports<'_>) {
         out.shell
             .set_tabs(&self.tabs.views(), self.tabs.active_index());
+    }
+
+    fn with_active_view(&self, out: &mut Ports<'_>, f: impl FnOnce(&mut Ports<'_>, ViewId)) {
+        if let Some(view) = self.tabs.active().and_then(|t| t.view) {
+            f(out, view);
+        }
     }
 
     fn next_id(&mut self) -> u64 {
@@ -112,11 +292,42 @@ mod tests {
         (browser, rig)
     }
 
+    fn act(browser: &mut Browser, rig: &mut Rig, action: Action) {
+        browser.handle(AppEvent::Action(action), &mut rig.ports());
+    }
+
+    fn engine(browser: &mut Browser, rig: &mut Rig, view: ViewId, event: EngineEvent) {
+        browser.handle(AppEvent::Engine(view, event), &mut rig.ports());
+    }
+
     fn submit(browser: &mut Browser, rig: &mut Rig, text: &str) {
-        browser.handle(
-            AppEvent::Action(Action::Submit(text.to_owned())),
-            &mut rig.ports(),
-        );
+        act(browser, rig, Action::Submit(text.to_owned()));
+    }
+
+    fn active_view(browser: &Browser) -> ViewId {
+        browser
+            .tabs()
+            .active()
+            .and_then(|t| t.view)
+            .expect("active view")
+    }
+
+    /// A browser with three tabs loaded at site1..site3, the last one active.
+    fn three_tabs() -> (Browser, Rig, [ViewId; 3]) {
+        let (mut b, mut rig) = started();
+        let v1 = active_view(&b);
+        submit(&mut b, &mut rig, "site1.example");
+        act(&mut b, &mut rig, Action::NewTab);
+        let v2 = active_view(&b);
+        submit(&mut b, &mut rig, "site2.example");
+        act(&mut b, &mut rig, Action::NewTab);
+        let v3 = active_view(&b);
+        submit(&mut b, &mut rig, "site3.example");
+        (b, rig, [v1, v2, v3])
+    }
+
+    fn urls(b: &Browser) -> Vec<String> {
+        b.tabs().iter().map(|t| t.url.clone()).collect()
     }
 
     #[test]
@@ -134,22 +345,160 @@ mod tests {
     }
 
     #[test]
-    fn mem_02_creates_web_views_only_for_tabs_never_for_browser_ui() {
-        let (mut browser, mut rig) = started();
-        submit(&mut browser, &mut rig, "example.com");
-        assert_eq!(rig.engine.views.len(), browser.tabs().len());
-        assert!(rig.engine.views.values().all(|v| v.kind == ViewKind::Tab));
+    fn tab_02_new_tab_goes_after_the_active_tab_loads_duckduckgo_and_focuses_address() {
+        let (mut b, mut rig, [v1, ..]) = three_tabs();
+        act(&mut b, &mut rig, Action::SelectAt(0));
+        rig.shell.address_focused = false;
+        act(&mut b, &mut rig, Action::NewTab);
+        assert_eq!(
+            urls(&b),
+            vec![
+                "https://site1.example",
+                NEW_TAB_URL,
+                "https://site2.example",
+                "https://site3.example"
+            ]
+        );
+        assert_eq!(b.tabs().active_index(), 1);
+        assert_eq!(rig.shell.active, 1);
+        let new_view = active_view(&b);
+        assert_eq!(
+            rig.engine.view(new_view).loads,
+            vec![NEW_TAB_URL.to_owned()]
+        );
+        assert_eq!(rig.engine.visible(), Some(new_view));
+        assert!(!rig.engine.view(v1).visible);
+        assert_eq!(rig.shell.address, NEW_TAB_URL);
+        assert!(rig.shell.address_focused && rig.shell.address_selected_all);
+    }
+
+    #[test]
+    fn tab_03_closing_the_active_tab_activates_the_right_one_and_frees_its_view() {
+        let (mut b, mut rig, [_, v2, v3]) = three_tabs();
+        act(&mut b, &mut rig, Action::SelectAt(1));
+        act(&mut b, &mut rig, Action::CloseActive);
+        assert!(!rig.engine.views.contains_key(&v2));
+        assert_eq!(
+            urls(&b),
+            vec!["https://site1.example", "https://site3.example"]
+        );
+        assert_eq!(active_view(&b), v3);
+        assert_eq!(rig.engine.visible(), Some(v3));
+        assert_eq!(rig.shell.address, "https://site3.example");
+        assert_eq!(rig.shell.tabs.len(), 2);
+    }
+
+    #[test]
+    fn tab_03_closing_the_last_active_tab_activates_the_left_one() {
+        let (mut b, mut rig, [_, v2, v3]) = three_tabs();
+        act(&mut b, &mut rig, Action::CloseAt(2));
+        assert!(!rig.engine.views.contains_key(&v3));
+        assert_eq!(active_view(&b), v2);
+        assert_eq!(rig.engine.visible(), Some(v2));
+    }
+
+    #[test]
+    fn tab_03_closing_an_inactive_tab_by_middle_click_keeps_the_active_tab() {
+        let (mut b, mut rig, [v1, _, v3]) = three_tabs();
+        act(&mut b, &mut rig, Action::CloseAt(0));
+        assert!(!rig.engine.views.contains_key(&v1));
+        assert_eq!(active_view(&b), v3);
+        assert_eq!(rig.shell.active, 1);
+        assert_eq!(rig.engine.visible(), Some(v3));
+    }
+
+    #[test]
+    fn tab_04_closing_the_only_tab_closes_the_window() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::CloseActive);
+        assert!(rig.shell.closed);
+        assert!(rig.engine.views.is_empty());
+    }
+
+    #[test]
+    fn tab_05_selecting_a_tab_shows_its_page_url_and_history_state() {
+        let (mut b, mut rig, [v1, _, v3]) = three_tabs();
+        engine(
+            &mut b,
+            &mut rig,
+            v1,
+            EngineEvent::HistoryChanged {
+                can_back: true,
+                can_fwd: false,
+            },
+        );
+        engine(
+            &mut b,
+            &mut rig,
+            v3,
+            EngineEvent::HistoryChanged {
+                can_back: false,
+                can_fwd: true,
+            },
+        );
+        assert!(!rig.shell.can_back && rig.shell.can_fwd);
+        act(&mut b, &mut rig, Action::SelectAt(0));
+        assert_eq!(rig.engine.visible(), Some(v1));
+        assert_eq!(rig.shell.address, "https://site1.example");
+        assert!(rig.shell.can_back && !rig.shell.can_fwd);
+        assert_eq!(rig.shell.active, 0);
+    }
+
+    #[test]
+    fn tab_05_next_previous_and_last_tab_selection_wrap_around() {
+        let (mut b, mut rig, [v1, v2, v3]) = three_tabs();
+        act(&mut b, &mut rig, Action::NextTab);
+        assert_eq!(rig.engine.visible(), Some(v1));
+        act(&mut b, &mut rig, Action::PrevTab);
+        assert_eq!(rig.engine.visible(), Some(v3));
+        act(&mut b, &mut rig, Action::SelectAt(1));
+        assert_eq!(rig.engine.visible(), Some(v2));
+        act(&mut b, &mut rig, Action::SelectLast);
+        assert_eq!(rig.engine.visible(), Some(v3));
+        act(&mut b, &mut rig, Action::SelectAt(7));
+        assert_eq!(rig.engine.visible(), Some(v3));
+    }
+
+    #[test]
+    fn tab_06_tab_labels_follow_title_changes() {
+        let (mut b, mut rig) = started();
+        let v = active_view(&b);
+        assert_eq!(rig.shell.tabs[0].label, "duckduckgo.com");
+        engine(
+            &mut b,
+            &mut rig,
+            v,
+            EngineEvent::TitleChanged("The Rust Programming Language Book".into()),
+        );
+        assert_eq!(rig.shell.tabs[0].label, "The Rust Programming Language …");
+    }
+
+    #[test]
+    fn tab_07_new_window_requests_open_a_tab_after_the_opener_and_activate_it() {
+        let (mut b, mut rig, [v1, ..]) = three_tabs();
+        engine(
+            &mut b,
+            &mut rig,
+            v1,
+            EngineEvent::NewWindowRequested("https://popup.example/".into()),
+        );
+        assert_eq!(urls(&b)[1], "https://popup.example/");
+        assert_eq!(b.tabs().active_index(), 1);
+        let popup = active_view(&b);
+        assert_eq!(
+            rig.engine.view(popup).loads,
+            vec!["https://popup.example/".to_owned()]
+        );
+        assert_eq!(rig.engine.visible(), Some(popup));
+        assert_eq!(rig.shell.address, "https://popup.example/");
     }
 
     #[test]
     fn nav_01_navigates_active_tab_to_typed_url_unchanged() {
         let (mut browser, mut rig) = started();
         submit(&mut browser, &mut rig, "https://example.com/a?b=c");
-        let view = browser.tabs().active().and_then(|t| t.view).expect("view");
-        assert_eq!(
-            rig.engine.view(view).loads.last().map(String::as_str),
-            Some("https://example.com/a?b=c")
-        );
+        let view = active_view(&browser);
+        assert_eq!(rig.engine.view(view).current(), "https://example.com/a?b=c");
         assert_eq!(rig.shell.address, "https://example.com/a?b=c");
     }
 
@@ -157,10 +506,9 @@ mod tests {
     fn nav_02_navigates_host_like_text_over_https() {
         let (mut browser, mut rig) = started();
         submit(&mut browser, &mut rig, "localhost:8080/app");
-        let view = browser.tabs().active().and_then(|t| t.view).expect("view");
         assert_eq!(
-            rig.engine.view(view).loads.last().map(String::as_str),
-            Some("https://localhost:8080/app")
+            rig.engine.view(active_view(&browser)).current(),
+            "https://localhost:8080/app"
         );
     }
 
@@ -168,10 +516,9 @@ mod tests {
     fn nav_03_navigates_other_text_to_a_duckduckgo_search() {
         let (mut browser, mut rig) = started();
         submit(&mut browser, &mut rig, "rust lang");
-        let view = browser.tabs().active().and_then(|t| t.view).expect("view");
         assert_eq!(
-            rig.engine.view(view).loads.last().map(String::as_str),
-            Some("https://duckduckgo.com/?q=rust%20lang")
+            rig.engine.view(active_view(&browser)).current(),
+            "https://duckduckgo.com/?q=rust%20lang"
         );
     }
 
@@ -179,8 +526,10 @@ mod tests {
     fn nav_04_leaves_the_page_unchanged_for_blank_input() {
         let (mut browser, mut rig) = started();
         submit(&mut browser, &mut rig, "   ");
-        let view = browser.tabs().active().and_then(|t| t.view).expect("view");
-        assert_eq!(rig.engine.view(view).loads, vec![NEW_TAB_URL.to_owned()]);
+        assert_eq!(
+            rig.engine.view(active_view(&browser)).loads,
+            vec![NEW_TAB_URL.to_owned()]
+        );
         assert_eq!(rig.shell.address, NEW_TAB_URL);
     }
 
@@ -188,14 +537,142 @@ mod tests {
     fn nav_05_never_loads_typed_javascript() {
         let (mut browser, mut rig) = started();
         submit(&mut browser, &mut rig, "javascript:alert(1)");
-        let view = browser.tabs().active().and_then(|t| t.view).expect("view");
-        let last = rig
-            .engine
-            .view(view)
-            .loads
-            .last()
-            .cloned()
-            .unwrap_or_default();
-        assert_eq!(last, "https://duckduckgo.com/?q=javascript%3Aalert%281%29");
+        assert_eq!(
+            rig.engine.view(active_view(&browser)).current(),
+            "https://duckduckgo.com/?q=javascript%3Aalert%281%29"
+        );
+    }
+
+    #[test]
+    fn nav_06_back_forward_and_reload_act_on_the_active_tab_only() {
+        let (mut b, mut rig, [v1, v2, v3]) = three_tabs();
+        act(&mut b, &mut rig, Action::Back);
+        act(&mut b, &mut rig, Action::Back);
+        act(&mut b, &mut rig, Action::Forward);
+        assert_eq!(rig.engine.view(v3).history_offset, 1);
+        act(&mut b, &mut rig, Action::Reload);
+        assert_eq!(
+            rig.engine.view(v3).loads,
+            vec![
+                NEW_TAB_URL,
+                "https://site3.example",
+                "https://site3.example"
+            ]
+        );
+        assert_eq!(rig.engine.view(v1).history_offset, 0);
+        assert_eq!(rig.engine.view(v2).loads.len(), 2);
+    }
+
+    #[test]
+    fn nav_07_reload_control_shows_stop_while_loading_and_stops_the_load() {
+        let (mut b, mut rig) = started();
+        let v = active_view(&b);
+        engine(&mut b, &mut rig, v, EngineEvent::LoadStarted);
+        assert!(rig.shell.shows_stop);
+        act(&mut b, &mut rig, Action::ReloadOrStop);
+        assert!(rig.engine.view(v).stopped);
+        assert_eq!(rig.engine.view(v).loads.len(), 1, "stop must not reload");
+        engine(&mut b, &mut rig, v, EngineEvent::LoadFinished { ok: false });
+        assert!(!rig.shell.shows_stop);
+        act(&mut b, &mut rig, Action::ReloadOrStop);
+        assert_eq!(
+            rig.engine.view(v).loads.len(),
+            2,
+            "after loading, the control reloads"
+        );
+    }
+
+    #[test]
+    fn nav_07_a_background_tab_loading_does_not_change_the_reload_control() {
+        let (mut b, mut rig, [v1, ..]) = three_tabs();
+        engine(&mut b, &mut rig, v1, EngineEvent::LoadStarted);
+        assert!(!rig.shell.shows_stop);
+    }
+
+    #[test]
+    fn nav_08_focus_address_focuses_and_selects_the_address_bar() {
+        let (mut b, mut rig) = started();
+        rig.shell.address_focused = false;
+        rig.shell.address_selected_all = false;
+        act(&mut b, &mut rig, Action::FocusAddress);
+        assert!(rig.shell.address_focused && rig.shell.address_selected_all);
+    }
+
+    #[test]
+    fn nav_09_url_changes_of_the_active_tab_update_the_address_bar() {
+        let (mut b, mut rig) = started();
+        let v = active_view(&b);
+        engine(
+            &mut b,
+            &mut rig,
+            v,
+            EngineEvent::UrlChanged("https://duckduckgo.com/?q=x#top".into()),
+        );
+        assert_eq!(rig.shell.address, "https://duckduckgo.com/?q=x#top");
+    }
+
+    #[test]
+    fn nav_09_url_changes_do_not_overwrite_text_the_user_is_editing() {
+        let (mut b, mut rig) = started();
+        let v = active_view(&b);
+        act(&mut b, &mut rig, Action::AddressFocused);
+        act(&mut b, &mut rig, Action::AddressEdited);
+        rig.shell.address = "half-typed".into();
+        engine(
+            &mut b,
+            &mut rig,
+            v,
+            EngineEvent::UrlChanged("https://duckduckgo.com/next".into()),
+        );
+        assert_eq!(rig.shell.address, "half-typed");
+        assert_eq!(
+            b.tabs().active().map(|t| t.url.as_str()),
+            Some("https://duckduckgo.com/next")
+        );
+    }
+
+    #[test]
+    fn nav_09_focused_but_unedited_address_bar_still_follows_the_url() {
+        let (mut b, mut rig) = started();
+        let v = active_view(&b);
+        act(&mut b, &mut rig, Action::AddressFocused);
+        engine(
+            &mut b,
+            &mut rig,
+            v,
+            EngineEvent::UrlChanged("https://duckduckgo.com/a".into()),
+        );
+        assert_eq!(rig.shell.address, "https://duckduckgo.com/a");
+        act(&mut b, &mut rig, Action::AddressEdited);
+        act(&mut b, &mut rig, Action::AddressBlurred);
+        engine(
+            &mut b,
+            &mut rig,
+            v,
+            EngineEvent::UrlChanged("https://duckduckgo.com/b".into()),
+        );
+        assert_eq!(rig.shell.address, "https://duckduckgo.com/b");
+    }
+
+    #[test]
+    fn nav_09_url_changes_of_background_tabs_leave_the_address_bar_alone() {
+        let (mut b, mut rig, [v1, ..]) = three_tabs();
+        engine(
+            &mut b,
+            &mut rig,
+            v1,
+            EngineEvent::UrlChanged("https://site1.example/moved".into()),
+        );
+        assert_eq!(rig.shell.address, "https://site3.example");
+        act(&mut b, &mut rig, Action::SelectAt(0));
+        assert_eq!(rig.shell.address, "https://site1.example/moved");
+    }
+
+    #[test]
+    fn mem_02_creates_web_views_only_for_tabs_never_for_browser_ui() {
+        let (mut browser, mut rig, _) = three_tabs();
+        submit(&mut browser, &mut rig, "example.com");
+        assert_eq!(rig.engine.views.len(), browser.tabs().len());
+        assert!(rig.engine.views.values().all(|v| v.kind == ViewKind::Tab));
     }
 }

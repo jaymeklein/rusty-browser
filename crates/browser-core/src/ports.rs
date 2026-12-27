@@ -25,6 +25,10 @@ pub trait Shell {
     fn set_address(&mut self, text: &str);
     /// Give the address bar keyboard focus, optionally selecting its whole text.
     fn focus_address(&mut self, select_all: bool);
+    /// Enable Back and Forward, and show the reload control as Stop while `loading` (NAV-07).
+    fn set_nav(&mut self, can_back: bool, can_fwd: bool, loading: bool);
+    /// Close the window and end the browser (TAB-04).
+    fn close_window(&mut self);
 }
 
 /// The web engine: creates and drives web views.
@@ -35,6 +39,12 @@ pub trait Engine {
     fn navigate(&mut self, view: ViewId, url: &str);
     /// Show or hide a web view.
     fn set_visible(&mut self, view: ViewId, visible: bool);
+    /// Destroy a web view and free its page.
+    fn destroy(&mut self, view: ViewId);
+    fn back(&mut self, view: ViewId);
+    fn forward(&mut self, view: ViewId);
+    fn reload(&mut self, view: ViewId);
+    fn stop(&mut self, view: ViewId);
 }
 
 /// Everything the controller may call while it handles one event.

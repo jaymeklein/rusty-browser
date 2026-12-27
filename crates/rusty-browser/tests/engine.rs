@@ -16,14 +16,18 @@ fn main() {
 #[cfg(windows)]
 mod windows_only {
     use std::path::Path;
-    use std::sync::mpsc;
+    use std::sync::mpsc::{self, Receiver};
+    use std::time::{Duration, Instant};
 
-    use browser_core::{Engine, ViewId, ViewKind};
+    use browser_core::{AppEvent, Engine, EngineEvent, ViewId, ViewKind};
     use rusty_browser::engine::{self, WebEngine};
-    use rusty_browser::events::EventSink;
+    use rusty_browser::events::{EventSink, Msg};
     use rusty_browser::win;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment7;
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
     use windows_core::{Interface, PWSTR};
 
     type Outcome = Result<(), String>;
@@ -32,7 +36,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 2] = [
+        let scenarios: [Scenario; 4] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -40,6 +44,14 @@ mod windows_only {
             (
                 "SESS-01 the profile folder holds browsing data and survives engine shutdown",
                 sess_01,
+            ),
+            (
+                "NAV-09 NAV-07 NAV-06 the engine reports URL, load and history changes, and goes back",
+                nav_09,
+            ),
+            (
+                "TAB-07 a page's window.open is reported as a new-window request, not a window",
+                tab_07,
             ),
         ];
         let mut failed = 0;
@@ -65,14 +77,130 @@ mod windows_only {
     }
 
     fn engine_in(profile: &Path) -> Result<WebEngine, String> {
-        let (tx, _rx) = mpsc::channel();
+        Ok(engine_with_events(profile)?.0)
+    }
+
+    fn engine_with_events(profile: &Path) -> Result<(WebEngine, Receiver<Msg>), String> {
+        let (tx, rx) = mpsc::channel();
         let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
         let environment = engine::create_environment(profile).map_err(|e| e.to_string())?;
-        Ok(WebEngine::new(
+        let mut engine = WebEngine::new(
             environment,
             controls.main,
             EventSink::new(tx, controls.main),
-        ))
+        );
+        engine.set_bounds(win::content_rect(&controls));
+        Ok((engine, rx))
+    }
+
+    /// Pump window messages until an engine event for `view` satisfies `want`, or 20 s pass.
+    fn wait_for(
+        rx: &Receiver<Msg>,
+        view: ViewId,
+        what: &str,
+        want: impl Fn(&EngineEvent) -> bool,
+    ) -> Result<EngineEvent, String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Core(AppEvent::Engine(v, event)) = msg
+                    && v == view
+                {
+                    if want(&event) {
+                        return Ok(event);
+                    }
+                    seen.push(event);
+                }
+            }
+            let mut msg = MSG::default();
+            // SAFETY: the standard message pump on this thread with a valid out-pointer.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(format!("timed out waiting for {what}; saw {seen:?}"))
+    }
+
+    /// A local HTTP server on 127.0.0.1 that answers every path with a small page whose title
+    /// is the path and whose body is `body`. Returns the base URL; it runs until the process ends.
+    fn serve(body: &'static str) -> Result<String, String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let base = format!(
+            "http://{}",
+            listener.local_addr().map_err(|e| e.to_string())?
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let html = format!("<!doctype html><title>{path}</title>{body}");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+            }
+        });
+        Ok(base)
+    }
+
+    fn nav_09() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        let base = serve("page")?;
+        let first = format!("{base}/first");
+        let second = format!("{base}/second");
+        engine.create(view, ViewKind::Tab, &first);
+        wait_for(&rx, view, "first load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+        engine.navigate(view, &second);
+        wait_for(&rx, view, "load start", |e| *e == EngineEvent::LoadStarted)?;
+        wait_for(&rx, view, "second URL", |e| {
+            *e == EngineEvent::UrlChanged(second.clone())
+        })?;
+        wait_for(&rx, view, "can go back", |e| {
+            matches!(
+                e,
+                EngineEvent::HistoryChanged {
+                    can_back: true,
+                    can_fwd: false
+                }
+            )
+        })?;
+        engine.back(view);
+        wait_for(&rx, view, "first URL again", |e| {
+            *e == EngineEvent::UrlChanged(first.clone())
+        })?;
+        wait_for(&rx, view, "can go forward", |e| {
+            matches!(e, EngineEvent::HistoryChanged { can_fwd: true, .. })
+        })?;
+        Ok(())
+    }
+
+    fn tab_07() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        let base = serve("<script>window.open('https://example.com/popup')</script>")?;
+        engine.create(view, ViewKind::Tab, &format!("{base}/opener"));
+        let event = wait_for(&rx, view, "new-window request", |e| {
+            matches!(e, EngineEvent::NewWindowRequested(_))
+        })?;
+        if event != EngineEvent::NewWindowRequested("https://example.com/popup".into()) {
+            return Err(format!("unexpected request {event:?}"));
+        }
+        Ok(())
     }
 
     fn user_data_folder(engine: &WebEngine) -> Result<String, String> {

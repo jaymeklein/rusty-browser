@@ -115,6 +115,9 @@ fn run_window() -> anyhow::Result<()> {
     // SAFETY: the standard message loop on the UI thread; `msg` is a valid out-pointer.
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if win::translate_shortcut(&msg) {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

@@ -5,21 +5,31 @@ use std::num::NonZeroIsize;
 use std::path::Path;
 use std::sync::mpsc;
 
+use browser_core::keys::{self, Key};
 use browser_core::{AppEvent, Engine, EngineEvent, ViewId, ViewKind};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions,
+    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, CreateCoreWebView2EnvironmentWithOptions,
+    ICoreWebView2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
 };
-use webview2_com::{CoreWebView2EnvironmentOptions, CreateCoreWebView2EnvironmentCompletedHandler};
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2EnvironmentCompletedHandler, HistoryChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
+    take_pwstr,
+};
 use windows::Win32::Foundation::{E_POINTER, HWND, RECT};
-use windows_core::{HSTRING, PCWSTR};
+use windows_core::{BOOL, HSTRING, PCWSTR, PWSTR};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
-use wry::{Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+use wry::{
+    NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
+};
 
 use crate::events::EventSink;
+use crate::win;
 
 /// Browser arguments wry applies to the environments it creates itself. Passing our own
 /// environment makes wry skip them, so they are set here (design R3).
@@ -121,14 +131,125 @@ impl WebEngine {
 
     fn build(&self, view: ViewId, url: &str) -> wry::Result<WebView> {
         let titles = self.sink.clone();
-        WebViewBuilder::new()
+        let popups = self.sink.clone();
+        let webview = WebViewBuilder::new()
             .with_url(url)
             .with_bounds(wry_rect(self.bounds))
             .with_document_title_changed_handler(move |title| {
                 titles.core(AppEvent::Engine(view, EngineEvent::TitleChanged(title)));
             })
+            // A page's new window opens as a tab after its opener (TAB-07).
+            .with_new_window_req_handler(move |url, _features| {
+                popups.core(AppEvent::Engine(view, EngineEvent::NewWindowRequested(url)));
+                NewWindowResponse::Deny
+            })
             .with_environment(self.environment.clone())
-            .build_as_child(&Parent(self.parent))
+            .build_as_child(&Parent(self.parent))?;
+        if let Err(e) = self.watch(view, &webview) {
+            tracing::error!("registering web view handlers failed: {e}");
+        }
+        Ok(webview)
+    }
+
+    /// Report navigation state (NAV-06, NAV-07, NAV-09), and route browser shortcuts typed
+    /// inside a page to the controller (NAV-08, TAB-02, TAB-03, TAB-05).
+    fn watch(&self, view: ViewId, webview: &WebView) -> windows_core::Result<()> {
+        let core = webview.webview();
+        let mut token = 0i64;
+        let sink = self.sink.clone();
+        let emit = move |event| sink.core(AppEvent::Engine(view, event));
+        // SAFETY: every handler is a COM object the web view keeps alive and calls on this UI
+        // thread; each out-pointer is valid for the duration of its call.
+        unsafe {
+            let e = emit.clone();
+            core.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, _| {
+                    e(EngineEvent::LoadStarted);
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let e = emit.clone();
+            core.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                    let mut ok = BOOL(0);
+                    if let Some(args) = args {
+                        args.IsSuccess(&mut ok)?;
+                    }
+                    e(EngineEvent::LoadFinished { ok: ok.as_bool() });
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let e = emit.clone();
+            core.add_SourceChanged(
+                &SourceChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(sender) = sender {
+                        e(EngineEvent::UrlChanged(source(&sender)?));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let e = emit;
+            core.add_HistoryChanged(
+                &HistoryChangedEventHandler::create(Box::new(move |sender, _| {
+                    if let Some(sender) = sender {
+                        let (mut back, mut fwd) = (BOOL(0), BOOL(0));
+                        sender.CanGoBack(&mut back)?;
+                        sender.CanGoForward(&mut fwd)?;
+                        e(EngineEvent::HistoryChanged {
+                            can_back: back.as_bool(),
+                            can_fwd: fwd.as_bool(),
+                        });
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+            let sink = self.sink.clone();
+            webview.controller().add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    args.KeyEventKind(&mut kind)?;
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        return Ok(());
+                    }
+                    let mut vk = 0u32;
+                    args.VirtualKey(&mut vk)?;
+                    let key: Key = win::key_with_modifiers(vk as u16);
+                    if let Some(action) = keys::shortcut(key) {
+                        args.SetHandled(true)?;
+                        sink.core(AppEvent::Action(action));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn core(&self, view: ViewId) -> Option<ICoreWebView2> {
+        self.views.get(&view).map(|w| w.webview())
+    }
+}
+
+/// The web view's current top-level URL.
+fn source(webview: &ICoreWebView2) -> windows_core::Result<String> {
+    let mut uri = PWSTR::null();
+    // SAFETY: `uri` is a valid out-pointer; take_pwstr frees the returned string.
+    unsafe { webview.Source(&mut uri)? };
+    Ok(take_pwstr(uri))
+}
+
+/// Log a failed engine call.
+fn check(what: &str, result: windows_core::Result<()>) {
+    if let Err(e) = result {
+        tracing::error!("{what} failed: {e}");
     }
 }
 
@@ -153,10 +274,43 @@ impl Engine for WebEngine {
     }
 
     fn set_visible(&mut self, view: ViewId, visible: bool) {
-        if let Some(webview) = self.views.get(&view) {
-            if let Err(e) = webview.set_visible(visible) {
-                tracing::error!("set_visible failed: {e}");
-            }
+        if let Some(webview) = self.views.get(&view)
+            && let Err(e) = webview.set_visible(visible)
+        {
+            tracing::error!("set_visible failed: {e}");
+        }
+    }
+
+    fn destroy(&mut self, view: ViewId) {
+        // Dropping the wry web view closes its controller and frees the page.
+        self.views.remove(&view);
+    }
+
+    fn back(&mut self, view: ViewId) {
+        if let Some(core) = self.core(view) {
+            // SAFETY: a plain call on a live web view.
+            check("GoBack", unsafe { core.GoBack() });
+        }
+    }
+
+    fn forward(&mut self, view: ViewId) {
+        if let Some(core) = self.core(view) {
+            // SAFETY: a plain call on a live web view.
+            check("GoForward", unsafe { core.GoForward() });
+        }
+    }
+
+    fn reload(&mut self, view: ViewId) {
+        if let Some(core) = self.core(view) {
+            // SAFETY: a plain call on a live web view.
+            check("Reload", unsafe { core.Reload() });
+        }
+    }
+
+    fn stop(&mut self, view: ViewId) {
+        if let Some(core) = self.core(view) {
+            // SAFETY: a plain call on a live web view.
+            check("Stop", unsafe { core.Stop() });
         }
     }
 }
