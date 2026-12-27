@@ -223,6 +223,15 @@ impl AdBlocker {
         Self::from_lists(&[(rules.to_owned(), Format::Adblock)])
     }
 
+    /// An engine from rules read as a default list, so its scriptlets may run; for tests.
+    pub fn from_default_rules(rules: &str) -> Self {
+        Self {
+            engine: Some(build_with(&[(rules.to_owned(), Format::Adblock, true)])),
+            paused: BTreeSet::new(),
+            resources: Vec::new(),
+        }
+    }
+
     /// An engine from list texts and their formats, for tests.
     pub fn from_lists(lists: &[(String, Format)]) -> Self {
         Self {
@@ -312,37 +321,24 @@ impl AdBlocker {
         }
     }
 
-    /// The stylesheet hiding this page's hostname-specific ad elements (ADB-02), or `None`
-    /// when there is nothing to hide or the host is paused.
-    pub fn cosmetic_css(&self, page: &str) -> Option<String> {
-        let engine = self.engine.as_ref()?;
-        if !(page.starts_with("http://") || page.starts_with("https://")) || self.paused_for(page) {
-            return None;
-        }
-        let resources = engine.url_cosmetic_resources(page);
-        let mut selectors: Vec<&str> = resources
+    /// The scriptlets and hiding selectors the lists give `url`, ignoring pauses (FLT-17).
+    pub fn host_code(&self, url: &str) -> crate::companion::HostCode {
+        let Some(engine) = &self.engine else {
+            return crate::companion::HostCode::default();
+        };
+        let resources = engine.url_cosmetic_resources(url);
+        let mut selectors: Vec<String> = resources
             .hide_selectors
             .iter()
-            .map(String::as_str)
             .filter(|s| !resources.exceptions.contains(*s))
+            .cloned()
             .collect();
-        if selectors.is_empty() {
-            return None;
+        selectors.sort();
+        crate::companion::HostCode {
+            script: resources.injected_script,
+            selectors,
         }
-        selectors.sort_unstable();
-        Some(format!(
-            "{} {{ display: none !important; }}",
-            selectors.join(",\n")
-        ))
     }
-}
-
-/// The script that adds `css` to the current document, once (ADB-02).
-pub fn inject_script(css: &str) -> String {
-    let literal = serde_json::to_string(css).unwrap_or_else(|_| "\"\"".to_owned());
-    format!(
-        "(() => {{ if (document.getElementById('rusty-adblock')) return; const s = document.createElement('style'); s.id = 'rusty-adblock'; s.textContent = {literal}; (document.head || document.documentElement).append(s); }})();"
-    )
 }
 
 /// The lowercase host of a web page URL; internal pages have none.
@@ -357,9 +353,23 @@ pub fn host_of(page: &str) -> Option<String> {
     url.host_str().map(str::to_ascii_lowercase)
 }
 
+/// An engine from lists the user added, which may block and hide but never run scriptlets.
 pub(crate) fn build(lists: &[(String, Format)]) -> ::adblock::Engine {
+    let lists: Vec<(String, Format, bool)> =
+        lists.iter().map(|(t, f)| (t.clone(), *f, false)).collect();
+    build_with(&lists)
+}
+
+/// An engine from `(text, format, default list)`. Only a default list's scriptlet rules get
+/// the permission uBlock Origin's scriptlets need, so another list's run nothing (FLT-13).
+pub(crate) fn build_with(lists: &[(String, Format, bool)]) -> ::adblock::Engine {
     let mut set = ::adblock::lists::FilterSet::new(false);
-    for (text, format) in lists {
+    for (text, format, default) in lists {
+        let permissions = if *default {
+            crate::ubo::DEFAULT_LISTS
+        } else {
+            ::adblock::resources::PermissionMask::default()
+        };
         let engine_format = match format {
             Format::Adblock => ::adblock::lists::FilterFormat::Standard,
             Format::Hosts => ::adblock::lists::FilterFormat::Hosts,
@@ -368,6 +378,7 @@ pub(crate) fn build(lists: &[(String, Format)]) -> ::adblock::Engine {
             filters::prepare(text, *format),
             ::adblock::lists::ParseOptions {
                 format: engine_format,
+                permissions,
                 ..::adblock::lists::ParseOptions::default()
             },
         );
@@ -387,6 +398,8 @@ pub struct Report {
     pub fetched_at: i64,
     /// Newly converted uBlock Origin resources; `None` when the cached ones are current.
     pub resources: Option<Vec<u8>>,
+    /// A new companion generation to install; `None` when the current one still fits.
+    pub companion: Option<std::path::PathBuf>,
 }
 
 /// Bring the cached lists and engine in `dir` up to date for `lists` (ADB-03…ADB-06, FLT-04).
@@ -495,7 +508,11 @@ pub fn refresh(
                 continue;
             };
             if let Ok(bytes) = std::fs::read(dir.join(&cache.file)) {
-                texts.push((String::from_utf8_lossy(&bytes).into_owned(), cache.format));
+                texts.push((
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                    cache.format,
+                    filters::is_default(url),
+                ));
             }
         }
         if texts.is_empty() && !enabled.is_empty() {
@@ -503,7 +520,7 @@ pub fn refresh(
             store::atomic_write(&dir.join(STATE_FILE), &json).map_err(|e| e.to_string())?;
             return Err(UNAVAILABLE.to_owned());
         }
-        let serialized = build(&texts).serialize();
+        let serialized = build_with(&texts).serialize();
         store::atomic_write(&dir.join(ENGINE_FILE), &serialized).map_err(|e| e.to_string())?;
         state.engine_version = ENGINE_VERSION.to_owned();
         state.engine_lists = enabled;
@@ -523,6 +540,7 @@ pub fn refresh(
         engine_bytes,
         fetched_at: state.fetched_at,
         resources: None,
+        companion: None,
     })
 }
 
@@ -536,6 +554,7 @@ pub fn refresh_all(
     lists: &[FilterList],
     fetch: Fetch,
     rebuild: bool,
+    paused: &BTreeSet<String>,
 ) -> Result<Report, String> {
     let full = match fetch {
         Fetch::All => true,
@@ -554,7 +573,66 @@ pub fn refresh_all(
             Err(e) => tracing::warn!("uBlock Origin resources: {e}"),
         }
     }
+    // The companion follows the engine and resources it was generated from (FLT-17).
+    let stale = report.engine.is_some()
+        || report.resources.is_some()
+        || crate::companion::current(dir).is_none()
+        || companion_paused(dir) != *paused;
+    if stale {
+        match generate_companion(dir, lists, report.engine.as_deref(), paused) {
+            Ok(path) => report.companion = Some(path),
+            Err(e) => tracing::warn!("page protection: {e}"),
+        }
+    }
     Ok(report)
+}
+
+/// The paused hosts the current companion generation was written for.
+const COMPANION_PAUSED_FILE: &str = "companion-paused.json";
+
+fn companion_paused(dir: &Path) -> BTreeSet<String> {
+    store::load_json(&dir.join(COMPANION_PAUSED_FILE), 0).value
+}
+
+/// Write a companion generation for the engine in use (`engine`, else the cached one) and the
+/// saved resources, with `paused` left out (FLT-17, FLT-20).
+pub fn generate_companion(
+    dir: &Path,
+    lists: &[FilterList],
+    engine: Option<&[u8]>,
+    paused: &BTreeSet<String>,
+) -> Result<std::path::PathBuf, String> {
+    let mut blocker = AdBlocker::default();
+    if let Some(json) = cached_resources(dir) {
+        blocker.set_resources(&json)?;
+    }
+    let bytes = match engine {
+        Some(b) => b.to_vec(),
+        None => std::fs::read(dir.join(ENGINE_FILE)).map_err(|e| e.to_string())?,
+    };
+    blocker.load(&bytes)?;
+    let state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
+    let texts: Vec<String> = lists
+        .iter()
+        .filter(|l| l.enabled)
+        .filter_map(|l| state.lists.get(&l.url))
+        .filter(|c| c.format == Format::Adblock)
+        .filter_map(|c| std::fs::read(dir.join(&c.file)).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .collect();
+    let keys = crate::companion::keys(texts.iter().map(String::as_str));
+    let code = |url: &str| blocker.host_code(url);
+    let path = crate::companion::write(
+        dir,
+        &crate::companion::Input {
+            keys: &keys,
+            code: &code,
+            paused,
+        },
+    )?;
+    let json = serde_json::to_vec(paused).map_err(|e| e.to_string())?;
+    store::atomic_write(&dir.join(COMPANION_PAUSED_FILE), &json).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 /// Bring the uBlock Origin copy to the newest release and convert it when it changed or was
@@ -579,10 +657,26 @@ fn refresh_ubo(dir: &Path, downloader: &dyn Downloader) -> Result<Option<Vec<u8>
         return Ok(None);
     }
     let resources = crate::ubo::convert(&copy);
+    // A release whose layout changed converts to few scriptlets: keep the last good set (R8).
+    let scriptlets = resources
+        .iter()
+        .filter(|r| {
+            !r.permission
+                .is_injectable_by(::adblock::resources::PermissionMask::default())
+        })
+        .count();
+    if scriptlets < MIN_SCRIPTLETS {
+        return Err(format!(
+            "only {scriptlets} scriptlets converted; keeping the last set"
+        ));
+    }
     let json = serde_json::to_vec(&resources).map_err(|e| e.to_string())?;
     store::atomic_write(&dir.join(RESOURCES_FILE), &json).map_err(|e| e.to_string())?;
     Ok(Some(json))
 }
+
+/// Fewer converted scriptlets than this means uBlock Origin's files changed shape (design R8).
+const MIN_SCRIPTLETS: usize = if cfg!(test) { 1 } else { 100 };
 
 /// The converted resources saved by the last refresh (FLT-15, FLT-16).
 pub fn cached_resources(dir: &Path) -> Option<Vec<u8>> {
@@ -700,16 +794,42 @@ mod tests {
     fn adb_02_hides_the_hosts_selectors_except_exceptions() {
         let blocker = AdBlocker::from_rules(RULES);
         assert_eq!(
-            blocker.cosmetic_css(PAGE).as_deref(),
-            Some(".ad-banner { display: none !important; }")
+            blocker.host_code(PAGE).selectors,
+            vec![".ad-banner".to_owned()]
         );
-        assert_eq!(blocker.cosmetic_css("https://other.example/"), None);
-        let script = inject_script(".a { display: none !important; }");
         assert!(
-            script.contains(r#"s.textContent = ".a { display: none !important; }""#),
-            "{script}"
+            blocker
+                .host_code("https://other.example/")
+                .selectors
+                .is_empty()
         );
-        assert!(script.contains("rusty-adblock"));
+        // The companion's stylesheet for the host carries them (FLT-19).
+        let keys = crate::companion::keys([RULES]);
+        let code = |url: &str| blocker.host_code(url);
+        let paused = BTreeSet::new();
+        let files = crate::companion::files(
+            &crate::companion::Input {
+                keys: &keys,
+                code: &code,
+                paused: &paused,
+            },
+            1,
+        );
+        let css: Vec<String> = files
+            .iter()
+            .filter(|(p, _)| p.starts_with("h/"))
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert_eq!(
+            css,
+            vec![".ad-banner { display: none !important; }\n".to_owned()]
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&files["manifest.json"]).expect("manifest");
+        assert_eq!(
+            manifest["content_scripts"][0]["matches"][0],
+            "*://*.news.example/*"
+        );
     }
 
     #[test]
@@ -721,19 +841,39 @@ mod tests {
             Source::Document(PAGE),
             "script"
         ));
-        assert_eq!(blocker.cosmetic_css(PAGE), None);
+        assert_eq!(
+            blocker.host_code(PAGE),
+            crate::companion::HostCode::default()
+        );
     }
 
     #[test]
     fn adb_08_a_paused_host_is_neither_blocked_nor_hidden() {
         let mut blocker = AdBlocker::from_rules(RULES);
-        blocker.set_paused(&BTreeSet::from(["news.example".to_owned()]));
+        let paused = BTreeSet::from(["news.example".to_owned()]);
+        blocker.set_paused(&paused);
         assert!(!blocker.should_block(
             "https://ads.example/banner.js",
             Source::Document(PAGE),
             "script"
         ));
-        assert_eq!(blocker.cosmetic_css(PAGE), None);
+        // Hiding: the companion entry for the host stays out of a paused host.
+        let keys = crate::companion::keys([RULES]);
+        let code = |url: &str| blocker.host_code(url);
+        let files = crate::companion::files(
+            &crate::companion::Input {
+                keys: &keys,
+                code: &code,
+                paused: &paused,
+            },
+            1,
+        );
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&files["manifest.json"]).expect("manifest");
+        assert_eq!(
+            manifest["content_scripts"][0]["exclude_matches"],
+            serde_json::json!(["*://news.example/*", "*://*.news.example/*"])
+        );
         assert!(blocker.should_block(
             "https://ads.example/b.js",
             Source::Document("https://blog.example/"),
@@ -1340,11 +1480,113 @@ mod tests {
     }
 
     #[test]
+    fn flt_13_flt_17_a_refresh_writes_the_companion_and_only_default_lists_run_scriptlets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mine = "https://lists.example/mine.txt";
+        let mut all = Everything::new(crate::ubo::tests::TAG);
+        all.lists = Lists::new(vec![
+            (
+                DEFAULTS[0].0,
+                body(
+                    "news.example##+js(set, adFlag, 1)\nnews.example##.ad-box\n",
+                    "e1",
+                ),
+            ),
+            (DEFAULTS[1].0, body("||t.example^\n", "p1")),
+            (
+                mine,
+                body(
+                    "blog.example##+js(set, stolen, 1)\nblog.example##.promo\n",
+                    "m1",
+                ),
+            ),
+        ]);
+        let mut lists = two();
+        lists.push(FilterList {
+            url: mine.to_owned(),
+            enabled: true,
+        });
+        let report = refresh_all(
+            dir.path(),
+            &all,
+            1,
+            &lists,
+            Fetch::Due,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("refresh");
+        let generation = report.companion.expect("a generation");
+        assert_eq!(generation, dir.path().join("companion-1"));
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(generation.join("manifest.json")).expect("manifest"),
+        )
+        .expect("json");
+        let entries = manifest["content_scripts"].as_array().expect("entries");
+        let entry = |host: &str| {
+            entries
+                .iter()
+                .find(|e| e["matches"][0] == format!("*://*.{host}/*"))
+                .unwrap_or_else(|| panic!("no entry for {host}: {entries:?}"))
+        };
+        let news = entry("news.example");
+        let js = std::fs::read_to_string(generation.join(news["js"][0].as_str().expect("js")))
+            .expect("script");
+        assert!(js.contains("adFlag"), "{js}");
+        // FLT-13: the list the user added hides, but its scriptlet runs nothing.
+        let blog = entry("blog.example");
+        assert!(blog.get("js").is_none(), "{blog}");
+        let css = std::fs::read_to_string(generation.join(blog["css"][0].as_str().expect("css")))
+            .expect("css");
+        assert_eq!(css, ".promo { display: none !important; }\n");
+        // Nothing changed: no new generation.
+        let again = refresh_all(
+            dir.path(),
+            &all,
+            2,
+            &lists,
+            Fetch::Due,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("again");
+        assert_eq!(again.companion, None);
+        // A paused host: a new generation leaves it out (FLT-20 relies on this).
+        let paused = BTreeSet::from(["news.example".to_owned()]);
+        let paused_report =
+            refresh_all(dir.path(), &all, 3, &lists, Fetch::Due, false, &paused).expect("paused");
+        let next = paused_report.companion.expect("regenerated");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(next.join("manifest.json")).expect("manifest"))
+                .expect("json");
+        let news = manifest["content_scripts"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|e| e["matches"][0] == "*://*.news.example/*")
+            .expect("news")
+            .clone();
+        assert_eq!(
+            news["exclude_matches"],
+            serde_json::json!(["*://news.example/*", "*://*.news.example/*"])
+        );
+    }
+
+    #[test]
     fn flt_15_a_full_check_fetches_the_newest_copy_once_and_keeps_it_when_that_fails() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tag = crate::ubo::tests::TAG;
         let all = Everything::new(tag);
-        let report = refresh_all(dir.path(), &all, 1, &two(), Fetch::Due, false).expect("first");
+        let report = refresh_all(
+            dir.path(),
+            &all,
+            1,
+            &two(),
+            Fetch::Due,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("first");
         let json = report.resources.expect("converted");
         assert_eq!(cached_resources(dir.path()).as_ref(), Some(&json));
         assert_eq!(
@@ -1359,8 +1601,16 @@ mod tests {
             (DEFAULTS[0].0.to_owned(), Ok(Fetched::NotModified)),
             (DEFAULTS[1].0.to_owned(), Ok(Fetched::NotModified)),
         ]);
-        let report =
-            refresh_all(dir.path(), &again, 8 * DAY, &two(), Fetch::Due, false).expect("same");
+        let report = refresh_all(
+            dir.path(),
+            &again,
+            8 * DAY,
+            &two(),
+            Fetch::Due,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("same");
         assert_eq!(report.resources, None);
         let ubo: Vec<String> = again
             .asked
@@ -1373,8 +1623,16 @@ mod tests {
         // The release list failing keeps the copy and the lists still apply.
         let down = Everything::new(tag);
         *down.versions.borrow_mut() = Err(NetError::Status(503));
-        let report =
-            refresh_all(dir.path(), &down, 16 * DAY, &two(), Fetch::All, false).expect("down");
+        let report = refresh_all(
+            dir.path(),
+            &down,
+            16 * DAY,
+            &two(),
+            Fetch::All,
+            false,
+            &BTreeSet::new(),
+        )
+        .expect("down");
         assert_eq!(report.resources, None);
         assert_eq!(cached_resources(dir.path()), Some(json));
         // Adding a list fetches nothing from uBlock Origin.
@@ -1386,6 +1644,7 @@ mod tests {
             &two(),
             Fetch::MissingOnly,
             false,
+            &BTreeSet::new(),
         )
         .expect("add");
         assert!(add.asked.borrow().iter().all(|u| !u.contains("uBlock")));
@@ -1525,6 +1784,7 @@ mod controller_tests {
             engine_bytes: 0,
             fetched_at: 1,
             resources: None,
+            companion: None,
         }));
         browser.handle(AppEvent::Job(job), &mut rig.ports());
         assert!(browser.blocker().borrow().is_loaded());
@@ -1553,28 +1813,108 @@ mod controller_tests {
     }
 
     #[test]
-    fn adb_02_a_completed_load_injects_the_hosts_hide_stylesheet() {
+    fn adb_02_flt_19_hiding_comes_from_the_companion_and_a_load_evaluates_nothing() {
         let (mut browser, mut rig, view) = started();
         browser.start_adblock(Some(engine_bytes()), false, &mut rig.ports());
-        visit(&mut browser, &mut rig, view, "https://news.example/a");
-        let script = rig
-            .engine
-            .view(view)
-            .evals
-            .last()
-            .cloned()
-            .expect("injected");
-        assert!(
-            script.contains(".ad-banner { display: none !important; }"),
-            "{script}"
-        );
         let before = rig.engine.view(view).evals.len();
-        visit(&mut browser, &mut rig, view, "https://other.example/");
+        visit(&mut browser, &mut rig, view, "https://news.example/a");
         assert_eq!(
             rig.engine.view(view).evals.len(),
             before,
-            "nothing to hide elsewhere"
+            "no script is evaluated in a web page"
         );
+        // A refresh that wrote a generation installs it under the companion's ID.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let generation = dir.path().join("companion-1");
+        std::fs::create_dir_all(&generation).expect("dir");
+        browser.start_adblock(None, true, &mut rig.ports());
+        browser.handle(
+            AppEvent::Job(JobResult::FilterEngine(Ok(Report {
+                engine: Some(engine_bytes()),
+                rows: vec![],
+                engine_bytes: 1,
+                fetched_at: 1,
+                resources: None,
+                companion: Some(generation.clone()),
+            }))),
+            &mut rig.ports(),
+        );
+        let id = crate::companion::id();
+        assert_eq!(
+            rig.profile.calls.last().map(String::as_str),
+            Some(format!("add {id} {}", generation.display()).as_str())
+        );
+    }
+
+    #[test]
+    fn flt_17_a_taken_generation_replaces_the_old_and_a_refused_one_puts_it_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (old, new, bad) = (
+            dir.path().join("companion-1"),
+            dir.path().join("companion-2"),
+            dir.path().join("companion-3"),
+        );
+        for d in [&old, &new, &bad] {
+            std::fs::create_dir_all(d).expect("dir");
+        }
+        let id = crate::companion::id();
+        let (mut browser, mut rig, _) = started();
+        browser.set_companion(Some(old.clone()));
+        let job = |path: &Path| {
+            JobResult::FilterEngine(Ok(Report {
+                engine: None,
+                rows: vec![],
+                engine_bytes: 1,
+                fetched_at: 1,
+                resources: None,
+                companion: Some(path.to_path_buf()),
+            }))
+        };
+        browser.start_adblock(Some(engine_bytes()), true, &mut rig.ports());
+        browser.handle(AppEvent::Job(job(&new)), &mut rig.ports());
+        browser.handle(
+            AppEvent::Job(JobResult::Added {
+                id: id.clone(),
+                result: Ok(()),
+            }),
+            &mut rig.ports(),
+        );
+        assert!(!old.exists(), "the replaced generation is deleted");
+        assert!(new.exists());
+        browser.handle(AppEvent::Job(job(&bad)), &mut rig.ports());
+        browser.handle(
+            AppEvent::Job(JobResult::Added {
+                id: id.clone(),
+                result: Err("bad manifest".into()),
+            }),
+            &mut rig.ports(),
+        );
+        assert!(!bad.exists(), "the refused generation is deleted");
+        assert_eq!(rig.shell.status, crate::companion::NOT_UPDATED);
+        assert_eq!(
+            rig.profile.calls.last().map(String::as_str),
+            Some(format!("add {id} {}", new.display()).as_str()),
+            "the previous generation is put back"
+        );
+    }
+
+    #[test]
+    fn flt_17_a_profile_without_the_companion_gets_it_back_on_the_first_listing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let current = dir.path().join("companion-4");
+        std::fs::create_dir_all(&current).expect("dir");
+        let (mut browser, mut rig, _) = started();
+        browser.set_companion(Some(current.clone()));
+        browser.handle(AppEvent::Job(JobResult::Listed(vec![])), &mut rig.ports());
+        let id = crate::companion::id();
+        assert!(
+            rig.profile
+                .calls
+                .contains(&format!("add {id} {}", current.display()))
+        );
+        let calls = rig.profile.calls.len();
+        browser.handle(AppEvent::Job(JobResult::Listed(vec![])), &mut rig.ports());
+        assert_eq!(rig.profile.calls.len(), calls, "only on the first listing");
     }
 
     #[test]

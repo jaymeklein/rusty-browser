@@ -213,6 +213,11 @@ impl Extensions {
 
     /// The profile's extensions. The first listing after startup also returns the folders the
     /// profile lacks, so an install interrupted before the engine took it is completed.
+    /// Whether the profile was listed since startup.
+    pub fn listed_once(&self) -> bool {
+        self.listed_once
+    }
+
     pub fn listed(&mut self, list: Vec<ProfileExtension>) -> Vec<(ExtensionId, PathBuf)> {
         self.profile = list;
         if std::mem::replace(&mut self.listed_once, true) {
@@ -235,6 +240,10 @@ impl Extensions {
             .profile
             .iter()
             .filter_map(|entry| {
+                // The ad blocker's own extension is never listed (FLT-21).
+                if entry.id == crate::companion::id().as_str() {
+                    return None;
+                }
                 let dir = self.dir.join(&entry.id);
                 if !dir.is_dir() || ExtensionId::parse(&entry.id).is_err() {
                     return None;
@@ -723,6 +732,46 @@ mod tests {
             entry(&beta, true),
         ];
         (zeta, alpha, beta, JobResult::Listed(list))
+    }
+
+    #[test]
+    fn flt_21_the_ad_blockers_own_extension_is_never_listed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (_, _, _, JobResult::Listed(mut list)) = three(dir.path()) else {
+            unreachable!()
+        };
+        let companion = crate::companion::id();
+        // Even with a folder of the same name, it is not one of the user's extensions.
+        installed_folder(
+            dir.path(),
+            &companion,
+            r#"{"name":"Rusty ad blocker","version":"1.0.1"}"#,
+        );
+        list.push(entry(&companion, true));
+        job(&mut browser, &mut rig, JobResult::Listed(list));
+        let view = page_view(&mut browser, &mut rig);
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "listExtensions" }),
+        );
+        let reply = last_reply(&rig, view);
+        let rows = reply["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r["id"] != companion.as_str()));
+        // The toolbar menu lists the same three.
+        browser.handle(
+            AppEvent::Action(Action::OpenExtensionsMenu),
+            &mut rig.ports(),
+        );
+        let menu: Vec<&str> = rig.shell.menu.iter().map(|i| i.text.as_str()).collect();
+        assert!(menu.iter().any(|t| t.contains("Alpha")), "{menu:?}");
+        assert!(
+            menu.iter().all(|t| !t.contains("Rusty ad blocker")),
+            "{menu:?}"
+        );
     }
 
     fn page_view(browser: &mut Browser, rig: &mut Rig) -> crate::ViewId {

@@ -114,6 +114,8 @@ pub enum JobResult {
     },
     /// A filter-list refresh finished: a new engine, no change, or why it failed (ADB-03…ADB-06).
     FilterEngine(Result<crate::adblock::Report, String>),
+    /// A companion generation was written, or why not (FLT-20).
+    Companion(Result<std::path::PathBuf, String>),
 }
 
 /// Extensions menu entries (EXTP-01).
@@ -183,6 +185,16 @@ pub struct Browser {
     /// Shared with the engine's synchronous request handler; borrowed only for one call.
     blocker: Rc<RefCell<AdBlocker>>,
     filters: FilterState,
+    companion: CompanionState,
+}
+
+/// The generated companion extension's folders (FLT-17, FLT-21).
+#[derive(Debug, Default)]
+struct CompanionState {
+    /// The generation the profile has loaded.
+    current: Option<std::path::PathBuf>,
+    /// A generation being added; it replaces `current` once the profile takes it.
+    pending: Option<std::path::PathBuf>,
 }
 
 /// The filter-list job and what the settings page shows (FLT-01, FLT-04).
@@ -191,6 +203,8 @@ struct FilterState {
     running: bool,
     /// A job asked for while one runs: the largest fetch and whether to rebuild.
     queued: Option<(adblock::Fetch, bool)>,
+    /// A companion regeneration asked for while a job runs.
+    companion_queued: bool,
     rows: Vec<adblock::ListStatus>,
     engine_bytes: u64,
     /// When every enabled list was last checked (FLT-10).
@@ -303,12 +317,24 @@ impl Browser {
     fn job(&mut self, result: JobResult, out: &mut Ports<'_>) {
         let next = match result {
             JobResult::Prepared { id, result } => self.extensions.prepared(&id, result),
+            JobResult::Added { id, result } if id == crate::companion::id() => {
+                self.companion_added(result, out);
+                return;
+            }
             JobResult::Added { id, result } => {
                 let next = self.extensions.added(&id, result);
                 out.profile.list();
                 next
             }
             JobResult::Listed(list) => {
+                // A profile that lost the companion gets the current generation back.
+                let companion = crate::companion::id();
+                let first = !self.extensions.listed_once();
+                if first && !list.iter().any(|e| e.id == companion.as_str()) {
+                    if let Some(dir) = &self.companion.current {
+                        out.profile.add(&companion, dir);
+                    }
+                }
                 for (id, dir) in self.extensions.listed(list) {
                     out.profile.add(&id, &dir);
                 }
@@ -321,6 +347,10 @@ impl Browser {
                     Ok(report) => {
                         if let Some(json) = &report.resources {
                             self.use_resources(json);
+                        }
+                        if let Some(dir) = &report.companion {
+                            self.companion.pending = Some(dir.clone());
+                            out.profile.add(&crate::companion::id(), dir);
                         }
                         if let Some(bytes) = report.engine {
                             match self.blocker.borrow_mut().load(&bytes) {
@@ -351,10 +381,20 @@ impl Browser {
                 if !self.blocker.borrow().is_loaded() {
                     out.shell.set_status(adblock::UNAVAILABLE);
                 }
-                if let Some((fetch, rebuild)) = self.filters.queued.take() {
-                    self.filter_job(fetch, rebuild, out);
-                }
+                self.next_filter_job(out);
                 self.send_filters(None, out);
+                return;
+            }
+            JobResult::Companion(result) => {
+                self.filters.running = false;
+                match result {
+                    Ok(dir) => {
+                        self.companion.pending = Some(dir.clone());
+                        out.profile.add(&crate::companion::id(), &dir);
+                    }
+                    Err(e) => tracing::warn!("page protection: {e}"),
+                }
+                self.next_filter_job(out);
                 return;
             }
             JobResult::Removed { id, result } => {
@@ -828,6 +868,30 @@ impl Browser {
     }
 
     /// Start a filter-list job, or queue it behind the running one (FLT-04).
+    /// Start what was queued behind the job that just ended. A list job also regenerates the
+    /// companion for the current paused hosts, so it covers a queued regeneration.
+    fn next_filter_job(&mut self, out: &mut Ports<'_>) {
+        if let Some((fetch, rebuild)) = self.filters.queued.take() {
+            self.filters.companion_queued = false;
+            self.filter_job(fetch, rebuild, out);
+        } else if std::mem::take(&mut self.filters.companion_queued) {
+            self.companion_job(out);
+        }
+    }
+
+    /// Regenerate the companion, or queue it behind the running job (FLT-20).
+    fn companion_job(&mut self, out: &mut Ports<'_>) {
+        if self.filters.running {
+            self.filters.companion_queued = true;
+            return;
+        }
+        self.filters.running = true;
+        out.jobs.companion(
+            self.settings.filter_lists(),
+            self.settings.paused_hosts.clone(),
+        );
+    }
+
     fn filter_job(&mut self, fetch: adblock::Fetch, rebuild: bool, out: &mut Ports<'_>) {
         if self.filters.running {
             let (f, r) = self.filters.queued.unwrap_or((fetch, rebuild));
@@ -835,8 +899,12 @@ impl Browser {
             return;
         }
         self.filters.running = true;
-        out.jobs
-            .filter_lists(self.settings.filter_lists(), fetch, rebuild);
+        out.jobs.filter_lists(
+            self.settings.filter_lists(),
+            fetch,
+            rebuild,
+            self.settings.paused_hosts.clone(),
+        );
     }
 
     /// The rows saved by the last refresh, shown until the first job reports (FLT-01), and
@@ -950,6 +1018,39 @@ impl Browser {
 
     /// Load the cached filter engine and start the background refresh it needs (ADB-03,
     /// ADB-04, ADB-05). `due` says whether the lists should be downloaded.
+    /// The companion generation the profile loaded at the last run (FLT-17).
+    pub fn set_companion(&mut self, current: Option<std::path::PathBuf>) {
+        self.companion.current = current;
+    }
+
+    /// The profile took or refused a companion generation. A refused one is deleted and the
+    /// previous generation is put back; a taken one replaces the previous, which is deleted.
+    fn companion_added(&mut self, result: Result<(), String>, out: &mut Ports<'_>) {
+        let Some(new) = self.companion.pending.take() else {
+            if let Err(e) = result {
+                tracing::error!("the previous page protection was refused too: {e}");
+            }
+            return;
+        };
+        match result {
+            Ok(()) => {
+                if let Some(old) = self.companion.current.replace(new.clone()) {
+                    if old != new {
+                        let _ = std::fs::remove_dir_all(old);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!("page protection was refused: {e}");
+                let _ = std::fs::remove_dir_all(&new);
+                out.shell.set_status(crate::companion::NOT_UPDATED);
+                if let Some(old) = &self.companion.current {
+                    out.profile.add(&crate::companion::id(), old);
+                }
+            }
+        }
+    }
+
     /// Use the uBlock Origin resources saved by the last refresh, so stand-ins work from the
     /// first page after a restart (FLT-15, FLT-16). Call before `start_adblock`.
     pub fn use_resources(&mut self, json: &[u8]) {
@@ -996,6 +1097,10 @@ impl Browser {
         self.dirty.insert(StoreId::Settings);
         self.flush(out);
         self.show_star(out);
+        // Hiding and scriptlets follow once the companion is regenerated (FLT-20).
+        if self.filters.started {
+            self.companion_job(out);
+        }
         self.with_active_view(out, |out, v| out.engine.reload(v));
     }
 
@@ -1049,15 +1154,10 @@ impl Browser {
                 if let Some(tab) = self.tabs.by_view_mut(view) {
                     tab.loading = matches!(event, EngineEvent::LoadStarted);
                     // HIST-01, HIST-02; failed loads and non-web pages are skipped (HIST-07).
-                    if event == (EngineEvent::LoadFinished { ok: true }) {
-                        if self.history.record(&tab.url, &tab.title, at) {
-                            self.dirty.insert(StoreId::History);
-                        }
-                        // Hide the page's ad elements (ADB-02).
-                        let css = self.blocker.borrow().cosmetic_css(&tab.url);
-                        if let Some(css) = css {
-                            out.engine.eval(view, &adblock::inject_script(&css));
-                        }
+                    if event == (EngineEvent::LoadFinished { ok: true })
+                        && self.history.record(&tab.url, &tab.title, at)
+                    {
+                        self.dirty.insert(StoreId::History);
                     }
                 }
             }
@@ -2259,6 +2359,7 @@ mod tests {
             rows,
             fetched_at: 1,
             resources: None,
+            companion: None,
         }))
     }
 
@@ -2310,6 +2411,7 @@ mod tests {
             engine_bytes: 3_250_000,
             fetched_at: 1,
             resources: None,
+            companion: None,
         }));
         b.handle(AppEvent::Job(done), &mut rig.ports());
         let reply = last_reply(&rig, view);
@@ -2649,6 +2751,7 @@ mod tests {
             engine_bytes: 1,
             fetched_at: 1,
             resources: Some(json),
+            companion: None,
         }));
         b.handle(AppEvent::Job(done), &mut rig.ports());
         assert!(matches!(

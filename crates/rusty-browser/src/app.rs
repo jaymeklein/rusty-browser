@@ -235,6 +235,7 @@ fn run_window() -> anyhow::Result<()> {
         let rows = adblock::statuses(&paths.adblock, &lists);
         let engine_bytes = cached.as_ref().map_or(0, |b| b.len() as u64);
         browser.set_filter_rows(rows, engine_bytes, adblock::fetched_at(&paths.adblock));
+        browser.set_companion(browser_core::companion::current(&paths.adblock).map(|(_, dir)| dir));
         if let Some(resources) = adblock::cached_resources(&paths.adblock) {
             browser.use_resources(&resources);
         }

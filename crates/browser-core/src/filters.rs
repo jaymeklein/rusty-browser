@@ -80,7 +80,12 @@ const LOOPBACK: [&str; 4] = ["0.0.0.0", "127.0.0.1", "::", "::1"];
 /// The hostname of a hosts-style line, or `None` when the line is not one (FLT-05). A
 /// leading `*.` is dropped, so a Pi-hole wildcard blocks the domain and its subdomains.
 fn hosts_entry(line: &str) -> Option<&str> {
-    let line = line.split('#').next().unwrap_or("").trim();
+    // A comment starts a line or follows whitespace; `host##selector` is a cosmetic rule.
+    let end = line
+        .char_indices()
+        .find(|&(i, c)| c == '#' && (i == 0 || line[..i].ends_with(char::is_whitespace)))
+        .map_or(line.len(), |(i, _)| i);
+    let line = line[..end].trim();
     let mut words = line.split_whitespace();
     let first = words.next()?;
     let (host, mapped) = if LOOPBACK.contains(&first) {
@@ -200,6 +205,18 @@ mod tests {
             5,
             "localhost is not a rule"
         );
+    }
+
+    #[test]
+    fn flt_05_a_list_of_site_cosmetic_rules_is_read_as_adblock() {
+        let text = "news.example##.ad\nblog.example##+js(set, a, 1)\nshop.example#@#.x\n";
+        assert_eq!(detect(text), Format::Adblock);
+        assert_eq!(hosts_entry("news.example##.ad"), None);
+        assert_eq!(
+            hosts_entry("0.0.0.0 ads.example #comment"),
+            Some("ads.example")
+        );
+        assert_eq!(hosts_entry("ads.example\t# note"), Some("ads.example"));
     }
 
     #[test]

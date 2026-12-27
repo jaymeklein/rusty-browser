@@ -120,6 +120,14 @@ pub trait Jobs {
         lists: Vec<crate::filters::FilterList>,
         fetch: crate::adblock::Fetch,
         rebuild: bool,
+        paused: std::collections::BTreeSet<String>,
+    );
+    /// Write a new companion generation for `lists` with `paused` left out, downloading
+    /// nothing; completes with `JobResult::Companion` (FLT-20).
+    fn companion(
+        &mut self,
+        lists: Vec<crate::filters::FilterList>,
+        paused: std::collections::BTreeSet<String>,
     );
 }
 

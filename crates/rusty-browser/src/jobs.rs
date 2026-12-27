@@ -69,6 +69,7 @@ impl Jobs for WorkerJobs {
         lists: Vec<browser_core::filters::FilterList>,
         fetch: adblock::Fetch,
         rebuild: bool,
+        paused: std::collections::BTreeSet<String>,
     ) {
         let sink = self.sink.clone();
         let downloader = Arc::clone(&self.downloader);
@@ -79,12 +80,37 @@ impl Jobs for WorkerJobs {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                let result =
-                    adblock::refresh_all(&dir, downloader.as_ref(), now, &lists, fetch, rebuild);
+                let result = adblock::refresh_all(
+                    &dir,
+                    downloader.as_ref(),
+                    now,
+                    &lists,
+                    fetch,
+                    rebuild,
+                    &paused,
+                );
                 sink.core(AppEvent::Job(JobResult::FilterEngine(result)));
             });
         if let Err(e) = spawned {
             tracing::error!("could not start the filter-list thread: {e}");
+        }
+    }
+
+    fn companion(
+        &mut self,
+        lists: Vec<browser_core::filters::FilterList>,
+        paused: std::collections::BTreeSet<String>,
+    ) {
+        let sink = self.sink.clone();
+        let dir = self.adblock_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("companion".into())
+            .spawn(move || {
+                let result = adblock::generate_companion(&dir, &lists, None, &paused);
+                sink.core(AppEvent::Job(JobResult::Companion(result)));
+            });
+        if let Err(e) = spawned {
+            tracing::error!("could not start the companion thread: {e}");
         }
     }
 }

@@ -108,6 +108,10 @@ pub struct FakeJobs {
     pub filter_lists: Vec<(crate::adblock::Fetch, bool)>,
     /// The list set of each filter-list job.
     pub filter_sets: Vec<Vec<crate::filters::FilterList>>,
+    /// The paused hosts of each filter-list job.
+    pub filter_paused: Vec<std::collections::BTreeSet<String>>,
+    /// The paused hosts of each companion job.
+    pub companions: Vec<std::collections::BTreeSet<String>>,
 }
 
 impl Jobs for FakeJobs {
@@ -119,9 +123,18 @@ impl Jobs for FakeJobs {
         lists: Vec<crate::filters::FilterList>,
         fetch: crate::adblock::Fetch,
         rebuild: bool,
+        paused: std::collections::BTreeSet<String>,
     ) {
         self.filter_lists.push((fetch, rebuild));
         self.filter_sets.push(lists);
+        self.filter_paused.push(paused);
+    }
+    fn companion(
+        &mut self,
+        _lists: Vec<crate::filters::FilterList>,
+        paused: std::collections::BTreeSet<String>,
+    ) {
+        self.companions.push(paused);
     }
 }
 

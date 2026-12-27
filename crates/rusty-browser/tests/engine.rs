@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 20] = [
+        let scenarios: [Scenario; 21] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -55,6 +55,10 @@ mod windows_only {
             (
                 "FLT-16 a blocked script with a stand-in gets the stand-in, not the server",
                 flt_16,
+            ),
+            (
+                "FLT-17 FLT-19 ADB-02 the companion runs scriptlets first in every frame and hides, leaving no trace",
+                flt_17,
             ),
             (
                 "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 FLT-10 FLT-11 the settings page shows each list and sends its changes",
@@ -109,7 +113,7 @@ mod windows_only {
                 sess_02,
             ),
             (
-                "ADB-01 ADB-02 blocked requests fail as network errors without reaching the server, and the hide stylesheet hides",
+                "ADB-01 blocked requests fail as network errors without reaching the server",
                 adb_01,
             ),
             (
@@ -1272,6 +1276,131 @@ mod windows_only {
         Ok(())
     }
 
+    /// A local server answering each path with its page, and 404 otherwise.
+    fn serve_pages(pages: Vec<(&'static str, &'static str)>) -> Result<u16, String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let (status, body) = pages
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map_or(("404 Not Found", ""), |(_, b)| ("200 OK", *b));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Ok(port)
+    }
+
+    fn flt_17() -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment =
+            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        engine.set_bounds(win::content_rect(&controls));
+        let mut profile = Profile::new(engine.shared_profile(), sink);
+        // A scriptlet in uBlock Origin's layout (synthetic, not uBO's code).
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(copy.join("js/resources")).map_err(|e| e.to_string())?;
+        std::fs::write(
+            copy.join("js/resources/scriptlets.js"),
+            "function setFlag(name, value) {\n    window[name] = value;\n}\nregisterScriptlet(setFlag, {\n    name: 'set-flag.js',\n});\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let json =
+            serde_json::to_vec(&browser_core::ubo::convert(&copy)).map_err(|e| e.to_string())?;
+        let rules = "site.localhost##+js(set-flag, adFlag, 1)\nsite.localhost##.ad-banner\n";
+        let mut blocker = browser_core::adblock::AdBlocker::from_default_rules(rules);
+        blocker.set_resources(&json)?;
+        let keys = browser_core::companion::keys([rules]);
+        let code = |url: &str| blocker.host_code(url);
+        let paused = std::collections::BTreeSet::new();
+        let adblock_dir = dir.path().join("adblock");
+        std::fs::create_dir_all(&adblock_dir).map_err(|e| e.to_string())?;
+        let generated = browser_core::companion::write(
+            &adblock_dir,
+            &browser_core::companion::Input {
+                keys: &keys,
+                code: &code,
+                paused: &paused,
+            },
+        )?;
+        let main = r#"<!doctype html><html><head><script>window.early = String(window.adFlag);</script></head>
+<body><div class="ad-banner">AD</div><div id="content">news</div><iframe src="/frame"></iframe></body></html>"#;
+        let frame = r#"<!doctype html><script>parent.frameFlag = String(window.adFlag);</script>"#;
+        let port = serve_pages(vec![("/", main), ("/frame", frame)])?;
+        // The profile is reached through a loaded tab.
+        let other = ViewId(2);
+        engine.create(
+            other,
+            ViewKind::Tab,
+            &format!("http://other.localhost:{port}/"),
+        );
+        wait_for(&rx, other, "first load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+        profile.add(&browser_core::companion::id(), &generated);
+        match wait_job(&rx, "the companion", |j| {
+            matches!(j, JobResult::Added { .. })
+        })? {
+            JobResult::Added { result: Ok(()), id } if id == browser_core::companion::id() => {}
+            other => return Err(format!("companion add: {other:?}")),
+        }
+        let probe = "window.ipc.postMessage(JSON.stringify({early: window.early, frame: window.frameFlag, banner: getComputedStyle(document.querySelector('.ad-banner')).display, content: getComputedStyle(document.getElementById('content')).display, sheets: document.styleSheets.length, styles: document.querySelectorAll('style').length, attrs: [...document.querySelectorAll('*')].map(e => e.attributes.length).join(','), globals: Object.keys(window).filter(k => !['adFlag', 'early', 'frameFlag'].includes(k)).sort().join(',')}))";
+        let mut seen = Vec::new();
+        for (view, host) in [(ViewId(1), "site.localhost"), (other, "other.localhost")] {
+            let url = format!("http://{host}:{port}/");
+            if view == other {
+                engine.navigate(view, &url);
+            } else {
+                engine.create(view, ViewKind::Tab, &url);
+            }
+            wait_for(&rx, view, "load", |e| {
+                matches!(e, EngineEvent::LoadFinished { ok: true })
+            })?;
+            engine.eval(view, probe);
+            let (_, state) = wait_ipc(&rx, view, "the page state")?;
+            let state: serde_json::Value =
+                serde_json::from_str(&state).map_err(|e| e.to_string())?;
+            seen.push(state);
+        }
+        let (on, off) = (&seen[0], &seen[1]);
+        // FLT-17: before the page's first script, in the top frame and in the iframe.
+        if on["early"] != "1" || on["frame"] != "1" {
+            return Err(format!("the scriptlet did not run first everywhere: {on}"));
+        }
+        if off["early"] != "undefined" || off["frame"] != "undefined" {
+            return Err(format!("a scriptlet ran on another host: {off}"));
+        }
+        // ADB-02: the host's ad element is hidden; content and other hosts are not.
+        expect(
+            format!("{}|{}|{}", on["banner"], on["content"], off["banner"]).replace('"', ""),
+            "none|block|block",
+        )?;
+        // FLT-19: nothing a page can read differs from a host with no rules.
+        for field in ["sheets", "styles", "attrs", "globals"] {
+            if on[field] != off[field] {
+                return Err(format!("{field} differs: {} vs {}", on[field], off[field]));
+            }
+        }
+        Ok(())
+    }
+
     fn flt_16() -> Outcome {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -1346,15 +1475,7 @@ mod windows_only {
         if asked.iter().any(|p| p.starts_with("/ads/")) || !asked.iter().any(|p| p == "/app.js") {
             return Err(format!("the server saw {asked:?}"));
         }
-        // ADB-02: the controller's stylesheet hides the host's ad elements.
-        let css = blocker
-            .borrow()
-            .cosmetic_css(&url)
-            .ok_or("no stylesheet for localhost")?;
-        engine.eval(view, &browser_core::adblock::inject_script(&css));
-        engine.eval(view, "window.ipc.postMessage(getComputedStyle(document.querySelector('.ad-banner')).display + '|' + getComputedStyle(document.getElementById('content')).display)");
-        let (_, shown) = wait_ipc(&rx, view, "the hidden banner")?;
-        expect(shown, "none|block")
+        Ok(())
     }
 
     /// Load superadblocktest.com and return its final percentage text.
@@ -1408,6 +1529,7 @@ mod windows_only {
             &set,
             browser_core::adblock::Fetch::All,
             false,
+            &Default::default(),
         )?;
         let Some(bytes) = built.engine else {
             return Err("no engine built".into());
