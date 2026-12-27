@@ -695,6 +695,17 @@ impl Win32Shell {
     }
 }
 
+/// Return the process heap's free memory to the system, as far as it can be.
+pub fn compact_heap() {
+    use windows::Win32::System::Memory::{GetProcessHeap, HEAP_FLAGS, HeapCompact};
+    // SAFETY: the process heap handle from the system; compaction only frees unused blocks.
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            HeapCompact(heap, HEAP_FLAGS(0));
+        }
+    }
+}
+
 /// This process's private bytes, the counter browser-mvp C1 measures (FLT-11).
 pub fn process_private_bytes() -> u64 {
     use windows::Win32::System::ProcessStatus::{

@@ -64,8 +64,20 @@ impl App {
     fn dispatch(&mut self, msg: Msg) {
         match msg {
             Msg::Core(event) => {
+                // A filter-list job builds and drops whole engines on its thread; give the freed
+                // heap back to the system once its result is in (Goals: the shell's 30 MB).
+                let compact = matches!(
+                    event,
+                    browser_core::AppEvent::Job(
+                        browser_core::JobResult::FilterEngine(_)
+                            | browser_core::JobResult::Companion(_)
+                    )
+                );
                 let (browser, mut ports) = self.ports();
                 browser.handle(event, &mut ports);
+                if compact {
+                    win::compact_heap();
+                }
             }
             Msg::Resized => self.engine.set_bounds(win::content_rect(&self.controls)),
         }

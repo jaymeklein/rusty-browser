@@ -1,6 +1,6 @@
 # Check C1 (MEM-02): the browser shell process alone stays at or below the budget.
-# Builds the release binary, starts it with a throwaway profile, waits for the first tab to
-# settle, reads the shell's private bytes (WebView2 child processes are not counted), and
+# Builds the release binary, starts it with a throwaway profile, waits for the filter engine and
+# companion to be built and the shell to settle, reads the shell's private bytes (WebView2 child processes are not counted), and
 # stops only the process it started.
 param(
     [int]$BudgetMB = 30,
@@ -54,6 +54,15 @@ try {
     $env:LOCALAPPDATA = $previous
 }
 try {
+    # C1 is measured with the lists and resources loaded: wait for the engine and the companion
+    # generation to be written on a fresh profile (downloads included), then let the shell settle.
+    $deadline = (Get-Date).AddSeconds(180)
+    do {
+        Start-Sleep -Seconds 2
+        $engine = Get-ChildItem -Path $profileRoot -Recurse -Filter 'engine.dat' -ErrorAction SilentlyContinue
+        $companion = Get-ChildItem -Path $profileRoot -Recurse -Directory -Filter 'companion-*' -ErrorAction SilentlyContinue
+    } until (($engine -and $companion) -or (Get-Date) -gt $deadline)
+    if (-not ($engine -and $companion)) { throw "the filter engine and companion were not built within 180 s" }
     Start-Sleep -Seconds $SettleSeconds
     $process.Refresh()
     if ($process.HasExited) { throw "rusty-browser exited early with code $($process.ExitCode)" }
