@@ -31,6 +31,8 @@ pub trait Shell {
     fn set_nav(&mut self, can_back: bool, can_fwd: bool, loading: bool);
     /// Close the window and end the browser (TAB-04).
     fn close_window(&mut self);
+    /// Show `text` in the status bar; an empty text clears it (DATA-02, DATA-04).
+    fn set_status(&mut self, text: &str);
 }
 
 /// The web engine: creates and drives web views.
@@ -47,6 +49,8 @@ pub trait Engine {
     fn forward(&mut self, view: ViewId);
     fn reload(&mut self, view: ViewId);
     fn stop(&mut self, view: ViewId);
+    /// Run `js` in the view's current document.
+    fn eval(&mut self, view: ViewId, js: &str);
     /// Suspend a hidden web view; its page stays intact (MEM-03).
     fn suspend(&mut self, view: ViewId);
     /// Resume a suspended web view (MEM-07).
@@ -56,6 +60,14 @@ pub trait Engine {
 /// The time source. The app reads the monotonic clock; tests move a fake one.
 pub trait Clock {
     fn now(&self) -> std::time::Instant;
+    /// Wall-clock time in Unix milliseconds, for visit times.
+    fn unix_ms(&self) -> i64;
+}
+
+/// Where stores are saved, one file per store (DATA-01).
+pub trait Storage {
+    /// Replace `file` with `bytes` atomically.
+    fn save(&mut self, file: &str, bytes: &[u8]) -> Result<(), String>;
 }
 
 /// Everything the controller may call while it handles one event.
@@ -63,6 +75,7 @@ pub struct Ports<'a> {
     pub shell: &'a mut dyn Shell,
     pub engine: &'a mut dyn Engine,
     pub clock: &'a dyn Clock,
+    pub storage: &'a mut dyn Storage,
 }
 
 impl std::fmt::Debug for Ports<'_> {

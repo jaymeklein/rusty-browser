@@ -9,6 +9,8 @@ pub struct Paths {
     pub root: PathBuf,
     /// The WebView2 user data folder. It is never deleted or cleared by the browser (SESS-01).
     pub profile: PathBuf,
+    /// History, bookmarks and settings files (DATA-01).
+    pub data: PathBuf,
 }
 
 impl Paths {
@@ -17,6 +19,7 @@ impl Paths {
         let root = local_app_data.join("RustyBrowser");
         Self {
             profile: root.join("Profile"),
+            data: root.join("data"),
             root,
         }
     }
@@ -30,7 +33,8 @@ impl Paths {
 
     /// Create every folder of the layout that does not exist yet.
     pub fn ensure(&self) -> io::Result<()> {
-        std::fs::create_dir_all(&self.profile)
+        std::fs::create_dir_all(&self.profile)?;
+        std::fs::create_dir_all(&self.data)
     }
 }
 

@@ -1,6 +1,8 @@
 //! Rusty Browser application library: the Win32 shell and the WebView2 engine adapter.
 
+pub mod pages;
 pub mod paths;
+pub mod storage;
 
 #[cfg(windows)]
 pub mod app;

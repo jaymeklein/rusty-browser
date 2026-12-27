@@ -1,12 +1,22 @@
 //! The browser controller: turns user actions and engine events into window and engine calls.
 
+use std::collections::BTreeSet;
+
+use crate::history::History;
+use crate::internal::{self, Page};
+use crate::ipc::{self, Command, HistoryRow, Reply};
 use crate::memory::{MemAction, MemoryPolicy};
 use crate::omnibox;
 use crate::ports::{Ports, ViewId, ViewKind};
+use crate::store;
 use crate::tabs::{Closed, Tab, TabId, TabStrip, ViewState};
 
 /// What a new tab loads (TAB-01, TAB-02).
 pub const NEW_TAB_URL: &str = "https://duckduckgo.com/";
+
+/// The history store's file and the name its messages use (DATA-01, DATA-04).
+pub const HISTORY_FILE: &str = "history.json";
+pub const HISTORY_STORE: &str = "History";
 
 /// Something the user did in the native window or with a shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +47,8 @@ pub enum Action {
     AddressEdited,
     /// "Keep this tab awake" / "Allow this tab to sleep" on the tab at this position (MEM-10).
     ToggleKeepAwake(usize),
+    /// Open an internal page in a new tab (Ctrl+H for history, HIST-04).
+    OpenPage(Page),
 }
 
 /// Something a web view reported.
@@ -64,8 +76,15 @@ pub enum EngineEvent {
 pub enum AppEvent {
     Action(Action),
     Engine(ViewId, EngineEvent),
-    /// The periodic timer fired: apply the memory policy (MEM-03, MEM-04).
+    /// The periodic timer fired: apply the memory policy (MEM-03, MEM-04) and retry or flush
+    /// unsaved stores (DATA-04).
     Tick,
+    /// A page posted a message on the command channel. `source` is the sending document's URL.
+    Ipc {
+        view: ViewId,
+        source: String,
+        body: String,
+    },
 }
 
 /// The state machine behind one browser window.
@@ -77,6 +96,11 @@ pub struct Browser {
     /// The user edited the address bar since it gained focus (NAV-09).
     address_dirty: bool,
     policy: MemoryPolicy,
+    history: History,
+    /// History changed since it was last saved.
+    history_dirty: bool,
+    /// Stores whose last save failed; each shows its message once until a save succeeds.
+    failing: BTreeSet<&'static str>,
 }
 
 impl Browser {
@@ -86,6 +110,22 @@ impl Browser {
 
     pub fn tabs(&self) -> &TabStrip {
         &self.tabs
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Use the history loaded from disk.
+    pub fn set_history(&mut self, history: History) {
+        self.history = history;
+        self.history_dirty = false;
+    }
+
+    /// Save every store with unsaved changes; the app calls this when the window closes
+    /// (DATA-04).
+    pub fn shutdown(&mut self, out: &mut Ports<'_>) {
+        self.flush(out);
     }
 
     /// Open the window's first tab (TAB-01).
@@ -98,7 +138,11 @@ impl Browser {
         match event {
             AppEvent::Action(action) => self.act(action, out),
             AppEvent::Engine(view, event) => self.engine_event(view, event, out),
-            AppEvent::Tick => self.tick(out),
+            AppEvent::Tick => {
+                self.tick(out);
+                self.flush(out);
+            }
+            AppEvent::Ipc { view, source, body } => self.ipc(view, &source, &body, out),
         }
     }
 
@@ -198,6 +242,88 @@ impl Browser {
                 }
                 self.show_tabs(out);
             }
+            Action::OpenPage(page) => {
+                self.open_tab(Some(self.tabs.active_index()), &page.serve_url(), out);
+            }
+        }
+    }
+
+    /// Run a command from an internal page, after checking where it came from (SEC-01).
+    fn ipc(&mut self, view: ViewId, source: &str, body: &str, out: &mut Ports<'_>) {
+        if !ipc::authorize(source) {
+            let origin = url::Url::parse(source)
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|_| source.to_owned());
+            tracing::warn!("ignored a privileged command from {origin}");
+            return;
+        }
+        let command = match serde_json::from_str::<Command>(body) {
+            Ok(command) => command,
+            Err(e) => {
+                tracing::warn!("ignored a malformed command: {e}");
+                return;
+            }
+        };
+        let reply = match command {
+            Command::QueryHistory { text } => self.history_reply(text),
+            Command::ClearHistory => {
+                self.history.clear();
+                self.history_dirty = true;
+                self.flush(out);
+                self.history_reply(String::new())
+            }
+        };
+        out.engine.eval(view, &ipc::reply_script(&reply));
+    }
+
+    fn history_reply(&self, text: String) -> Reply {
+        let found = self.history.query(&text);
+        let message = self
+            .history
+            .empty_message(&text, found.len())
+            .map(str::to_owned);
+        let rows = found
+            .into_iter()
+            .map(|e| HistoryRow {
+                url: e.url.clone(),
+                title: e.title.clone(),
+                last_visit: e.last_visit,
+            })
+            .collect();
+        Reply::History {
+            text,
+            rows,
+            message,
+        }
+    }
+
+    /// Save history if it changed. A failed save keeps the change, retries on the next tick and
+    /// tells the user once (DATA-04).
+    fn flush(&mut self, out: &mut Ports<'_>) {
+        if !self.history_dirty {
+            return;
+        }
+        let bytes = match serde_json::to_vec(&self.history.to_file()) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::error!("encoding history failed: {e}");
+                return;
+            }
+        };
+        match out.storage.save(HISTORY_FILE, &bytes) {
+            Ok(()) => {
+                self.history_dirty = false;
+                if self.failing.remove(HISTORY_STORE) && self.failing.is_empty() {
+                    out.shell.set_status("");
+                }
+            }
+            Err(e) => {
+                tracing::error!("saving {HISTORY_FILE} failed: {e}");
+                if self.failing.insert(HISTORY_STORE) {
+                    out.shell
+                        .set_status(&store::save_failed_message(HISTORY_STORE));
+                }
+            }
         }
     }
 
@@ -213,6 +339,9 @@ impl Browser {
             }
             EngineEvent::TitleChanged(title) => {
                 if let Some(tab) = self.tabs.by_view_mut(view) {
+                    if self.history.retitle(&tab.url, &title) {
+                        self.history_dirty = true;
+                    }
                     tab.title = title;
                 }
                 self.show_tabs(out);
@@ -222,7 +351,7 @@ impl Browser {
                     tab.url = url.clone();
                 }
                 if is_active && !(self.address_focused && self.address_dirty) {
-                    out.shell.set_address(&url);
+                    out.shell.set_address(&internal::display(&url));
                 }
                 self.show_tabs(out);
             }
@@ -233,8 +362,15 @@ impl Browser {
                 }
             }
             EngineEvent::LoadStarted | EngineEvent::LoadFinished { .. } => {
+                let at = out.clock.unix_ms();
                 if let Some(tab) = self.tabs.by_view_mut(view) {
                     tab.loading = matches!(event, EngineEvent::LoadStarted);
+                    // HIST-01, HIST-02; failed loads and non-web pages are skipped (HIST-07).
+                    if event == (EngineEvent::LoadFinished { ok: true })
+                        && self.history.record(&tab.url, &tab.title, at)
+                    {
+                        self.history_dirty = true;
+                    }
                 }
             }
             EngineEvent::AudioChanged(playing) => {
@@ -265,7 +401,7 @@ impl Browser {
             out.engine.navigate(view, &url);
         }
         self.address_dirty = false;
-        out.shell.set_address(&url);
+        out.shell.set_address(&internal::display(&url));
     }
 
     /// Open `url` in a new tab directly after the tab at `after`, and make it active.
@@ -345,7 +481,7 @@ impl Browser {
             (ViewState::Live, Some(view)) => out.engine.set_visible(view, true),
         }
         tab.state = ViewState::Live;
-        let url = tab.url.clone();
+        let url = internal::display(&tab.url);
         out.shell.set_address(&url);
         self.show_nav(out);
         self.show_tabs(out);
@@ -958,5 +1094,253 @@ mod tests {
             !rig.engine.views.contains_key(&v1),
             "2 minutes hidden reaches the new discard time"
         );
+    }
+
+    const INTERNAL_HISTORY: &str = "https://rusty-internal.localhost/history";
+
+    /// Load `url` in the active tab the way the engine reports it.
+    fn visit(b: &mut Browser, rig: &mut Rig, url: &str, title: &str, ok: bool) {
+        let v = active_view(b);
+        submit(b, rig, url);
+        engine(b, rig, v, EngineEvent::LoadStarted);
+        engine(b, rig, v, EngineEvent::UrlChanged(url.to_owned()));
+        engine(b, rig, v, EngineEvent::TitleChanged(title.to_owned()));
+        engine(b, rig, v, EngineEvent::LoadFinished { ok });
+    }
+
+    fn ipc(b: &mut Browser, rig: &mut Rig, source: &str, body: &str) -> ViewId {
+        let view = active_view(b);
+        b.handle(
+            AppEvent::Ipc {
+                view,
+                source: source.into(),
+                body: body.into(),
+            },
+            &mut rig.ports(),
+        );
+        view
+    }
+
+    /// The JSON payload of the last reply script sent to `view`.
+    fn last_reply(rig: &Rig, view: ViewId) -> serde_json::Value {
+        let script = rig.engine.view(view).evals.last().expect("a reply");
+        let start = script.find("receive(").expect("call") + "receive(".len();
+        let end = script.rfind("); }").expect("end");
+        let literal: String = serde_json::from_str(&script[start..end]).expect("literal");
+        serde_json::from_str(&literal).expect("json")
+    }
+
+    #[test]
+    fn hist_01_a_finished_top_level_load_is_recorded_with_title_and_time() {
+        let (mut b, mut rig) = started();
+        rig.clock.advance(Duration::from_secs(10));
+        visit(&mut b, &mut rig, "https://example.com/a", "Example A", true);
+        let e = b.history().get("https://example.com/a").expect("recorded");
+        assert_eq!(e.title, "Example A");
+        assert_eq!(e.last_visit, crate::fakes::FAKE_EPOCH_MS + 10_000);
+        assert_eq!(e.visits, 1);
+    }
+
+    #[test]
+    fn hist_02_revisits_update_one_entry() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://example.com/", "Old", true);
+        rig.clock.advance(MIN);
+        visit(&mut b, &mut rig, "https://example.com/", "New", true);
+        let e = b.history().get("https://example.com/").expect("entry");
+        assert_eq!((e.title.as_str(), e.visits), ("New", 2));
+        assert_eq!(e.last_visit, crate::fakes::FAKE_EPOCH_MS + 60_000);
+    }
+
+    #[test]
+    fn hist_07_failed_loads_and_internal_pages_are_not_recorded() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://down.example/", "", false);
+        visit(&mut b, &mut rig, "rusty://history", "History", true);
+        visit(&mut b, &mut rig, "about:blank", "", true);
+        assert!(b.history().get("https://down.example/").is_none());
+        assert!(b.history().get(INTERNAL_HISTORY).is_none());
+        assert!(b.history().is_empty());
+    }
+
+    #[test]
+    fn hist_04_the_history_page_lists_newest_first_and_searches() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://rust-lang.org/", "Rust", true);
+        rig.clock.advance(MIN);
+        visit(&mut b, &mut rig, "https://news.example/", "News", true);
+        act(&mut b, &mut rig, Action::OpenPage(Page::History));
+        assert_eq!(rig.shell.address, "rusty://history");
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_HISTORY,
+            r#"{"cmd":"queryHistory","text":""}"#,
+        );
+        let reply = last_reply(&rig, view);
+        let urls: Vec<_> = reply["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["url"].clone())
+            .collect();
+        assert_eq!(
+            urls,
+            vec!["https://news.example/", "https://rust-lang.org/"]
+        );
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_HISTORY,
+            r#"{"cmd":"queryHistory","text":"RUST"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(1));
+        assert_eq!(reply["rows"][0]["title"], "Rust");
+    }
+
+    #[test]
+    fn hist_05_clear_history_deletes_everything_and_saves() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        act(&mut b, &mut rig, Action::OpenPage(Page::History));
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_HISTORY,
+            r#"{"cmd":"clearHistory"}"#,
+        );
+        assert!(b.history().is_empty());
+        assert_eq!(
+            rig.storage.json(HISTORY_FILE)["entries"],
+            serde_json::json!([])
+        );
+        assert_eq!(last_reply(&rig, view)["message"], "No history yet");
+    }
+
+    #[test]
+    fn hist_06_the_page_gets_the_empty_and_no_match_messages() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::History));
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_HISTORY,
+            r#"{"cmd":"queryHistory","text":""}"#,
+        );
+        assert_eq!(last_reply(&rig, view)["message"], "No history yet");
+        b.history.record("https://a.example/", "A", 1);
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_HISTORY,
+            r#"{"cmd":"queryHistory","text":"zzz"}"#,
+        );
+        assert_eq!(last_reply(&rig, view)["message"], "No matches");
+    }
+
+    #[test]
+    fn sec_01_commands_from_other_origins_are_ignored() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        for source in [
+            "https://evil.example/",
+            "http://rusty-internal.localhost/history",
+            "https://rusty-internal.localhost:8080/history",
+            "https://rusty-internal.localhost.evil.example/",
+        ] {
+            let view = ipc(&mut b, &mut rig, source, r#"{"cmd":"clearHistory"}"#);
+            assert!(
+                rig.engine.view(view).evals.is_empty(),
+                "no reply to {source}"
+            );
+        }
+        assert!(
+            b.history().get("https://a.example/").is_some(),
+            "history untouched"
+        );
+    }
+
+    #[test]
+    fn sec_01_malformed_commands_from_the_internal_origin_are_ignored() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_HISTORY,
+            r#"{"cmd":"deleteEverything"}"#,
+        );
+        assert!(rig.engine.view(view).evals.is_empty());
+        assert!(!b.history().is_empty());
+    }
+
+    #[test]
+    fn nav_10_internal_pages_show_and_open_as_rusty_urls() {
+        let (mut b, mut rig) = started();
+        submit(&mut b, &mut rig, "rusty://history");
+        let v = active_view(&b);
+        assert_eq!(rig.engine.view(v).current(), INTERNAL_HISTORY);
+        assert_eq!(rig.shell.address, "rusty://history");
+        engine(
+            &mut b,
+            &mut rig,
+            v,
+            EngineEvent::UrlChanged(INTERNAL_HISTORY.into()),
+        );
+        assert_eq!(rig.shell.address, "rusty://history");
+    }
+
+    #[test]
+    fn data_01_history_is_saved_on_the_tick_and_on_shutdown() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        assert!(rig.storage.files.is_empty(), "visits are batched");
+        tick(&mut b, &mut rig);
+        assert_eq!(
+            rig.storage.json(HISTORY_FILE)["entries"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        visit(&mut b, &mut rig, "https://b.example/", "B", true);
+        b.shutdown(&mut rig.ports());
+        assert_eq!(
+            rig.storage.json(HISTORY_FILE)["entries"]
+                .as_array()
+                .map(Vec::len),
+            Some(2)
+        );
+        let attempts = rig.storage.attempts;
+        tick(&mut b, &mut rig);
+        assert_eq!(
+            rig.storage.attempts, attempts,
+            "nothing to save, nothing written"
+        );
+    }
+
+    #[test]
+    fn data_04_a_failed_save_keeps_the_change_retries_and_tells_the_user_once() {
+        let (mut b, mut rig) = started();
+        rig.storage.fail = true;
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        tick(&mut b, &mut rig);
+        assert_eq!(rig.shell.status, "History could not be saved; retrying");
+        rig.shell.status.clear();
+        tick(&mut b, &mut rig);
+        assert_eq!(rig.storage.attempts, 2, "retried on the next tick");
+        assert_eq!(rig.shell.status, "", "the message is shown once");
+        assert!(
+            b.history().get("https://a.example/").is_some(),
+            "kept in memory"
+        );
+        rig.storage.fail = false;
+        rig.shell.status = "History could not be saved; retrying".into();
+        b.shutdown(&mut rig.ports());
+        assert!(
+            rig.storage.files.contains_key(HISTORY_FILE),
+            "saved on close"
+        );
+        assert_eq!(rig.shell.status, "", "cleared once the save succeeds");
     }
 }

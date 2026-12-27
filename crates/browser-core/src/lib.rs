@@ -4,14 +4,18 @@
 //! be tested without a window or a web engine.
 
 pub mod browser;
+pub mod history;
+pub mod internal;
+pub mod ipc;
 pub mod keys;
 pub mod memory;
 pub mod omnibox;
 pub mod ports;
+pub mod store;
 pub mod tabs;
 
 #[cfg(test)]
 mod fakes;
 
 pub use browser::{Action, AppEvent, Browser, EngineEvent, NEW_TAB_URL};
-pub use ports::{Clock, Engine, Ports, Shell, TabView, ViewId, ViewKind};
+pub use ports::{Clock, Engine, Ports, Shell, Storage, TabView, ViewId, ViewKind};

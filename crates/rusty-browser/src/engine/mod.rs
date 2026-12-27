@@ -1,5 +1,6 @@
 //! The WebView2 engine adapter: one shared environment, one wry child web view per view.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroIsize;
 use std::path::Path;
@@ -31,6 +32,7 @@ use wry::{
 };
 
 use crate::events::EventSink;
+use crate::pages;
 use crate::win;
 
 /// Browser arguments wry applies to the environments it creates itself. Passing our own
@@ -134,6 +136,7 @@ impl WebEngine {
     fn build(&self, view: ViewId, url: &str) -> wry::Result<WebView> {
         let titles = self.sink.clone();
         let popups = self.sink.clone();
+        let commands = self.sink.clone();
         let webview = WebViewBuilder::new()
             .with_url(url)
             .with_bounds(wry_rect(self.bounds))
@@ -144,6 +147,17 @@ impl WebEngine {
             .with_new_window_req_handler(move |url, _features| {
                 popups.core(AppEvent::Engine(view, EngineEvent::NewWindowRequested(url)));
                 NewWindowResponse::Deny
+            })
+            // Internal pages at https://rusty-internal.localhost (NAV-10, SEC-02).
+            .with_custom_protocol(pages::PROTOCOL.into(), |_id, request| {
+                internal_response(&request.uri().to_string())
+            })
+            .with_https_scheme(true)
+            // Every message carries its sender's URL; the controller authorizes it (SEC-01).
+            .with_ipc_handler(move |request| {
+                let source = request.uri().to_string();
+                let body = request.into_body();
+                commands.core(AppEvent::Ipc { view, source, body });
             })
             .with_environment(self.environment.clone())
             .build_as_child(&Parent(self.parent))?;
@@ -362,6 +376,14 @@ impl Engine for WebEngine {
         check("TrySuspend", unsafe { core.TrySuspend(&done) });
     }
 
+    fn eval(&mut self, view: ViewId, js: &str) {
+        if let Some(webview) = self.views.get(&view)
+            && let Err(e) = webview.evaluate_script(js)
+        {
+            tracing::error!("running a script failed: {e}");
+        }
+    }
+
     fn resume(&mut self, view: ViewId) {
         if let Some(core) = self
             .core(view)
@@ -371,6 +393,21 @@ impl Engine for WebEngine {
             check("Resume", unsafe { core.Resume() });
         }
     }
+}
+
+/// The protocol handler's response, with the internal page policy (SEC-02).
+fn internal_response(uri: &str) -> wry::http::Response<Cow<'static, [u8]>> {
+    let served = pages::respond(uri);
+    wry::http::Response::builder()
+        .status(served.status)
+        .header("Content-Type", served.content_type)
+        .header("Content-Security-Policy", pages::CSP)
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Cow::Borrowed(served.body))
+        .unwrap_or_else(|e| {
+            tracing::error!("building an internal response failed: {e}");
+            wry::http::Response::new(Cow::Borrowed(&b""[..]))
+        })
 }
 
 fn wry_rect(r: RECT) -> Rect {

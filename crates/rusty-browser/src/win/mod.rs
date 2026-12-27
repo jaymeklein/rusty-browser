@@ -15,9 +15,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    EM_SETSEL, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    NMHDR, TCHITTESTINFO, TCIF_TEXT, TCITEMW, TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_HITTEST,
-    TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCS_FOCUSNEVER, WC_TABCONTROLW,
+    EM_SETSEL, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, NMHDR, SB_SETTEXTW, STATUSCLASSNAMEW, TCHITTESTINFO, TCIF_TEXT, TCITEMW,
+    TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_HITTEST, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
+    TCS_FOCUSNEVER, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,14 +28,14 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, GetClientRect,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsChild, LoadCursorW, MF_STRING, MSG,
-    MoveWindow, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos,
-    SetWindowTextW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY,
-    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
-    WS_VISIBLE,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsChild,
+    IsWindowVisible, LoadCursorW, MF_STRING, MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY, WM_RBUTTONUP, WM_SETFONT,
+    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -56,6 +57,7 @@ const ID_RELOAD: u16 = 103;
 const ID_NEW_TAB: u16 = 104;
 const ID_CLOSE_TAB: u16 = 105;
 const ID_ADDRESS: u16 = 106;
+const ID_STATUS: u16 = 107;
 
 /// Edit-control notification codes (HIWORD of WM_COMMAND's wparam).
 const EN_SETFOCUS: u16 = 0x0100;
@@ -86,12 +88,15 @@ pub struct Controls {
     reload: HWND,
     new_tab: HWND,
     close_tab: HWND,
+    /// Shows DATA-02 and DATA-04 messages; hidden while there is none.
+    status: HWND,
     font: HFONT,
 }
 
 impl Controls {
-    fn children(&self) -> [HWND; 7] {
+    fn children(&self) -> [HWND; 8] {
         [
+            self.status,
             self.tabs,
             self.address,
             self.back,
@@ -200,7 +205,7 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TAB_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: ICC_TAB_CLASSES | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -278,6 +283,16 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
         )?;
         let _ = SetWindowSubclass(address, Some(address_proc), 1, 0);
         let _ = SetWindowSubclass(tabs, Some(tabs_proc), 2, 0);
+        let status = child(
+            instance,
+            main,
+            STATUSCLASSNAMEW,
+            "",
+            WINDOW_STYLE(0),
+            plain,
+            ID_STATUS,
+        )?;
+        let _ = ShowWindow(status, SW_HIDE);
         let controls = Controls {
             main,
             tabs,
@@ -287,6 +302,7 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             reload,
             new_tab,
             close_tab,
+            status,
             font: HFONT::default(),
         };
         let controls = apply_font(controls);
@@ -304,11 +320,21 @@ pub fn content_rect(controls: &Controls) -> RECT {
         let _ = GetClientRect(controls.main, &mut client);
     }
     let top = scale(controls.main, TAB_STRIP_HEIGHT + TOOLBAR_HEIGHT);
+    let mut bottom = client.bottom;
+    // SAFETY: reading our own status bar's visibility and size.
+    unsafe {
+        if IsWindowVisible(controls.status).as_bool() {
+            let mut bar = RECT::default();
+            if GetWindowRect(controls.status, &mut bar).is_ok() {
+                bottom -= bar.bottom - bar.top;
+            }
+        }
+    }
     RECT {
         left: 0,
         top,
         right: client.right,
-        bottom: client.bottom.max(top),
+        bottom: bottom.max(top),
     }
 }
 
@@ -341,6 +367,8 @@ fn layout(c: Controls) {
         let address_x = margin + 3 * (button + margin);
         let address_w = (width - address_x - margin).max(0);
         let _ = MoveWindow(c.address, address_x, row_y, address_w, row_h, true);
+        // The status bar sizes and places itself on WM_SIZE.
+        SendMessageW(c.status, WM_SIZE, None, None);
     }
 }
 
@@ -657,6 +685,25 @@ impl Shell for Win32Shell {
             let _ = EnableWindow(self.controls.forward, can_fwd);
             let glyph = if loading { STOP_GLYPH } else { RELOAD_GLYPH };
             let _ = SetWindowTextW(self.controls.reload, &HSTRING::from(glyph));
+        }
+    }
+
+    fn set_status(&mut self, text: &str) {
+        let status = self.controls.status;
+        // SAFETY: setting text on and showing our own status bar; the HSTRING outlives the call.
+        unsafe {
+            let text = HSTRING::from(text);
+            SendMessageW(
+                status,
+                SB_SETTEXTW,
+                Some(WPARAM(0)),
+                Some(LPARAM(text.as_ptr() as isize)),
+            );
+            let show = !text.is_empty();
+            if IsWindowVisible(status).as_bool() != show {
+                let _ = ShowWindow(status, if show { SW_SHOWNA } else { SW_HIDE });
+                queue(Msg::Resized);
+            }
         }
     }
 

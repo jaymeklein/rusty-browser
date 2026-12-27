@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::ports::{Clock, Engine, Ports, Shell, TabView, ViewId, ViewKind};
+use crate::ports::{Clock, Engine, Ports, Shell, Storage, TabView, ViewId, ViewKind};
 
 #[derive(Debug, Default)]
 pub struct FakeShell {
@@ -18,6 +18,7 @@ pub struct FakeShell {
     pub can_fwd: bool,
     pub shows_stop: bool,
     pub closed: bool,
+    pub status: String,
 }
 
 impl Shell for FakeShell {
@@ -40,6 +41,9 @@ impl Shell for FakeShell {
     fn close_window(&mut self) {
         self.closed = true;
     }
+    fn set_status(&mut self, text: &str) {
+        self.status = text.to_owned();
+    }
 }
 
 /// A web view as the engine would hold it.
@@ -53,6 +57,8 @@ pub struct FakeView {
     pub history_offset: i32,
     pub stopped: bool,
     pub suspended: bool,
+    /// Scripts run in the view, in order.
+    pub evals: Vec<String>,
 }
 
 impl FakeView {
@@ -102,6 +108,7 @@ impl Engine for FakeEngine {
                 history_offset: 0,
                 stopped: false,
                 suspended: false,
+                evals: Vec::new(),
             },
         );
     }
@@ -139,18 +146,26 @@ impl Engine for FakeEngine {
     fn resume(&mut self, view: ViewId) {
         self.get(view).suspended = false;
     }
+    fn eval(&mut self, view: ViewId, js: &str) {
+        self.get(view).evals.push(js.to_owned());
+    }
 }
 
 /// A clock that moves only when a test says so.
 #[derive(Debug)]
 pub struct FakeClock {
     now: Cell<Instant>,
+    unix_ms: Cell<i64>,
 }
+
+/// The fake wall clock starts at 2026-01-01T00:00:00Z.
+pub const FAKE_EPOCH_MS: i64 = 1_767_225_600_000;
 
 impl Default for FakeClock {
     fn default() -> Self {
         Self {
             now: Cell::new(Instant::now()),
+            unix_ms: Cell::new(FAKE_EPOCH_MS),
         }
     }
 }
@@ -158,12 +173,41 @@ impl Default for FakeClock {
 impl FakeClock {
     pub fn advance(&self, by: Duration) {
         self.now.set(self.now.get() + by);
+        self.unix_ms.set(self.unix_ms.get() + by.as_millis() as i64);
     }
 }
 
 impl Clock for FakeClock {
     fn now(&self) -> Instant {
         self.now.get()
+    }
+    fn unix_ms(&self) -> i64 {
+        self.unix_ms.get()
+    }
+}
+
+/// Files kept in memory; `fail` makes every save fail like a full disk.
+#[derive(Debug, Default)]
+pub struct FakeStorage {
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub fail: bool,
+    pub attempts: usize,
+}
+
+impl FakeStorage {
+    pub fn json(&self, file: &str) -> serde_json::Value {
+        serde_json::from_slice(&self.files[file]).expect("stored JSON")
+    }
+}
+
+impl Storage for FakeStorage {
+    fn save(&mut self, file: &str, bytes: &[u8]) -> Result<(), String> {
+        self.attempts += 1;
+        if self.fail {
+            return Err("There is not enough space on the disk. (os error 112)".into());
+        }
+        self.files.insert(file.to_owned(), bytes.to_vec());
+        Ok(())
     }
 }
 
@@ -173,6 +217,7 @@ pub struct Rig {
     pub shell: FakeShell,
     pub engine: FakeEngine,
     pub clock: FakeClock,
+    pub storage: FakeStorage,
 }
 
 impl Rig {
@@ -181,6 +226,7 @@ impl Rig {
             shell: &mut self.shell,
             engine: &mut self.engine,
             clock: &self.clock,
+            storage: &mut self.storage,
         }
     }
 }

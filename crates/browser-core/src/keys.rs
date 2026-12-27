@@ -1,6 +1,7 @@
 //! Browser keyboard shortcuts, the same whether focus is in the native window or in a page.
 
 use crate::browser::Action;
+use crate::internal::Page;
 
 /// Windows virtual-key codes used by the shortcuts.
 pub mod vk {
@@ -10,6 +11,7 @@ pub mod vk {
     pub const F5: u16 = 0x74;
     pub const F6: u16 = 0x75;
     pub const D: u16 = 0x44;
+    pub const H: u16 = 0x48;
     pub const L: u16 = 0x4C;
     pub const R: u16 = 0x52;
     pub const T: u16 = 0x54;
@@ -51,6 +53,7 @@ pub fn shortcut(key: Key) -> Option<Action> {
             vk::DIGIT_9 if !shift => Some(Action::SelectLast),
             vk::R if !shift => Some(Action::Reload),
             vk::L if !shift => Some(Action::FocusAddress),
+            vk::H if !shift => Some(Action::OpenPage(Page::History)),
             _ => None,
         },
         (false, true) if !shift => match vk {
@@ -131,6 +134,11 @@ mod tests {
         assert_eq!(shortcut(ctrl(vk::L)), Some(Action::FocusAddress));
         assert_eq!(shortcut(plain(vk::F6)), Some(Action::FocusAddress));
         assert_eq!(shortcut(alt(vk::D)), Some(Action::FocusAddress));
+    }
+
+    #[test]
+    fn hist_04_ctrl_h_opens_the_history_page() {
+        assert_eq!(shortcut(ctrl(vk::H)), Some(Action::OpenPage(Page::History)));
     }
 
     #[test]

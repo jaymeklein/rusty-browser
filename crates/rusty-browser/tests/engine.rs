@@ -19,9 +19,12 @@ mod windows_only {
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
+    use browser_core::internal::Page;
+    use browser_core::ipc;
     use browser_core::{AppEvent, Engine, EngineEvent, ViewId, ViewKind};
     use rusty_browser::engine::{self, WebEngine};
     use rusty_browser::events::{EventSink, Msg};
+    use rusty_browser::pages;
     use rusty_browser::win;
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment7;
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -36,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 5] = [
+        let scenarios: [Scenario; 9] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -56,6 +59,22 @@ mod windows_only {
             (
                 "MEM-03 MEM-07 a hidden view suspends in the engine and resumes when shown",
                 mem_03,
+            ),
+            (
+                "NAV-10 SEC-01 an internal page loads and its commands carry its exact origin",
+                nav_10,
+            ),
+            (
+                "SEC-02 internal pages arrive with the frame-ancestors policy",
+                sec_02,
+            ),
+            (
+                "SEC-01 a website's command carries the website's own URL, so it is refused",
+                sec_01,
+            ),
+            (
+                "HIST-04 HIST-06 the history page renders the rows and the message the browser sends",
+                hist_04,
             ),
         ];
         let mut failed = 0;
@@ -232,6 +251,129 @@ mod windows_only {
         engine.set_visible(view, true);
         if engine.is_suspended(view) != Some(false) {
             return Err("the view is still suspended after resume".into());
+        }
+        Ok(())
+    }
+
+    /// Pump messages until a command arrives from `view`, or 20 s pass.
+    fn wait_ipc(rx: &Receiver<Msg>, view: ViewId, what: &str) -> Result<(String, String), String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Core(AppEvent::Ipc {
+                    view: v,
+                    source,
+                    body,
+                }) = msg
+                    && v == view
+                {
+                    return Ok((source, body));
+                }
+            }
+            let mut msg = MSG::default();
+            // SAFETY: the standard message pump on this thread with a valid out-pointer.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(format!("timed out waiting for {what}"))
+    }
+
+    fn nav_10() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::History.serve_url());
+        let (source, body) = wait_ipc(&rx, view, "the history page's first query")?;
+        if !ipc::authorize(&source)
+            || !source.starts_with("https://rusty-internal.localhost/history")
+        {
+            return Err(format!("unexpected source {source}"));
+        }
+        if body != r#"{"cmd":"queryHistory","text":""}"# {
+            return Err(format!("unexpected command {body}"));
+        }
+        Ok(())
+    }
+
+    fn sec_02() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::History.serve_url());
+        wait_ipc(&rx, view, "the page to load")?;
+        engine.eval(
+            view,
+            "fetch('/history').then(r => window.ipc.postMessage(String(r.headers.get('content-security-policy'))))",
+        );
+        let (_, policy) = wait_ipc(&rx, view, "the policy header")?;
+        if policy != pages::CSP {
+            return Err(format!("served policy was {policy:?}"));
+        }
+        Ok(())
+    }
+
+    fn hist_04() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::History.serve_url());
+        wait_ipc(&rx, view, "the page's first query")?;
+        let rows = vec![
+            ipc::HistoryRow {
+                url: "https://b.example/".into(),
+                title: "<b>Bee</b>".into(),
+                last_visit: 2,
+            },
+            ipc::HistoryRow {
+                url: "https://a.example/".into(),
+                title: String::new(),
+                last_visit: 1,
+            },
+        ];
+        engine.eval(
+            view,
+            &ipc::reply_script(&ipc::Reply::History {
+                text: String::new(),
+                rows,
+                message: None,
+            }),
+        );
+        let probe = "window.ipc.postMessage(JSON.stringify({ rows: [...document.querySelectorAll('#rows a')].map(a => a.textContent), message: document.getElementById('message').hidden }))";
+        engine.eval(view, probe);
+        let (_, shown) = wait_ipc(&rx, view, "the rendered rows")?;
+        if shown != r#"{"rows":["<b>Bee</b>","https://a.example/"],"message":true}"# {
+            return Err(format!("the page showed {shown}"));
+        }
+        engine.eval(
+            view,
+            &ipc::reply_script(&ipc::Reply::History {
+                text: String::new(),
+                rows: vec![],
+                message: Some("No history yet".into()),
+            }),
+        );
+        engine.eval(view, "window.ipc.postMessage(document.getElementById('message').textContent + '|' + document.querySelectorAll('#rows li').length)");
+        let (_, shown) = wait_ipc(&rx, view, "the empty message")?;
+        if shown != "No history yet|0" {
+            return Err(format!("the page showed {shown}"));
+        }
+        Ok(())
+    }
+
+    fn sec_01() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let base = serve(r#"<script>window.ipc.postMessage('{"cmd":"clearHistory"}')</script>"#)?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &format!("{base}/evil"));
+        let (source, _) = wait_ipc(&rx, view, "the website's command")?;
+        if source != format!("{base}/evil") || ipc::authorize(&source) {
+            return Err(format!("the website's command claimed source {source}"));
         }
         Ok(())
     }

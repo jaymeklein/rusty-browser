@@ -1,4 +1,4 @@
-//! Turns address-bar text into the URL to load (NAV-01..NAV-05).
+//! Turns address-bar text into the URL to load (NAV-01..NAV-05, NAV-10).
 
 use std::net::Ipv4Addr;
 
@@ -24,6 +24,9 @@ pub fn resolve(input: &str) -> Option<String> {
     let text = input.trim();
     if text.is_empty() {
         return None;
+    }
+    if let Some(page) = crate::internal::parse_typed(text) {
+        return Some(page.serve_url());
     }
     let lower = text.to_ascii_lowercase();
     if REFUSED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
