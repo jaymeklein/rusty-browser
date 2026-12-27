@@ -19,6 +19,7 @@ pub struct FakeShell {
     pub shows_stop: bool,
     pub closed: bool,
     pub status: String,
+    pub star: bool,
 }
 
 impl Shell for FakeShell {
@@ -40,6 +41,9 @@ impl Shell for FakeShell {
     }
     fn close_window(&mut self) {
         self.closed = true;
+    }
+    fn set_star(&mut self, bookmarked: bool) {
+        self.star = bookmarked;
     }
     fn set_status(&mut self, text: &str) {
         self.status = text.to_owned();

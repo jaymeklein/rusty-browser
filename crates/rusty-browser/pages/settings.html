@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Settings</title>
+<link rel="stylesheet" href="rusty.css">
+<script src="rusty.js" defer></script>
+<script src="settings.js" defer></script>
+</head>
+<body>
+<h1>Settings</h1>
+<h2>Tab memory</h2>
+<p>Hidden tabs give their memory back. Tabs playing audio, and tabs you keep awake from their right-click menu, are never touched.</p>
+<form id="form" class="settings">
+  <label for="suspend">Suspend a hidden tab after (minutes)</label>
+  <input id="suspend" name="suspend" inputmode="numeric" autocomplete="off">
+  <label for="discard">Discard a hidden tab after (minutes)</label>
+  <input id="discard" name="discard" inputmode="numeric" autocomplete="off">
+  <p class="hint">0 = never. A discarded tab reloads when you open it.</p>
+  <div><button type="submit">Save</button> <span id="result" role="status"></span></div>
+</form>
+</body>
+</html>

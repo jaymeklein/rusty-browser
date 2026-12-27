@@ -4,8 +4,10 @@ use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use browser_core::browser::{HISTORY_FILE, HISTORY_STORE};
+use browser_core::bookmarks::{Bookmarks, BookmarksFile};
+use browser_core::browser::StoreId;
 use browser_core::history::{History, HistoryFile};
+use browser_core::settings::Settings;
 use browser_core::store::{self, Loaded};
 use browser_core::{Browser, Clock, Ports, Shell};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
@@ -116,19 +118,48 @@ pub fn run() -> anyhow::Result<()> {
     result
 }
 
-/// Load history, moving an unreadable file aside (DATA-02). Returns the message to show.
-fn load_history(paths: &Paths) -> (History, Option<String>) {
+/// The stores read at startup, and the DATA-02 messages for any that were reset.
+struct Stores {
+    history: History,
+    bookmarks: Bookmarks,
+    settings: Settings,
+    damaged: Vec<String>,
+}
+
+/// Load every store, moving unreadable files aside (DATA-02).
+fn load_stores(paths: &Paths) -> Stores {
     let unix_secs = SystemClock.unix_ms().max(0) as u64 / 1000;
+    let mut damaged = Vec::new();
+    let history: HistoryFile = load(paths, StoreId::History, unix_secs, &mut damaged);
+    let bookmarks: BookmarksFile = load(paths, StoreId::Bookmarks, unix_secs, &mut damaged);
+    let settings: Settings = load(paths, StoreId::Settings, unix_secs, &mut damaged);
+    Stores {
+        history: History::from_file(history),
+        bookmarks: Bookmarks::from_file(bookmarks),
+        settings: settings.sanitized(),
+        damaged,
+    }
+}
+
+/// One store's file. A file that is not this store's JSON is moved aside, never overwritten.
+fn load<T: serde::de::DeserializeOwned + Default>(
+    paths: &Paths,
+    id: StoreId,
+    unix_secs: u64,
+    damaged: &mut Vec<String>,
+) -> T {
     let Loaded { value, quarantined } =
-        store::load_json::<HistoryFile>(&paths.data.join(HISTORY_FILE), unix_secs);
-    let message = quarantined.map(|_| store::damaged_message(HISTORY_STORE));
-    (History::from_file(value), message)
+        store::load_json::<T>(&paths.data.join(id.file()), unix_secs);
+    if quarantined.is_some() {
+        damaged.push(store::damaged_message(id.name()));
+    }
+    value
 }
 
 fn run_window() -> anyhow::Result<()> {
     let paths = Paths::discover()?;
     paths.ensure()?;
-    let (history, damaged) = load_history(&paths);
+    let stores = load_stores(&paths);
     let (tx, rx) = mpsc::channel();
     let controls = win::create_main_window(tx.clone())?;
     win::set_wake_handler(pump);
@@ -143,12 +174,14 @@ fn run_window() -> anyhow::Result<()> {
         EventSink::new(tx, controls.main),
     );
     let mut shell = Win32Shell::new(controls);
-    if let Some(message) = damaged {
-        shell.set_status(&message);
+    if !stores.damaged.is_empty() {
+        shell.set_status(&stores.damaged.join(" · "));
     }
     engine.set_bounds(win::content_rect(&controls));
     let mut browser = Browser::new();
-    browser.set_history(history);
+    browser.set_history(stores.history);
+    browser.set_bookmarks(stores.bookmarks);
+    browser.set_settings(stores.settings);
     let mut app = App {
         browser,
         shell,

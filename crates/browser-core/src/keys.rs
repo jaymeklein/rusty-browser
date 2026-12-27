@@ -12,6 +12,7 @@ pub mod vk {
     pub const F6: u16 = 0x75;
     pub const D: u16 = 0x44;
     pub const H: u16 = 0x48;
+    pub const O: u16 = 0x4F;
     pub const L: u16 = 0x4C;
     pub const R: u16 = 0x52;
     pub const T: u16 = 0x54;
@@ -54,6 +55,8 @@ pub fn shortcut(key: Key) -> Option<Action> {
             vk::R if !shift => Some(Action::Reload),
             vk::L if !shift => Some(Action::FocusAddress),
             vk::H if !shift => Some(Action::OpenPage(Page::History)),
+            vk::D if !shift => Some(Action::ToggleBookmark),
+            vk::O if shift => Some(Action::OpenPage(Page::Bookmarks)),
             _ => None,
         },
         (false, true) if !shift => match vk {
@@ -139,6 +142,21 @@ mod tests {
     #[test]
     fn hist_04_ctrl_h_opens_the_history_page() {
         assert_eq!(shortcut(ctrl(vk::H)), Some(Action::OpenPage(Page::History)));
+    }
+
+    #[test]
+    fn book_01_ctrl_d_toggles_the_bookmark() {
+        assert_eq!(shortcut(ctrl(vk::D)), Some(Action::ToggleBookmark));
+    }
+
+    #[test]
+    fn book_04_ctrl_shift_o_opens_the_bookmarks_page() {
+        let key = Key {
+            shift: true,
+            ..ctrl(vk::O)
+        };
+        assert_eq!(shortcut(key), Some(Action::OpenPage(Page::Bookmarks)));
+        assert_eq!(shortcut(ctrl(vk::O)), None);
     }
 
     #[test]

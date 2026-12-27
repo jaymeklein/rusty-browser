@@ -2,21 +2,50 @@
 
 use std::collections::BTreeSet;
 
+use crate::bookmarks::{self, Bookmarks};
 use crate::history::History;
 use crate::internal::{self, Page};
-use crate::ipc::{self, Command, HistoryRow, Reply};
+use crate::ipc::{self, BookmarkRow, Command, HistoryRow, Reply};
 use crate::memory::{MemAction, MemoryPolicy};
 use crate::omnibox;
 use crate::ports::{Ports, ViewId, ViewKind};
+use crate::settings::Settings;
 use crate::store;
 use crate::tabs::{Closed, Tab, TabId, TabStrip, ViewState};
 
 /// What a new tab loads (TAB-01, TAB-02).
 pub const NEW_TAB_URL: &str = "https://duckduckgo.com/";
 
-/// The history store's file and the name its messages use (DATA-01, DATA-04).
+/// A file-backed store (DATA-01, DATA-02, DATA-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StoreId {
+    History,
+    Bookmarks,
+    Settings,
+}
+
+impl StoreId {
+    pub const ALL: [StoreId; 3] = [StoreId::History, StoreId::Bookmarks, StoreId::Settings];
+
+    pub fn file(self) -> &'static str {
+        match self {
+            StoreId::History => "history.json",
+            StoreId::Bookmarks => "bookmarks.json",
+            StoreId::Settings => "settings.json",
+        }
+    }
+
+    /// The name the user sees in messages.
+    pub fn name(self) -> &'static str {
+        match self {
+            StoreId::History => "History",
+            StoreId::Bookmarks => "Bookmarks",
+            StoreId::Settings => "Settings",
+        }
+    }
+}
+
 pub const HISTORY_FILE: &str = "history.json";
-pub const HISTORY_STORE: &str = "History";
 
 /// Something the user did in the native window or with a shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +78,8 @@ pub enum Action {
     ToggleKeepAwake(usize),
     /// Open an internal page in a new tab (Ctrl+H for history, HIST-04).
     OpenPage(Page),
+    /// The star button or Ctrl+D (BOOK-01, BOOK-02).
+    ToggleBookmark,
 }
 
 /// Something a web view reported.
@@ -97,10 +128,12 @@ pub struct Browser {
     address_dirty: bool,
     policy: MemoryPolicy,
     history: History,
-    /// History changed since it was last saved.
-    history_dirty: bool,
+    bookmarks: Bookmarks,
+    settings: Settings,
+    /// Stores changed since they were last saved.
+    dirty: BTreeSet<StoreId>,
     /// Stores whose last save failed; each shows its message once until a save succeeds.
-    failing: BTreeSet<&'static str>,
+    failing: BTreeSet<StoreId>,
 }
 
 impl Browser {
@@ -119,7 +152,28 @@ impl Browser {
     /// Use the history loaded from disk.
     pub fn set_history(&mut self, history: History) {
         self.history = history;
-        self.history_dirty = false;
+        self.dirty.remove(&StoreId::History);
+    }
+
+    pub fn bookmarks(&self) -> &Bookmarks {
+        &self.bookmarks
+    }
+
+    /// Use the bookmarks loaded from disk.
+    pub fn set_bookmarks(&mut self, bookmarks: Bookmarks) {
+        self.bookmarks = bookmarks;
+        self.dirty.remove(&StoreId::Bookmarks);
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Use the settings loaded from disk, before [`Browser::start`].
+    pub fn set_settings(&mut self, settings: Settings) {
+        self.policy = settings.policy();
+        self.settings = settings;
+        self.dirty.remove(&StoreId::Settings);
     }
 
     /// Save every store with unsaved changes; the app calls this when the window closes
@@ -242,6 +296,7 @@ impl Browser {
                 }
                 self.show_tabs(out);
             }
+            Action::ToggleBookmark => self.toggle_bookmark(out),
             Action::OpenPage(page) => {
                 self.open_tab(Some(self.tabs.active_index()), &page.serve_url(), out);
             }
@@ -268,9 +323,26 @@ impl Browser {
             Command::QueryHistory { text } => self.history_reply(text),
             Command::ClearHistory => {
                 self.history.clear();
-                self.history_dirty = true;
+                self.dirty.insert(StoreId::History);
                 self.flush(out);
                 self.history_reply(String::new())
+            }
+            Command::ListBookmarks => self.bookmarks_reply(),
+            Command::RemoveBookmark { url } => {
+                if self.bookmarks.remove(&url) {
+                    self.dirty.insert(StoreId::Bookmarks);
+                    self.flush(out);
+                }
+                self.bookmarks_reply()
+            }
+            Command::GetSettings => self.settings_reply(None, false),
+            Command::SaveSettings { suspend, discard } => {
+                let result = self.settings.apply_minutes(&suspend, &discard);
+                self.dirty.insert(StoreId::Settings);
+                self.flush(out);
+                // New times apply to every tab at once (MEM-08).
+                self.set_policy(self.settings.policy(), out);
+                self.settings_reply(result.err(), result.is_ok())
             }
         };
         out.engine.eval(view, &ipc::reply_script(&reply));
@@ -297,34 +369,89 @@ impl Browser {
         }
     }
 
-    /// Save history if it changed. A failed save keeps the change, retries on the next tick and
-    /// tells the user once (DATA-04).
+    fn bookmarks_reply(&self) -> Reply {
+        let rows = self
+            .bookmarks
+            .list()
+            .into_iter()
+            .map(|b| BookmarkRow {
+                url: b.url.clone(),
+                title: b.title.clone(),
+            })
+            .collect();
+        let message = self
+            .bookmarks
+            .is_empty()
+            .then(|| bookmarks::EMPTY_MESSAGE.to_owned());
+        Reply::Bookmarks { rows, message }
+    }
+
+    fn settings_reply(&self, error: Option<&str>, saved: bool) -> Reply {
+        Reply::Settings {
+            suspend: self.settings.suspend_minutes,
+            discard: self.settings.discard_minutes,
+            error: error.map(str::to_owned),
+            saved,
+        }
+    }
+
+    /// Save every store that changed. A failed save keeps the change, retries on the next tick
+    /// and on close, and tells the user once per store (DATA-04).
     fn flush(&mut self, out: &mut Ports<'_>) {
-        if !self.history_dirty {
+        for id in StoreId::ALL {
+            if !self.dirty.contains(&id) {
+                continue;
+            }
+            let encoded = match id {
+                StoreId::History => serde_json::to_vec(&self.history.to_file()),
+                StoreId::Bookmarks => serde_json::to_vec(&self.bookmarks.to_file()),
+                StoreId::Settings => serde_json::to_vec(&self.settings),
+            };
+            let bytes = match encoded {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::error!("encoding {} failed: {e}", id.file());
+                    continue;
+                }
+            };
+            match out.storage.save(id.file(), &bytes) {
+                Ok(()) => {
+                    self.dirty.remove(&id);
+                    if self.failing.remove(&id) {
+                        let next = self.failing.iter().next().map(|f| f.name());
+                        out.shell
+                            .set_status(&next.map(store::save_failed_message).unwrap_or_default());
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("saving {} failed: {e}", id.file());
+                    if self.failing.insert(id) {
+                        out.shell.set_status(&store::save_failed_message(id.name()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bookmark the active page, or remove its bookmark (BOOK-01, BOOK-02).
+    fn toggle_bookmark(&mut self, out: &mut Ports<'_>) {
+        let at = out.clock.unix_ms();
+        let Some(tab) = self.tabs.active() else {
             return;
-        }
-        let bytes = match serde_json::to_vec(&self.history.to_file()) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                tracing::error!("encoding history failed: {e}");
-                return;
-            }
         };
-        match out.storage.save(HISTORY_FILE, &bytes) {
-            Ok(()) => {
-                self.history_dirty = false;
-                if self.failing.remove(HISTORY_STORE) && self.failing.is_empty() {
-                    out.shell.set_status("");
-                }
-            }
-            Err(e) => {
-                tracing::error!("saving {HISTORY_FILE} failed: {e}");
-                if self.failing.insert(HISTORY_STORE) {
-                    out.shell
-                        .set_status(&store::save_failed_message(HISTORY_STORE));
-                }
-            }
+        if self.bookmarks.toggle(&tab.url, &tab.title, at).is_some() {
+            self.dirty.insert(StoreId::Bookmarks);
+            self.flush(out);
         }
+        self.show_star(out);
+    }
+
+    fn show_star(&self, out: &mut Ports<'_>) {
+        let bookmarked = self
+            .tabs
+            .active()
+            .is_some_and(|t| self.bookmarks.contains(&t.url));
+        out.shell.set_star(bookmarked);
     }
 
     fn engine_event(&mut self, view: ViewId, event: EngineEvent, out: &mut Ports<'_>) {
@@ -340,7 +467,7 @@ impl Browser {
             EngineEvent::TitleChanged(title) => {
                 if let Some(tab) = self.tabs.by_view_mut(view) {
                     if self.history.retitle(&tab.url, &title) {
-                        self.history_dirty = true;
+                        self.dirty.insert(StoreId::History);
                     }
                     tab.title = title;
                 }
@@ -352,6 +479,9 @@ impl Browser {
                 }
                 if is_active && !(self.address_focused && self.address_dirty) {
                     out.shell.set_address(&internal::display(&url));
+                }
+                if is_active {
+                    self.show_star(out);
                 }
                 self.show_tabs(out);
             }
@@ -369,7 +499,7 @@ impl Browser {
                     if event == (EngineEvent::LoadFinished { ok: true })
                         && self.history.record(&tab.url, &tab.title, at)
                     {
-                        self.history_dirty = true;
+                        self.dirty.insert(StoreId::History);
                     }
                 }
             }
@@ -402,6 +532,7 @@ impl Browser {
         }
         self.address_dirty = false;
         out.shell.set_address(&internal::display(&url));
+        self.show_star(out);
     }
 
     /// Open `url` in a new tab directly after the tab at `after`, and make it active.
@@ -483,6 +614,7 @@ impl Browser {
         tab.state = ViewState::Live;
         let url = internal::display(&tab.url);
         out.shell.set_address(&url);
+        self.show_star(out);
         self.show_nav(out);
         self.show_tabs(out);
     }
@@ -1342,5 +1474,218 @@ mod tests {
             "saved on close"
         );
         assert_eq!(rig.shell.status, "", "cleared once the save succeeds");
+    }
+
+    const INTERNAL_BOOKMARKS: &str = "https://rusty-internal.localhost/bookmarks";
+    const INTERNAL_SETTINGS: &str = "https://rusty-internal.localhost/settings";
+
+    #[test]
+    fn book_01_the_star_bookmarks_the_page_and_fills() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://a.example/", "Page A", true);
+        assert!(!rig.shell.star);
+        act(&mut b, &mut rig, Action::ToggleBookmark);
+        assert!(rig.shell.star);
+        let saved = rig.storage.json("bookmarks.json");
+        assert_eq!(saved["items"][0]["url"], "https://a.example/");
+        assert_eq!(saved["items"][0]["title"], "Page A");
+        assert_eq!(saved["items"][0]["added"], crate::fakes::FAKE_EPOCH_MS);
+    }
+
+    #[test]
+    fn book_02_the_star_on_a_bookmarked_page_removes_it_and_empties() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        act(&mut b, &mut rig, Action::ToggleBookmark);
+        act(&mut b, &mut rig, Action::ToggleBookmark);
+        assert!(!rig.shell.star);
+        assert!(b.bookmarks().is_empty());
+        assert_eq!(
+            rig.storage.json("bookmarks.json")["items"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn book_02_the_star_follows_the_active_tab_and_its_url() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        act(&mut b, &mut rig, Action::ToggleBookmark);
+        act(&mut b, &mut rig, Action::NewTab);
+        assert!(!rig.shell.star, "the new tab's page is not bookmarked");
+        act(&mut b, &mut rig, Action::SelectAt(0));
+        assert!(rig.shell.star);
+        visit(&mut b, &mut rig, "https://b.example/", "B", true);
+        assert!(!rig.shell.star);
+    }
+
+    #[test]
+    fn book_03_keeps_one_bookmark_per_url_across_tabs() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        act(&mut b, &mut rig, Action::ToggleBookmark);
+        act(&mut b, &mut rig, Action::NewTab);
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        assert!(rig.shell.star, "already bookmarked from the other tab");
+        assert_eq!(b.bookmarks().len(), 1);
+    }
+
+    #[test]
+    fn book_04_the_bookmarks_page_lists_newest_first_and_deletes() {
+        let (mut b, mut rig) = started();
+        visit(&mut b, &mut rig, "https://old.example/", "Old", true);
+        act(&mut b, &mut rig, Action::ToggleBookmark);
+        rig.clock.advance(MIN);
+        visit(&mut b, &mut rig, "https://new.example/", "New", true);
+        act(&mut b, &mut rig, Action::ToggleBookmark);
+        act(&mut b, &mut rig, Action::OpenPage(Page::Bookmarks));
+        assert_eq!(rig.shell.address, "rusty://bookmarks");
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_BOOKMARKS,
+            r#"{"cmd":"listBookmarks"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["rows"][0]["title"], "New");
+        assert_eq!(reply["rows"][1]["title"], "Old");
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_BOOKMARKS,
+            r#"{"cmd":"removeBookmark","url":"https://new.example/"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(1));
+        assert!(!b.bookmarks().contains("https://new.example/"));
+        assert_eq!(
+            rig.storage.json("bookmarks.json")["items"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn book_05_the_empty_bookmarks_page_explains_the_star() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Bookmarks));
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_BOOKMARKS,
+            r#"{"cmd":"listBookmarks"}"#,
+        );
+        assert_eq!(
+            last_reply(&rig, view)["message"],
+            "No bookmarks yet - use the star in the toolbar"
+        );
+    }
+
+    #[test]
+    fn mem_08_the_settings_page_shows_the_times_and_saving_applies_and_keeps_them() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"getSettings"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(
+            (reply["suspend"].clone(), reply["discard"].clone()),
+            (5.into(), 15.into())
+        );
+        rig.clock.advance(2 * MIN);
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"saveSettings","suspend":"1","discard":"2"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["saved"], true);
+        assert_eq!(reply["error"], serde_json::Value::Null);
+        assert!(
+            !rig.engine.views.contains_key(&v1),
+            "applied to every tab at once"
+        );
+        let saved = rig.storage.json("settings.json");
+        assert_eq!(
+            (
+                saved["suspend_minutes"].clone(),
+                saved["discard_minutes"].clone()
+            ),
+            (1.into(), 2.into())
+        );
+        let mut restarted = Browser::new();
+        restarted.set_settings(serde_json::from_value(saved).expect("settings"));
+        assert_eq!(
+            restarted.policy(),
+            MemoryPolicy::from_minutes(1, 2),
+            "kept across restarts"
+        );
+    }
+
+    #[test]
+    fn mem_09_invalid_times_keep_the_previous_values_and_show_the_message() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"saveSettings","suspend":"abc","discard":"1441"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(
+            reply["error"],
+            "Enter a number of minutes from 0 to 1440 (0 = never)"
+        );
+        assert_eq!(reply["saved"], false);
+        assert_eq!(
+            (reply["suspend"].clone(), reply["discard"].clone()),
+            (5.into(), 15.into())
+        );
+        assert_eq!(b.policy(), MemoryPolicy::default());
+    }
+
+    #[test]
+    fn mem_09_zero_turns_a_step_off_from_the_settings_page() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"saveSettings","suspend":"0","discard":"0"}"#,
+        );
+        rig.clock.advance(24 * 60 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(rig.engine.views.contains_key(&v1));
+        assert!(!rig.engine.view(v1).suspended);
+    }
+
+    #[test]
+    fn data_04_each_failing_store_is_reported_and_cleared_when_saved() {
+        let (mut b, mut rig) = started();
+        rig.storage.fail = true;
+        visit(&mut b, &mut rig, "https://a.example/", "A", true);
+        act(&mut b, &mut rig, Action::ToggleBookmark);
+        assert_eq!(rig.shell.status, "Bookmarks could not be saved; retrying");
+        assert!(
+            b.bookmarks().contains("https://a.example/"),
+            "kept in memory"
+        );
+        rig.storage.fail = false;
+        tick(&mut b, &mut rig);
+        assert_eq!(
+            rig.storage.json("bookmarks.json")["items"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(rig.shell.status, "");
     }
 }

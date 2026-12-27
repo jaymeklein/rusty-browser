@@ -56,6 +56,7 @@ const ID_FORWARD: u16 = 102;
 const ID_RELOAD: u16 = 103;
 const ID_NEW_TAB: u16 = 104;
 const ID_CLOSE_TAB: u16 = 105;
+const ID_STAR: u16 = 108;
 const ID_ADDRESS: u16 = 106;
 const ID_STATUS: u16 = 107;
 
@@ -65,6 +66,8 @@ const EN_KILLFOCUS: u16 = 0x0200;
 const EN_CHANGE: u16 = 0x0300;
 
 const RELOAD_GLYPH: &str = "⟳";
+const STAR_EMPTY: &str = "☆";
+const STAR_FILLED: &str = "★";
 
 /// The 15-second tick that drives the memory policy and later the history flush.
 const TICK_TIMER: usize = 1;
@@ -87,6 +90,8 @@ pub struct Controls {
     forward: HWND,
     reload: HWND,
     new_tab: HWND,
+    /// Bookmarks the active page (BOOK-01, BOOK-02).
+    star: HWND,
     close_tab: HWND,
     /// Shows DATA-02 and DATA-04 messages; hidden while there is none.
     status: HWND,
@@ -94,9 +99,10 @@ pub struct Controls {
 }
 
 impl Controls {
-    fn children(&self) -> [HWND; 8] {
+    fn children(&self) -> [HWND; 9] {
         [
             self.status,
+            self.star,
             self.tabs,
             self.address,
             self.back,
@@ -271,6 +277,15 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             plain,
             ID_CLOSE_TAB,
         )?;
+        let star = child(
+            instance,
+            main,
+            w!("BUTTON"),
+            STAR_EMPTY,
+            button,
+            plain,
+            ID_STAR,
+        )?;
         let edit_style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let address = child(
             instance,
@@ -301,6 +316,7 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             forward,
             reload,
             new_tab,
+            star,
             close_tab,
             status,
             font: HFONT::default(),
@@ -365,8 +381,10 @@ fn layout(c: Controls) {
             let _ = MoveWindow(hwnd, x, row_y, button, row_h, true);
         }
         let address_x = margin + 3 * (button + margin);
-        let address_w = (width - address_x - margin).max(0);
+        let address_w = (width - address_x - 2 * margin - button).max(0);
         let _ = MoveWindow(c.address, address_x, row_y, address_w, row_h, true);
+        let star_x = address_x + address_w + margin;
+        let _ = MoveWindow(c.star, star_x, row_y, button, row_h, true);
         // The status bar sizes and places itself on WM_SIZE.
         SendMessageW(c.status, WM_SIZE, None, None);
     }
@@ -426,6 +444,7 @@ fn on_command(id: u16, code: u16) {
         (ID_RELOAD, _) => Action::ReloadOrStop,
         (ID_NEW_TAB, _) => Action::NewTab,
         (ID_CLOSE_TAB, _) => Action::CloseActive,
+        (ID_STAR, _) => Action::ToggleBookmark,
         (ID_ADDRESS, EN_SETFOCUS) => Action::AddressFocused,
         (ID_ADDRESS, EN_KILLFOCUS) => Action::AddressBlurred,
         (ID_ADDRESS, EN_CHANGE) if !WRITING_ADDRESS.get() => Action::AddressEdited,
@@ -685,6 +704,14 @@ impl Shell for Win32Shell {
             let _ = EnableWindow(self.controls.forward, can_fwd);
             let glyph = if loading { STOP_GLYPH } else { RELOAD_GLYPH };
             let _ = SetWindowTextW(self.controls.reload, &HSTRING::from(glyph));
+        }
+    }
+
+    fn set_star(&mut self, bookmarked: bool) {
+        let glyph = if bookmarked { STAR_FILLED } else { STAR_EMPTY };
+        // SAFETY: relabelling our own button; the HSTRING outlives the call.
+        unsafe {
+            let _ = SetWindowTextW(self.controls.star, &HSTRING::from(glyph));
         }
     }
 

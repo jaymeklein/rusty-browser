@@ -18,6 +18,21 @@ pub enum Command {
     QueryHistory { text: String },
     /// Delete all history; the page asked the user to confirm first (HIST-05).
     ClearHistory,
+    /// List bookmarks (BOOK-04, BOOK-05).
+    ListBookmarks,
+    /// Delete one bookmark (BOOK-04).
+    RemoveBookmark { url: String },
+    /// Show the settings (MEM-08).
+    GetSettings,
+    /// Save the tab memory times as typed; the browser validates them (MEM-08, MEM-09).
+    SaveSettings { suspend: String, discard: String },
+}
+
+/// One bookmark row as the page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BookmarkRow {
+    pub url: String,
+    pub title: String,
 }
 
 /// One history row as the page shows it.
@@ -36,6 +51,18 @@ pub enum Reply {
         text: String,
         rows: Vec<HistoryRow>,
         message: Option<String>,
+    },
+    Bookmarks {
+        rows: Vec<BookmarkRow>,
+        message: Option<String>,
+    },
+    Settings {
+        suspend: u32,
+        discard: u32,
+        /// The validation error, if the last save had one (MEM-09).
+        error: Option<String>,
+        /// The last save was applied.
+        saved: bool,
     },
 }
 

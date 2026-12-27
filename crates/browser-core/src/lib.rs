@@ -3,6 +3,7 @@
 //! Everything that decides what the user sees lives here, behind the [`ports`] traits, so it can
 //! be tested without a window or a web engine.
 
+pub mod bookmarks;
 pub mod browser;
 pub mod history;
 pub mod internal;
@@ -11,6 +12,7 @@ pub mod keys;
 pub mod memory;
 pub mod omnibox;
 pub mod ports;
+pub mod settings;
 pub mod store;
 pub mod tabs;
 

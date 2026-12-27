@@ -22,27 +22,19 @@ const NOT_FOUND: Served = Served {
     body: b"Not found",
 };
 
-const FILES: [(&str, &str, &[u8]); 5] = [
-    (
-        "history",
-        "text/html; charset=utf-8",
-        include_bytes!("../pages/history.html"),
-    ),
-    (
-        "history.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../pages/history.js"),
-    ),
-    (
-        "rusty.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("../pages/rusty.js"),
-    ),
-    (
-        "rusty.css",
-        "text/css; charset=utf-8",
-        include_bytes!("../pages/rusty.css"),
-    ),
+const HTML: &str = "text/html; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
+
+#[rustfmt::skip]
+const FILES: [(&str, &str, &[u8]); 9] = [
+    ("history", HTML, include_bytes!("../pages/history.html")),
+    ("history.js", JS, include_bytes!("../pages/history.js")),
+    ("bookmarks", HTML, include_bytes!("../pages/bookmarks.html")),
+    ("bookmarks.js", JS, include_bytes!("../pages/bookmarks.js")),
+    ("settings", HTML, include_bytes!("../pages/settings.html")),
+    ("settings.js", JS, include_bytes!("../pages/settings.js")),
+    ("rusty.js", JS, include_bytes!("../pages/rusty.js")),
+    ("rusty.css", "text/css; charset=utf-8", include_bytes!("../pages/rusty.css")),
     ("favicon.ico", "image/x-icon", b""),
 ];
 
@@ -110,6 +102,17 @@ mod tests {
                 }
                 assert!(!html.contains(" on"), "{name} has an inline event handler");
             }
+        }
+    }
+
+    #[test]
+    fn sec_02_every_internal_page_is_served() {
+        for page in browser_core::internal::Page::ALL {
+            if page == browser_core::internal::Page::Extensions {
+                continue; // served from S8
+            }
+            let uri = format!("rusty-internal://localhost/{}", page.name());
+            assert_eq!(respond(&uri).status, 200, "{uri}");
         }
     }
 

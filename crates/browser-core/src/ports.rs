@@ -31,6 +31,8 @@ pub trait Shell {
     fn set_nav(&mut self, can_back: bool, can_fwd: bool, loading: bool);
     /// Close the window and end the browser (TAB-04).
     fn close_window(&mut self);
+    /// Show the star filled when the active page is bookmarked (BOOK-01, BOOK-02).
+    fn set_star(&mut self, bookmarked: bool);
     /// Show `text` in the status bar; an empty text clears it (DATA-02, DATA-04).
     fn set_status(&mut self, text: &str);
 }

@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 9] = [
+        let scenarios: [Scenario; 11] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -75,6 +75,14 @@ mod windows_only {
             (
                 "HIST-04 HIST-06 the history page renders the rows and the message the browser sends",
                 hist_04,
+            ),
+            (
+                "MEM-08 MEM-09 the settings page shows the times, sends edits and shows the error",
+                mem_08,
+            ),
+            (
+                "BOOK-04 BOOK-05 the bookmarks page lists, deletes and shows its empty message",
+                book_04,
             ),
         ];
         let mut failed = 0;
@@ -363,6 +371,97 @@ mod windows_only {
             return Err(format!("the page showed {shown}"));
         }
         Ok(())
+    }
+
+    fn expect(got: String, want: &str) -> Outcome {
+        if got == want {
+            Ok(())
+        } else {
+            Err(format!("expected {want}, got {got}"))
+        }
+    }
+
+    fn mem_08() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::Settings.serve_url());
+        let (_, first) = wait_ipc(&rx, view, "the settings query")?;
+        expect(first, r#"{"cmd":"getSettings"}"#)?;
+        let reply = ipc::Reply::Settings {
+            suspend: 7,
+            discard: 20,
+            error: Some("Enter a number of minutes from 0 to 1440 (0 = never)".into()),
+            saved: false,
+        };
+        engine.eval(view, &ipc::reply_script(&reply));
+        engine.eval(
+            view,
+            "window.ipc.postMessage([suspend.value, discard.value, result.textContent].join('|'))",
+        );
+        let (_, shown) = wait_ipc(&rx, view, "the shown settings")?;
+        expect(
+            shown,
+            "7|20|Enter a number of minutes from 0 to 1440 (0 = never)",
+        )?;
+        engine.eval(
+            view,
+            "suspend.value = 'abc'; document.getElementById('form').requestSubmit()",
+        );
+        let (_, sent) = wait_ipc(&rx, view, "the save command")?;
+        expect(
+            sent,
+            r#"{"cmd":"saveSettings","suspend":"abc","discard":"20"}"#,
+        )
+    }
+
+    fn book_04() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::Bookmarks.serve_url());
+        let (_, first) = wait_ipc(&rx, view, "the bookmarks query")?;
+        expect(first, r#"{"cmd":"listBookmarks"}"#)?;
+        let empty = ipc::Reply::Bookmarks {
+            rows: vec![],
+            message: Some("No bookmarks yet - use the star in the toolbar".into()),
+        };
+        engine.eval(view, &ipc::reply_script(&empty));
+        engine.eval(
+            view,
+            "window.ipc.postMessage(message.textContent + '|' + message.hidden)",
+        );
+        let (_, shown) = wait_ipc(&rx, view, "the empty message")?;
+        expect(
+            shown,
+            "No bookmarks yet - use the star in the toolbar|false",
+        )?;
+        let rows = vec![
+            ipc::BookmarkRow {
+                url: "https://new.example/".into(),
+                title: "New".into(),
+            },
+            ipc::BookmarkRow {
+                url: "https://old.example/".into(),
+                title: "Old".into(),
+            },
+        ];
+        engine.eval(
+            view,
+            &ipc::reply_script(&ipc::Reply::Bookmarks {
+                rows,
+                message: None,
+            }),
+        );
+        engine.eval(view, "window.ipc.postMessage([...document.querySelectorAll('#rows a')].map(a => a.textContent + '>' + a.href).join(','))");
+        let (_, shown) = wait_ipc(&rx, view, "the rows")?;
+        expect(shown, "New>https://new.example/,Old>https://old.example/")?;
+        engine.eval(view, "document.querySelector('#rows button').click()");
+        let (_, sent) = wait_ipc(&rx, view, "the delete command")?;
+        expect(
+            sent,
+            r#"{"cmd":"removeBookmark","url":"https://new.example/"}"#,
+        )
     }
 
     fn sec_01() -> Outcome {

@@ -18,7 +18,7 @@ Before S1, one scaffolding commit holds the specs, `scripts/cargo.sh`, `scripts/
   Where: `memory.rs`, `browser.rs` tick; `win/` tab context menu and WM_TIMER; `engine/` TrySuspend, audio events
 - [x] **S4** Data stores and internal pages, then history on top: atomic writes, quarantine, the `rusty-internal` protocol, origin-gated IPC - DATA-01, DATA-02, DATA-04, SEC-01, SEC-02, NAV-10, HIST-01..07
   Where: `store.rs`, `ipc.rs`, `internal.rs`, `history.rs`; `rusty-browser/pages/{rusty.js,rusty.css,history.html}`, `engine/` protocol handler
-- [ ] **S5** Bookmarks and the settings page - BOOK-01..05, MEM-08, MEM-09
+- [x] **S5** Bookmarks and the settings page - BOOK-01..05, MEM-08, MEM-09
   Where: `bookmarks.rs`, `settings.rs`; `pages/{bookmarks,settings}.html`; `win/` star button
 - [ ] **S6** CRX3 verification and safe unpacking in the `crx` crate - EXT-02, EXT-03, EXT-05, EXT-06, EXT-07, EXT-09, DATA-03
   Where: `crates/crx/src/*`, `crates/crx/tests/fixtures/` (RSA and P-256 test keys)
