@@ -21,6 +21,8 @@ pub struct FakeShell {
     pub shows_stop: bool,
     pub closed: bool,
     pub status: String,
+    /// What `private_bytes` reports.
+    pub private_bytes: u64,
     pub star: bool,
     /// The items of the last menu shown.
     pub menu: Vec<MenuItem>,
@@ -55,6 +57,9 @@ impl Shell for FakeShell {
     }
     fn set_star(&mut self, bookmarked: bool) {
         self.star = bookmarked;
+    }
+    fn private_bytes(&self) -> u64 {
+        self.private_bytes
     }
     fn set_status(&mut self, text: &str) {
         self.status = text.to_owned();

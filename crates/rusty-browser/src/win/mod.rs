@@ -695,6 +695,33 @@ impl Win32Shell {
     }
 }
 
+/// This process's private bytes, the counter browser-mvp C1 measures (FLT-11).
+pub fn process_private_bytes() -> u64 {
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the pseudo-handle of this process, and a counters struct of the size given.
+    let read = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    match read {
+        Ok(()) => counters.PrivateUsage as u64,
+        Err(e) => {
+            tracing::warn!("could not read the process memory: {e}");
+            0
+        }
+    }
+}
+
 impl Shell for Win32Shell {
     fn set_tabs(&mut self, tabs: &[TabView], active: usize) {
         let hwnd = self.controls.tabs;
@@ -808,6 +835,10 @@ impl Shell for Win32Shell {
         }
     }
 
+    fn private_bytes(&self) -> u64 {
+        process_private_bytes()
+    }
+
     fn set_status(&mut self, text: &str) {
         let status = self.controls.status;
         // SAFETY: setting text on and showing our own status bar; the HSTRING outlives the call.
@@ -832,5 +863,22 @@ impl Shell for Win32Shell {
         unsafe {
             let _ = PostMessageW(Some(self.controls.main), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn flt_11_private_bytes_reads_this_process_and_follows_its_allocations() {
+        let before = super::process_private_bytes();
+        assert!(before > 1024 * 1024, "{before}");
+        let block = vec![1u8; 64 * 1024 * 1024];
+        let after = super::process_private_bytes();
+        assert!(
+            after >= before + 48 * 1024 * 1024,
+            "{before} -> {after} with {} bytes held",
+            block.len()
+        );
+        drop(block);
     }
 }

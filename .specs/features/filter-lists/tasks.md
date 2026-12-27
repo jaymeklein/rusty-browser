@@ -16,7 +16,7 @@ Testing follows STATE.md `## Testing`. Engine scenarios that need the real store
   Where: `filters.rs` `DEFAULTS`; `settings.rs` defaults merge, `set_list_enabled`, `remove_list`; cache-file pruning in `refresh`; settings page switch and Remove
 - [x] **S3** Lists fail one at a time and stay current: per-list errors, weekly and hourly-checked refresh, Update now, exact requests - FLT-08, FLT-09, FLT-10, FLT-14
   Where: `adblock.rs` per-list `ListCache` errors and `Fetch` modes; `browser.rs` `Tick` due check; `net.rs` test of the requested paths and no `Cookie` header
-- [ ] **S4** Memory figure and over-budget warning - FLT-11
+- [x] **S4** Memory figure and over-budget warning - FLT-11
   Where: `ports.rs` `Shell::private_bytes`; `win/mod.rs` `GetProcessMemoryInfo`; `FakeShell`; settings page engine size and warning
 - [ ] **S5** uBlock Origin copy, conversion and stand-ins - FLT-15, FLT-16
   Where: `browser-core/ubo.rs` (`newest_release`, `fetch_copy`, `convert`, fixtures from uBO 1.78.2 files in `tests/fixtures/ubo/`), `adblock` crate feature `resource-assembler`; `AdBlocker::load(engine, resources)`, `check` verdicts, `cached_resources`; `engine/mod.rs` 200 response with the stand-in

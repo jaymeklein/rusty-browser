@@ -61,6 +61,8 @@ pub trait Shell {
     fn confirm(&mut self, text: &str) -> bool;
     /// Show `text` in the status bar; an empty text clears it (DATA-02, DATA-04).
     fn set_status(&mut self, text: &str);
+    /// The shell process's private bytes (FLT-11).
+    fn private_bytes(&self) -> u64;
 }
 
 /// The web engine: creates and drives web views.

@@ -133,6 +133,8 @@ pub enum Reply {
         engine_mb: String,
         /// Why the last add was refused (FLT-03).
         error: Option<String>,
+        /// The over-budget warning (FLT-11).
+        warning: Option<String>,
         /// A refresh is running (FLT-04).
         updating: bool,
     },

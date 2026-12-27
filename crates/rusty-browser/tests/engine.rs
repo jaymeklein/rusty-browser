@@ -53,7 +53,7 @@ mod windows_only {
                 flt_05,
             ),
             (
-                "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 FLT-10 the settings page shows each list and sends its changes",
+                "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 FLT-10 FLT-11 the settings page shows each list and sends its changes",
                 flt_01,
             ),
             (
@@ -488,17 +488,22 @@ mod windows_only {
             ],
             engine_mb: "9.5".into(),
             error: None,
+            warning: Some(
+                "Filter lists use 9.5 MB; the browser now uses 31.2 MB, over its 30 MB budget"
+                    .into(),
+            ),
             updating: true,
         };
         engine.eval(view, &ipc::reply_script(&reply));
         engine.eval(
             view,
-            "window.ipc.postMessage([engine.textContent, ...[...lists.children].map(li => [...li.children].map(c => c.type === 'checkbox' ? (c.checked ? '[x]' : '[ ]') : c.textContent.replace(/Updated .*/, 'Updated <time>')).join(' / '))].join('|'))",
+            "window.ipc.postMessage([engine.textContent, warning.textContent, ...[...lists.children].map(li => [...li.children].map(c => c.type === 'checkbox' ? (c.checked ? '[x]' : '[ ]') : c.textContent.replace(/Updated .*/, 'Updated <time>')).join(' / '))].join('|'))",
         );
         let (_, shown) = wait_ipc(&rx, view, "the shown lists")?;
         expect(
             shown,
             "Filter engine: 9.5 MB (updating…)\
+             |Filter lists use 9.5 MB; the browser now uses 31.2 MB, over its 30 MB budget\
              |[x] / Default / https://lists.example/Default.txt / 5 rules · Updated <time>\
              |[x] / Hosts / https://lists.example/Hosts.txt / 1,234 rules · Updated <time> / Remove\
              |[x] / Broken / https://lists.example/Broken.txt / Not downloaded yet / Download failed: HTTP 404 / Remove\
@@ -532,6 +537,7 @@ mod windows_only {
             rows: vec![],
             engine_mb: "9.5".into(),
             error: Some("That list is already added".into()),
+            warning: None,
             updating: false,
         };
         engine.eval(view, &ipc::reply_script(&refused));

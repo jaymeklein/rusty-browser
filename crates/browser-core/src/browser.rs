@@ -199,6 +199,26 @@ struct FilterState {
     started: bool,
     /// When the tick last started a weekly check, so a failing one runs at most hourly.
     tick_check_at: i64,
+    /// The over-budget warning shown after the last engine load (FLT-11).
+    warning: Option<String>,
+}
+
+/// The shell's memory budget (FLT-11, browser-mvp C1).
+pub const SHELL_BUDGET_BYTES: u64 = 30 * 1024 * 1024;
+
+fn mb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1_048_576.0)
+}
+
+/// The FLT-11 warning, when the shell is over budget.
+pub fn budget_warning(engine_bytes: u64, private_bytes: u64) -> Option<String> {
+    (private_bytes > SHELL_BUDGET_BYTES).then(|| {
+        format!(
+            "Filter lists use {} MB; the browser now uses {} MB, over its 30 MB budget",
+            mb(engine_bytes),
+            mb(private_bytes)
+        )
+    })
 }
 
 /// How often the tick looks for a due weekly check (FLT-10).
@@ -300,10 +320,23 @@ impl Browser {
                 match result {
                     Ok(report) => {
                         if let Some(bytes) = report.engine {
-                            if let Err(e) = self.blocker.borrow_mut().load(&bytes) {
-                                tracing::error!(
+                            match self.blocker.borrow_mut().load(&bytes) {
+                                Ok(()) => {
+                                    let shown = self.filters.warning.take();
+                                    self.filters.warning = budget_warning(
+                                        report.engine_bytes,
+                                        out.shell.private_bytes(),
+                                    );
+                                    match &self.filters.warning {
+                                        Some(w) => out.shell.set_status(w),
+                                        // Only a warning this showed is cleared.
+                                        None if shown.is_some() => out.shell.set_status(""),
+                                        None => {}
+                                    }
+                                }
+                                Err(e) => tracing::error!(
                                     "a freshly built filter engine failed to load: {e}"
-                                );
+                                ),
                             }
                         }
                         self.filters.rows = report.rows;
@@ -773,8 +806,9 @@ impl Browser {
             .collect();
         Reply::FilterLists {
             rows,
-            engine_mb: format!("{:.1}", self.filters.engine_bytes as f64 / 1_048_576.0),
+            engine_mb: mb(self.filters.engine_bytes),
             error: error.map(str::to_owned),
+            warning: self.filters.warning.clone(),
             updating: self.filters.running,
         }
     }
@@ -2530,5 +2564,46 @@ mod tests {
         rig.clock.advance(std::time::Duration::from_secs(31 * 60));
         tick(&mut b, &mut rig);
         assert_eq!(rig.jobs.filter_lists.len(), 3);
+    }
+
+    #[test]
+    fn flt_11_an_engine_that_takes_the_shell_past_30_mb_warns_and_keeps_every_list() {
+        assert_eq!(
+            budget_warning(9 * 1024 * 1024, SHELL_BUDGET_BYTES),
+            None,
+            "30 MB is within"
+        );
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        send(
+            &mut b,
+            &mut rig,
+            serde_json::json!({"cmd": "addFilterList", "url": HOSTS_LIST}),
+        );
+        rig.shell.private_bytes = 32_715_571; // 31.2 MB
+        let mut done = filter_report(&[(HOSTS_LIST, "0.0.0.0 ads.example\n")], vec![]);
+        if let JobResult::FilterEngine(Ok(report)) = &mut done {
+            report.engine_bytes = 9_961_472; // 9.5 MB
+        }
+        b.handle(AppEvent::Job(done), &mut rig.ports());
+        let warning =
+            "Filter lists use 9.5 MB; the browser now uses 31.2 MB, over its 30 MB budget";
+        assert_eq!(rig.shell.status, warning);
+        let reply = send(&mut b, &mut rig, serde_json::json!({"cmd": "listFilters"}));
+        assert_eq!(reply["warning"], warning);
+        assert_eq!(b.settings().filter_lists().len(), 7, "every list is kept");
+        assert!(b.settings().filter_lists().iter().all(|l| l.enabled));
+        // Back under budget after the next rebuild: the warning goes.
+        rig.shell.private_bytes = 20 * 1024 * 1024;
+        b.handle(AppEvent::Job(filter_report(&[], vec![])), &mut rig.ports());
+        assert_eq!(rig.shell.status, "");
+        assert_eq!(
+            send(&mut b, &mut rig, serde_json::json!({"cmd": "listFilters"}))["warning"],
+            serde_json::Value::Null
+        );
+        // A status the warning did not set is left alone.
+        rig.shell.status = "Installing x…".into();
+        b.handle(AppEvent::Job(filter_report(&[], vec![])), &mut rig.ports());
+        assert_eq!(rig.shell.status, "Installing x…");
     }
 }
