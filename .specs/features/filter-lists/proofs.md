@@ -1,13 +1,13 @@
 # filter-lists proofs
 
-**HEAD**: 712a717
+**HEAD**: b99033a
 **Tree**: clean
 **Shell**: C:/Program Files/Git\bin\bash.exe -o pipefail
-**Result**: 28 pass, 1 fail
+**Result**: 29 pass, 0 fail
 
 | Check | Proof | Result |
 | --- | --- | --- |
-| C1 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` | **fail** |
+| C1 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` | pass |
 | C2 | `bash scripts/cargo.sh test -p rusty-browser --test engine -- --online` | pass |
 | C3 | `walk` | pass (Walked) |
 | C4 | `walk` | pass (Walked) |
@@ -44,7 +44,7 @@
 ```
 test unpack::tests::EXT-09 entries_escaping_the_folder_are_refused_and_nothing_is_left ... ok
 
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
 
    Doc-tests browser_core
 
@@ -79,29 +79,29 @@ running 0 tests
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
-`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` - exit 1
+`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` - exit 0
 
 ```
-rusty-browser.exe private bytes: 31.3 MB (budget 30 MB)
-    Finished `release` profile [optimized] target(s) in 1.02s
+rusty-browser.exe private bytes: 28 MB (budget 30 MB)
+    Finished `release` profile [optimized] target(s) in 0.25s
 ```
 
 `bash scripts/cargo.sh test -p rusty-browser --test engine -- --online` - exit 0
 
 ```
-test EXT-12 EXT-14 a refused update puts the previous version back in the engine, still disabled ... ok
-    Complete: 12
     uBlock Origin 1.78.2: 205 scriptlets and stand-ins
     Complete: 85
     without the blocker 12%, with the default lists 85%
 test ADB-01 ADB-02 ADB-03 superadblocktest.com scores higher with EasyList and EasyPrivacy than without ... ok
     installed uBlock Origin Lite 2026.1223.54; popup popup.html is 273x223
 test EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID ... ok
+    youtube.com without the blocker: /watch?v=dQw4w9WgXcQ fields=[adPlacements playerAds] ad-showing=false | click /watch?v=Hy8kmNEo1i8&list=RDHy8kmNEo1i8&start_radio=1&pp=oAcB | /watch?v=Hy8kmNEo1i8&list=RDHy8kmNEo1i8&start_radio=1 fields=[playerAds adSlots] ad-showing=true
     testyourbrowser.com: element filtering and ad network request Blocked|Blocked
     adblockbench.com: Test complete. Score 83 out of 100. Cosmetic results: ["Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked"]
-test FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked ... ok
+    youtube.com with the blocker: /watch?v=dQw4w9WgXcQ fields=[] ad-showing=false | click /watch?v=6apd_jKFAck | /watch?v=6apd_jKFAck fields=[] ad-showing=false
+test FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked, and YouTube plays no ad on a loaded or clicked video ... ok
 
 test result: ok. 0 failed
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
-     Running tests\engine.rs (target\debug\build\rusty-browser/2e6d1e8e3f579d31\out\engine-2e6d1e8e3f579d31.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s
+     Running tests\engine.rs (target\debug\build\rusty-browser/160ff91acbe71c29\out\engine-160ff91acbe71c29.exe)
 ```
