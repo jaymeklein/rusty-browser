@@ -16,6 +16,47 @@ pub struct ProfileExtension {
     pub enabled: bool,
 }
 
+/// An installed extension as the browser shows it (EXTM-01, EXTP-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+    /// The popup page, relative to the extension folder (EXTP-02).
+    pub popup: Option<String>,
+    /// The options page, relative to the extension folder (EXTP-04).
+    pub options_page: Option<String>,
+}
+
+impl Listed {
+    /// What choosing it in the Extensions menu opens: its popup, else its options page
+    /// (EXTP-02, EXTP-04).
+    pub fn opens(&self) -> Option<Opens> {
+        let page = |p: &str| {
+            format!(
+                "chrome-extension://{}/{}",
+                self.id,
+                p.trim_start_matches('/')
+            )
+        };
+        match (&self.popup, &self.options_page) {
+            (Some(popup), _) => Some(Opens::Popup(page(popup))),
+            (None, Some(options)) => Some(Opens::Tab(page(options))),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opens {
+    Popup(String),
+    Tab(String),
+}
+
+/// The extensions page message when nothing is installed (EXTM-02).
+pub const NONE_INSTALLED: &str = "No extensions installed yet. Choose \"Install from Chrome Web Store…\" in the Extensions menu, or open a store page and choose \"Add to Rusty Browser\".";
+
 /// An install between its start and the engine's answer.
 #[derive(Debug, Clone)]
 struct Pending {
@@ -145,6 +186,52 @@ impl Extensions {
             .collect()
     }
 
+    /// The extensions installed through the browser: profile entries that have a folder,
+    /// sorted by name. Component extensions the user never installed have no folder (EXTM-01).
+    pub fn installed(&self) -> Vec<Listed> {
+        let mut listed: Vec<Listed> = self
+            .profile
+            .iter()
+            .filter_map(|entry| {
+                let dir = self.dir.join(&entry.id);
+                if !dir.is_dir() || ExtensionId::parse(&entry.id).is_err() {
+                    return None;
+                }
+                let info = crx::manifest::read(&dir).ok();
+                Some(Listed {
+                    id: entry.id.clone(),
+                    name: info
+                        .as_ref()
+                        .map_or_else(|| entry.name.clone(), |i| i.name.clone()),
+                    version: info.as_ref().map(|i| i.version.clone()).unwrap_or_default(),
+                    enabled: entry.enabled,
+                    popup: info.as_ref().and_then(|i| i.popup.clone()),
+                    options_page: info.and_then(|i| i.options_page),
+                })
+            })
+            .collect();
+        listed.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
+        listed
+    }
+
+    /// Delete a removed extension's folder (EXTM-04).
+    pub fn delete_folder(&self, id: &str) -> Result<(), String> {
+        if ExtensionId::parse(id).is_err() {
+            return Ok(());
+        }
+        let dir = self.dir.join(id);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)
+                .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
+        }
+        Ok(())
+    }
+
     /// The IDs with a folder in the extensions directory.
     pub fn folders(&self) -> Vec<ExtensionId> {
         let Ok(read) = std::fs::read_dir(&self.dir) else {
@@ -218,7 +305,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut browser, mut rig) = started(dir.path());
         act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
-        assert_eq!(rig.shell.menu, vec![MENU_INSTALL, MENU_MANAGE]);
+        assert_eq!(texts(&rig), vec![MENU_INSTALL, MENU_MANAGE]);
         let url = format!("{STORE_PAGE}{}", developer_id());
         act(&mut browser, &mut rig, Action::Submit(url));
         let view = rig.engine.views.keys().next().copied().expect("view");
@@ -231,10 +318,7 @@ mod tests {
         );
         rig.shell.menu_pick = Some(MENU_ADD_THIS.into());
         act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
-        assert_eq!(
-            rig.shell.menu,
-            vec![MENU_INSTALL, MENU_MANAGE, MENU_ADD_THIS]
-        );
+        assert_eq!(texts(&rig), vec![MENU_INSTALL, MENU_MANAGE, MENU_ADD_THIS]);
         assert_eq!(rig.jobs.installs, vec![developer_id()]);
     }
 
@@ -457,5 +541,440 @@ mod tests {
 
     fn act(browser: &mut Browser, rig: &mut Rig, action: Action) {
         browser.handle(AppEvent::Action(action), &mut rig.ports());
+    }
+
+    fn texts(rig: &Rig) -> Vec<String> {
+        rig.shell.menu.iter().map(|i| i.text.clone()).collect()
+    }
+
+    /// Put an extension folder with this manifest in place, as an install leaves it.
+    fn installed_folder(dir: &Path, id: &ExtensionId, manifest: &str) {
+        let folder = dir.join(id.as_str());
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(folder.join("manifest.json"), manifest).expect("manifest");
+    }
+
+    fn id(n: u8) -> ExtensionId {
+        ExtensionId::from_raw(&[n; 16])
+    }
+
+    fn entry(id: &ExtensionId, enabled: bool) -> ProfileExtension {
+        ProfileExtension {
+            id: id.to_string(),
+            name: "profile name".into(),
+            enabled,
+        }
+    }
+
+    /// Three installed extensions plus a Microsoft component the user never installed.
+    fn three(dir: &Path) -> (ExtensionId, ExtensionId, ExtensionId, JobResult) {
+        let (zeta, alpha, beta) = (id(1), id(2), id(3));
+        installed_folder(
+            dir,
+            &zeta,
+            r#"{"name":"zeta","version":"3","action":{"default_popup":"p.html"}}"#,
+        );
+        installed_folder(
+            dir,
+            &alpha,
+            r#"{"name":"Alpha","version":"1","options_ui":{"page":"opt.html"}}"#,
+        );
+        installed_folder(dir, &beta, r#"{"name":"Beta","version":"2"}"#);
+        let component = ProfileExtension {
+            id: id(9).to_string(),
+            name: "Microsoft Clipboard".into(),
+            enabled: true,
+        };
+        let list = vec![
+            entry(&zeta, true),
+            component,
+            entry(&alpha, true),
+            entry(&beta, true),
+        ];
+        (zeta, alpha, beta, JobResult::Listed(list))
+    }
+
+    fn page_view(browser: &mut Browser, rig: &mut Rig) -> crate::ViewId {
+        browser.handle(
+            AppEvent::Action(Action::OpenPage(Page::Extensions)),
+            &mut rig.ports(),
+        );
+        *rig.engine.views.keys().last().expect("page view")
+    }
+
+    fn send(browser: &mut Browser, rig: &mut Rig, view: crate::ViewId, body: serde_json::Value) {
+        let source = Page::Extensions.serve_url();
+        browser.handle(
+            AppEvent::Ipc {
+                view,
+                source,
+                body: body.to_string(),
+            },
+            &mut rig.ports(),
+        );
+    }
+
+    fn last_reply(rig: &Rig, view: crate::ViewId) -> serde_json::Value {
+        let script = rig.engine.view(view).evals.last().expect("a reply");
+        let start = script.find("receive(").expect("call") + "receive(".len();
+        let end = script.rfind("); }").expect("end");
+        let literal: String = serde_json::from_str(&script[start..end]).expect("string literal");
+        serde_json::from_str(&literal).expect("json")
+    }
+
+    #[test]
+    fn extm_01_lists_installed_extensions_by_name_without_component_extensions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (zeta, alpha, beta, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        let view = page_view(&mut browser, &mut rig);
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "listExtensions" }),
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["kind"], "extensions");
+        let rows = reply["rows"].as_array().expect("rows");
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|r| (r["name"].as_str(), r["id"].as_str(), r["version"].as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                (Some("Alpha"), Some(alpha.as_str()), Some("1")),
+                (Some("Beta"), Some(beta.as_str()), Some("2")),
+                (Some("zeta"), Some(zeta.as_str()), Some("3")),
+            ]
+        );
+        assert!(rows.iter().all(|r| r["enabled"] == true));
+        assert!(reply["message"].is_null());
+    }
+
+    #[test]
+    fn extm_02_an_empty_list_says_how_to_install() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Listed(vec![ProfileExtension {
+                id: id(9).to_string(),
+                name: "Microsoft".into(),
+                enabled: true,
+            }]),
+        );
+        let view = page_view(&mut browser, &mut rig);
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "listExtensions" }),
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(0));
+        let message = reply["message"].as_str().expect("message");
+        assert!(
+            message.starts_with("No extensions installed yet"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Install from Chrome Web Store"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn extm_03_switching_off_and_on_goes_to_the_profile_and_refreshes_the_page() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (zeta, _, _, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        let view = page_view(&mut browser, &mut rig);
+        rig.profile.calls.clear();
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "setExtensionEnabled", "id": zeta.as_str(), "enabled": false }),
+        );
+        assert_eq!(rig.profile.calls, vec![format!("enable {zeta} false")]);
+        // The profile reports the new state; the open page shows it.
+        let (_, alpha, beta) = (id(1), id(2), id(3));
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Listed(vec![
+                entry(&zeta, false),
+                entry(&alpha, true),
+                entry(&beta, true),
+            ]),
+        );
+        let reply = last_reply(&rig, view);
+        let zeta_row = reply["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r["id"] == zeta.as_str())
+            .cloned()
+            .expect("row");
+        assert_eq!(zeta_row["enabled"], false);
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "setExtensionEnabled", "id": zeta.as_str(), "enabled": true }),
+        );
+        assert_eq!(
+            rig.profile.calls.last(),
+            Some(&format!("enable {zeta} true"))
+        );
+    }
+
+    #[test]
+    fn extm_04_removing_asks_first_and_cancelling_changes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (_, alpha, _, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        let view = page_view(&mut browser, &mut rig);
+        rig.profile.calls.clear();
+        rig.shell.confirm_answer = false;
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "removeExtension", "id": alpha.as_str() }),
+        );
+        assert_eq!(rig.shell.confirms, vec!["Remove Alpha?"]);
+        assert!(rig.profile.calls.is_empty());
+        assert!(dir.path().join(alpha.as_str()).exists());
+    }
+
+    #[test]
+    fn extm_04_a_confirmed_removal_leaves_the_profile_and_deletes_the_folder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (zeta, alpha, beta, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        let view = page_view(&mut browser, &mut rig);
+        rig.profile.calls.clear();
+        rig.shell.confirm_answer = true;
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "removeExtension", "id": alpha.as_str() }),
+        );
+        assert_eq!(rig.profile.calls, vec![format!("remove {alpha}")]);
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Removed {
+                id: alpha.to_string(),
+                result: Ok(()),
+            },
+        );
+        assert!(!dir.path().join(alpha.as_str()).exists());
+        assert_eq!(rig.profile.calls.last().map(String::as_str), Some("list"));
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Listed(vec![entry(&zeta, true), entry(&beta, true)]),
+        );
+        let names: Vec<_> = last_reply(&rig, view)["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["name"].clone())
+            .collect();
+        assert_eq!(names, vec!["Beta", "zeta"]);
+    }
+
+    #[test]
+    fn extm_04_an_extension_being_installed_cannot_be_removed_or_switched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (_, alpha, _, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        let view = page_view(&mut browser, &mut rig);
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "installExtension", "input": alpha.as_str() }),
+        );
+        rig.profile.calls.clear();
+        rig.shell.confirm_answer = true;
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "removeExtension", "id": alpha.as_str() }),
+        );
+        send(
+            &mut browser,
+            &mut rig,
+            view,
+            serde_json::json!({ "cmd": "setExtensionEnabled", "id": alpha.as_str(), "enabled": false }),
+        );
+        assert!(rig.profile.calls.is_empty());
+        assert_eq!(rig.shell.status, "Already installing");
+    }
+
+    #[test]
+    fn extp_01_the_menu_lists_enabled_extensions_before_the_fixed_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (zeta, alpha, beta, _) = three(dir.path());
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Listed(vec![
+                entry(&zeta, true),
+                entry(&alpha, false),
+                entry(&beta, true),
+            ]),
+        );
+        act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
+        assert_eq!(texts(&rig), vec!["Beta", "zeta", MENU_INSTALL, MENU_MANAGE]);
+    }
+
+    #[test]
+    fn extp_02_choosing_an_extension_with_a_popup_opens_it_and_sizes_it_to_its_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (zeta, _, _, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        rig.shell.menu_pick = Some("zeta".into());
+        act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
+        let (popup, view) = rig
+            .engine
+            .views
+            .iter()
+            .find(|(_, v)| v.kind == crate::ViewKind::Popup)
+            .map(|(k, v)| (*k, v.clone()))
+            .expect("popup");
+        assert_eq!(view.current(), format!("chrome-extension://{zeta}/p.html"));
+        for (w, h, want) in [
+            (320.4, 240.0, (321, 240)),
+            (10.0, 5.0, (25, 25)),
+            (5000.0, 9000.0, (800, 600)),
+            (-50.0, 100.0, (25, 100)),
+        ] {
+            let body = serde_json::json!({ "popupSize": { "w": w, "h": h } }).to_string();
+            let source = format!("chrome-extension://{zeta}/p.html");
+            browser.handle(
+                AppEvent::Ipc {
+                    view: popup,
+                    source,
+                    body,
+                },
+                &mut rig.ports(),
+            );
+            assert_eq!(rig.engine.view(popup).popup_size, Some(want), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn extp_02_a_popup_cannot_send_browser_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (_, alpha, _, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        rig.shell.menu_pick = Some("zeta".into());
+        act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
+        let popup = *rig
+            .engine
+            .views
+            .iter()
+            .find(|(_, v)| v.kind == crate::ViewKind::Popup)
+            .expect("popup")
+            .0;
+        rig.profile.calls.clear();
+        rig.shell.confirm_answer = true;
+        let body =
+            serde_json::json!({ "cmd": "removeExtension", "id": alpha.as_str() }).to_string();
+        // Even a popup claiming the internal origin is held to the size message.
+        browser.handle(
+            AppEvent::Ipc {
+                view: popup,
+                source: Page::Extensions.serve_url(),
+                body,
+            },
+            &mut rig.ports(),
+        );
+        assert!(rig.profile.calls.is_empty());
+        assert!(rig.shell.confirms.is_empty());
+    }
+
+    #[test]
+    fn extp_03_losing_focus_or_esc_closes_the_popup_and_frees_its_view() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (_, _, _, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        for _ in 0..2 {
+            rig.shell.menu_pick = Some("zeta".into());
+            act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
+        }
+        let popups: Vec<_> = rig
+            .engine
+            .views
+            .iter()
+            .filter(|(_, v)| v.kind == crate::ViewKind::Popup)
+            .map(|(k, _)| *k)
+            .collect();
+        assert_eq!(popups.len(), 1, "opening a popup closes the previous one");
+        browser.handle(
+            AppEvent::Engine(popups[0], EngineEvent::PopupClosed),
+            &mut rig.ports(),
+        );
+        assert!(
+            !rig.engine
+                .views
+                .values()
+                .any(|v| v.kind == crate::ViewKind::Popup)
+        );
+        assert_eq!(rig.engine.views.len(), 1, "the tab is untouched");
+    }
+
+    #[test]
+    fn extp_04_no_popup_opens_the_options_page_in_a_tab_and_neither_disables_the_item() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let (_, alpha, _, listed) = three(dir.path());
+        job(&mut browser, &mut rig, listed);
+        act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
+        let enabled: Vec<_> = rig
+            .shell
+            .menu
+            .iter()
+            .map(|i| (i.text.as_str(), i.enabled))
+            .collect();
+        assert_eq!(
+            &enabled[..3],
+            &[("Alpha", true), ("Beta", false), ("zeta", true)]
+        );
+        rig.shell.menu_pick = Some("Alpha".into());
+        act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
+        assert_eq!(rig.shell.tabs.len(), 2);
+        let tab = rig.engine.visible().expect("new tab shown");
+        assert_eq!(
+            rig.engine.view(tab).current(),
+            format!("chrome-extension://{alpha}/opt.html")
+        );
+        assert_eq!(rig.engine.view(tab).kind, crate::ViewKind::Tab);
+        rig.shell.menu_pick = Some("Beta".into());
+        let before = rig.engine.views.len();
+        act(&mut browser, &mut rig, Action::OpenExtensionsMenu);
+        assert_eq!(
+            rig.engine.views.len(),
+            before,
+            "a disabled item does nothing"
+        );
     }
 }

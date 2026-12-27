@@ -9,6 +9,25 @@ pub struct ViewId(pub u64);
 pub enum ViewKind {
     /// The page of a browser tab.
     Tab,
+    /// An extension's popup in a borderless window below the Extensions button (EXTP-02).
+    Popup,
+}
+
+/// One entry of a native menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItem {
+    pub text: String,
+    /// A disabled entry is shown greyed and cannot be chosen (EXTP-04).
+    pub enabled: bool,
+}
+
+impl MenuItem {
+    pub fn new(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            enabled: true,
+        }
+    }
 }
 
 /// What the native tab strip shows for one tab.
@@ -34,7 +53,9 @@ pub trait Shell {
     /// Show the star filled when the active page is bookmarked (BOOK-01, BOOK-02).
     fn set_star(&mut self, bookmarked: bool);
     /// Show a menu under the Extensions button and return the chosen item's index (EXTP-01).
-    fn show_menu(&mut self, items: &[String]) -> Option<usize>;
+    fn show_menu(&mut self, items: &[MenuItem]) -> Option<usize>;
+    /// Ask a yes/no question in a modal dialog; true when the user confirms (EXTM-04).
+    fn confirm(&mut self, text: &str) -> bool;
     /// Show `text` in the status bar; an empty text clears it (DATA-02, DATA-04).
     fn set_status(&mut self, text: &str);
 }
@@ -59,6 +80,8 @@ pub trait Engine {
     fn suspend(&mut self, view: ViewId);
     /// Resume a suspended web view (MEM-07).
     fn resume(&mut self, view: ViewId);
+    /// Size the popup to its content, in CSS pixels, already clamped (EXTP-02).
+    fn set_popup_size(&mut self, view: ViewId, width: u32, height: u32);
 }
 
 /// The time source. The app reads the monotonic clock; tests move a fake one.

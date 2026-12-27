@@ -22,6 +22,7 @@ use webview2_com::{
     take_pwstr,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::{
@@ -36,6 +37,25 @@ pub mod profile;
 use crate::events::EventSink;
 use crate::pages;
 use crate::win;
+
+/// Runs in popup documents: reports the content's natural size, as Chrome sizes popups to
+/// their content (EXTP-02). The controller clamps it to 25×25 … 800×600.
+const POPUP_SIZE_SCRIPT: &str = r#"(() => {
+  if (window !== window.top) return;
+  const post = () => {
+    const root = document.documentElement;
+    if (!root || !window.ipc) return;
+    root.style.width = 'max-content';
+    const rect = root.getBoundingClientRect();
+    // scrollHeight never drops below the viewport, so measure the content's own box.
+    const body = document.body ? document.body.getBoundingClientRect().bottom : 0;
+    window.ipc.postMessage(JSON.stringify({ popupSize: { w: rect.width, h: Math.max(rect.height, body) } }));
+  };
+  addEventListener('load', () => {
+    post();
+    new ResizeObserver(post).observe(document.documentElement);
+  });
+})();"#;
 
 /// Browser arguments wry applies to the environments it creates itself. Passing our own
 /// environment makes wry skip them, so they are set here (design R3).
@@ -91,6 +111,11 @@ pub struct WebEngine {
     sink: EventSink,
     bounds: RECT,
     views: HashMap<ViewId, WebView>,
+    /// The window each popup view lives in (EXTP-02).
+    popups: HashMap<ViewId, HWND>,
+    /// Popups take activation, so losing it closes them (EXTP-03). Tests turn it off so they
+    /// never take focus from the user.
+    activate_popups: bool,
     profile: profile::SharedProfile,
 }
 
@@ -110,8 +135,20 @@ impl WebEngine {
             sink,
             bounds: RECT::default(),
             views: HashMap::new(),
+            popups: HashMap::new(),
+            activate_popups: true,
             profile: profile::SharedProfile::default(),
         }
+    }
+
+    /// Show popups without activating them (tests).
+    pub fn set_activate_popups(&mut self, activate: bool) {
+        self.activate_popups = activate;
+    }
+
+    /// The window of a popup view.
+    pub fn popup_window(&self, view: ViewId) -> Option<HWND> {
+        self.popups.get(&view).copied()
     }
 
     /// The profile every view shares, set when the first view is created.
@@ -135,7 +172,11 @@ impl WebEngine {
     /// Place every tab view in `bounds`, in physical pixels of the parent's client area.
     pub fn set_bounds(&mut self, bounds: RECT) {
         self.bounds = bounds;
-        for view in self.views.values() {
+        let tabs = self
+            .views
+            .iter()
+            .filter(|(id, _)| !self.popups.contains_key(id));
+        for (_, view) in tabs {
             if let Err(e) = view.set_bounds(wry_rect(bounds)) {
                 tracing::error!("set_bounds failed: {e}");
             }
@@ -153,6 +194,71 @@ impl WebEngine {
 
     pub fn environment(&self) -> &ICoreWebView2Environment {
         &self.environment
+    }
+
+    /// An extension popup: its own borderless window, a page that reports its content size,
+    /// and Esc to close (EXTP-02, EXTP-03).
+    fn build_popup(&mut self, view: ViewId, url: &str) -> anyhow::Result<()> {
+        let window = win::popup::create(view, self.activate_popups)?;
+        let (w, h) = win::popup::place(
+            window,
+            win::popup::INITIAL_SIZE.0,
+            win::popup::INITIAL_SIZE.1,
+        );
+        let commands = self.sink.clone();
+        let built = WebViewBuilder::new()
+            .with_url(url)
+            .with_bounds(wry_rect(RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            }))
+            .with_initialization_script(POPUP_SIZE_SCRIPT)
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+            // The controller accepts only the size message from a popup (design N1).
+            .with_ipc_handler(move |request| {
+                let source = request.uri().to_string();
+                let body = request.into_body();
+                commands.core(AppEvent::Ipc { view, source, body });
+            })
+            .with_environment(self.environment.clone())
+            .build_as_child(&Parent(window));
+        let webview = match built {
+            Ok(webview) => webview,
+            Err(e) => {
+                win::popup::destroy(window);
+                return Err(e.into());
+            }
+        };
+        let sink = self.sink.clone();
+        let mut token = 0i64;
+        // SAFETY: the handler is a COM object the controller keeps alive and calls on this UI
+        // thread; out-pointers are valid for each call.
+        unsafe {
+            webview.controller().add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    args.KeyEventKind(&mut kind)?;
+                    let mut vk = 0u32;
+                    args.VirtualKey(&mut vk)?;
+                    if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && vk == u32::from(VK_ESCAPE.0)
+                    {
+                        args.SetHandled(true)?;
+                        sink.core(AppEvent::Engine(view, EngineEvent::PopupClosed));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+        if self.activate_popups {
+            let _ = webview.focus();
+        }
+        self.views.insert(view, webview);
+        self.popups.insert(view, window);
+        Ok(())
     }
 
     fn build(&self, view: ViewId, url: &str) -> wry::Result<WebView> {
@@ -354,6 +460,11 @@ impl Engine for WebEngine {
                 }
                 Err(e) => tracing::error!("creating a web view failed: {e}"),
             },
+            ViewKind::Popup => {
+                if let Err(e) = self.build_popup(view, url) {
+                    tracing::error!("opening an extension popup failed: {e}");
+                }
+            }
         }
     }
 
@@ -376,6 +487,24 @@ impl Engine for WebEngine {
     fn destroy(&mut self, view: ViewId) {
         // Dropping the wry web view closes its controller and frees the page.
         self.views.remove(&view);
+        if let Some(window) = self.popups.remove(&view) {
+            win::popup::destroy(window);
+        }
+    }
+
+    fn set_popup_size(&mut self, view: ViewId, width: u32, height: u32) {
+        let (Some(&window), Some(webview)) = (self.popups.get(&view), self.views.get(&view)) else {
+            return;
+        };
+        let (w, h) = win::popup::place(window, width, height);
+        if let Err(e) = webview.set_bounds(wry_rect(RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        })) {
+            tracing::error!("sizing the popup failed: {e}");
+        }
     }
 
     fn back(&mut self, view: ViewId) {

@@ -3,14 +3,14 @@
 use std::collections::BTreeSet;
 
 use crate::bookmarks::{self, Bookmarks};
-use crate::extensions::{Extensions, Next, ProfileExtension};
+use crate::extensions::{Extensions, Next, Opens, ProfileExtension};
 use crate::history::History;
 use crate::install;
 use crate::internal::{self, Page};
 use crate::ipc::{self, BookmarkRow, Command, HistoryRow, Reply};
 use crate::memory::{MemAction, MemoryPolicy};
 use crate::omnibox;
-use crate::ports::{Ports, ViewId, ViewKind};
+use crate::ports::{MenuItem, Ports, ViewId, ViewKind};
 use crate::settings::Settings;
 use crate::store;
 use crate::tabs::{Closed, Tab, TabId, TabStrip, ViewState};
@@ -131,6 +131,8 @@ pub enum EngineEvent {
     NewWindowRequested(String),
     /// The page started or stopped playing audio (MEM-06).
     AudioChanged(bool),
+    /// The popup lost focus or the user pressed Esc in it (EXTP-03).
+    PopupClosed,
 }
 
 /// One input to the controller.
@@ -168,6 +170,8 @@ pub struct Browser {
     /// Stores whose last save failed; each shows its message once until a save succeeds.
     failing: BTreeSet<StoreId>,
     extensions: Extensions,
+    /// The open extension popup's view (EXTP-02).
+    popup: Option<ViewId>,
 }
 
 impl Browser {
@@ -257,11 +261,13 @@ impl Browser {
                 for (id, dir) in self.extensions.listed(list) {
                     out.profile.add(&id, &dir);
                 }
+                self.send_extensions(out);
                 return;
             }
-            JobResult::Removed { result, .. } => {
-                if let Err(e) = result {
-                    self.notify(&e, out);
+            JobResult::Removed { id, result } => {
+                match result.and_then(|()| self.extensions.delete_folder(&id)) {
+                    Ok(()) => out.shell.set_status(""),
+                    Err(e) => self.notify(&e, out),
                 }
                 out.profile.list();
                 return;
@@ -283,9 +289,16 @@ impl Browser {
     /// Show an install message in the status bar and on every open extensions page.
     fn notify(&mut self, text: &str, out: &mut Ports<'_>) {
         out.shell.set_status(text);
-        let script = ipc::reply_script(&Reply::Notice {
-            text: text.to_owned(),
-        });
+        self.to_extension_pages(
+            &Reply::Notice {
+                text: text.to_owned(),
+            },
+            out,
+        );
+    }
+
+    fn to_extension_pages(&self, reply: &Reply, out: &mut Ports<'_>) {
+        let script = ipc::reply_script(reply);
         let pages: Vec<ViewId> = self
             .tabs
             .iter()
@@ -297,6 +310,63 @@ impl Browser {
         }
     }
 
+    fn extensions_reply(&self) -> Reply {
+        let rows: Vec<ipc::ExtensionRow> = self
+            .extensions
+            .installed()
+            .into_iter()
+            .map(|l| ipc::ExtensionRow {
+                id: l.id,
+                name: l.name,
+                version: l.version,
+                enabled: l.enabled,
+            })
+            .collect();
+        let message = rows
+            .is_empty()
+            .then(|| crate::extensions::NONE_INSTALLED.to_owned());
+        Reply::Extensions { rows, message }
+    }
+
+    /// Refresh every open extensions page (EXTM-01, EXTM-03, EXTM-04).
+    fn send_extensions(&self, out: &mut Ports<'_>) {
+        self.to_extension_pages(&self.extensions_reply(), out);
+    }
+
+    /// Switch an extension on or off, or remove it after the user confirms (EXTM-03, EXTM-04).
+    fn manage(&mut self, id: &str, change: Option<bool>, out: &mut Ports<'_>) {
+        if self.extensions.is_installing(id) {
+            return self.notify(install::ALREADY_INSTALLING, out);
+        }
+        let Some(listed) = self.extensions.installed().into_iter().find(|l| l.id == id) else {
+            return self.send_extensions(out);
+        };
+        match change {
+            Some(enabled) => out.profile.set_enabled(id, enabled),
+            None => {
+                if out.shell.confirm(&format!("Remove {}?", listed.name)) {
+                    out.profile.remove(id);
+                } else {
+                    self.send_extensions(out);
+                }
+            }
+        }
+    }
+
+    /// Open an extension's popup below the Extensions button, closing any other (EXTP-02).
+    fn open_popup(&mut self, url: &str, out: &mut Ports<'_>) {
+        self.close_popup(out);
+        let view = ViewId(self.next_id());
+        self.popup = Some(view);
+        out.engine.create(view, ViewKind::Popup, url);
+    }
+
+    fn close_popup(&mut self, out: &mut Ports<'_>) {
+        if let Some(view) = self.popup.take() {
+            out.engine.destroy(view);
+        }
+    }
+
     /// The Extensions menu (EXT-01, EXTP-01).
     fn extensions_menu(&mut self, out: &mut Ports<'_>) {
         let store_id = self
@@ -304,14 +374,36 @@ impl Browser {
             .active()
             .and_then(|t| url::Url::parse(&t.url).ok())
             .and_then(|u| crx::store::id_from_store_page(&u));
-        let mut items = vec![MENU_INSTALL.to_owned(), MENU_MANAGE.to_owned()];
+        let enabled: Vec<_> = self
+            .extensions
+            .installed()
+            .into_iter()
+            .filter(|l| l.enabled)
+            .collect();
+        let mut items: Vec<MenuItem> = enabled
+            .iter()
+            .map(|l| MenuItem {
+                text: l.name.clone(),
+                enabled: l.opens().is_some(),
+            })
+            .collect();
+        items.push(MenuItem::new(MENU_INSTALL));
+        items.push(MenuItem::new(MENU_MANAGE));
         if store_id.is_some() {
-            items.push(MENU_ADD_THIS.to_owned());
+            items.push(MenuItem::new(MENU_ADD_THIS));
         }
         let Some(choice) = out.shell.show_menu(&items) else {
             return;
         };
-        match items.get(choice).map(String::as_str) {
+        if let Some(extension) = enabled.get(choice) {
+            match extension.opens() {
+                Some(Opens::Popup(url)) => self.open_popup(&url, out),
+                Some(Opens::Tab(url)) => self.open_tab(Some(self.tabs.active_index()), &url, out),
+                None => {}
+            }
+            return;
+        }
+        match items.get(choice).map(|i| i.text.as_str()) {
             Some(MENU_INSTALL) | Some(MENU_MANAGE) => self.open_page(Page::Extensions, out),
             Some(MENU_ADD_THIS) => {
                 if let Some(id) = store_id {
@@ -454,6 +546,14 @@ impl Browser {
 
     /// Run a command from an internal page, after checking where it came from (SEC-01).
     fn ipc(&mut self, view: ViewId, source: &str, body: &str, out: &mut Ports<'_>) {
+        // A popup may only report its size, never send a command (design N1).
+        if Some(view) == self.popup {
+            if let Ok(message) = serde_json::from_str::<ipc::PopupMessage>(body) {
+                let (w, h) = message.popup_size.clamped();
+                out.engine.set_popup_size(view, w, h);
+            }
+            return;
+        }
         if !ipc::authorize(source) {
             let origin = url::Url::parse(source)
                 .map(|u| u.origin().ascii_serialization())
@@ -486,6 +586,15 @@ impl Browser {
             }
             Command::InstallExtension { input } => {
                 self.install(&input, out);
+                return;
+            }
+            Command::ListExtensions => self.extensions_reply(),
+            Command::SetExtensionEnabled { id, enabled } => {
+                self.manage(&id, Some(enabled), out);
+                return;
+            }
+            Command::RemoveExtension { id } => {
+                self.manage(&id, None, out);
                 return;
             }
             Command::GetSettings => self.settings_reply(None, false),
@@ -608,11 +717,19 @@ impl Browser {
     }
 
     fn engine_event(&mut self, view: ViewId, event: EngineEvent, out: &mut Ports<'_>) {
+        if Some(view) == self.popup {
+            if event == EngineEvent::PopupClosed {
+                self.close_popup(out);
+            }
+            return;
+        }
         let Some(index) = self.tabs.index_of_view(view) else {
             return;
         };
         let is_active = index == self.tabs.active_index();
         match event {
+            // Only popups close themselves.
+            EngineEvent::PopupClosed => return,
             EngineEvent::NewWindowRequested(url) => {
                 self.open_tab(Some(index), &url, out);
                 return;

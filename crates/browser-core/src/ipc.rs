@@ -28,6 +28,55 @@ pub enum Command {
     SaveSettings { suspend: String, discard: String },
     /// Install from a store link or ID (EXT-02, EXT-03).
     InstallExtension { input: String },
+    /// List installed extensions (EXTM-01, EXTM-02).
+    ListExtensions,
+    /// Switch an extension on or off (EXTM-03).
+    SetExtensionEnabled { id: String, enabled: bool },
+    /// Remove an extension; the browser asks the user to confirm (EXTM-04).
+    RemoveExtension { id: String },
+}
+
+/// One installed extension as the extensions page shows it (EXTM-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtensionRow {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+}
+
+/// The only message a popup view may send: its content size (EXTP-02).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PopupMessage {
+    pub popup_size: PopupSize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct PopupSize {
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Popup bounds in CSS pixels (EXTP-02).
+pub const POPUP_MIN: (u32, u32) = (25, 25);
+pub const POPUP_MAX: (u32, u32) = (800, 600);
+
+impl PopupSize {
+    /// The content size clamped to 25×25 … 800×600; nonsense becomes the minimum.
+    pub fn clamped(self) -> (u32, u32) {
+        let clamp = |v: f64, lo: u32, hi: u32| {
+            if v.is_finite() {
+                (v.ceil().max(0.0) as u32).clamp(lo, hi)
+            } else {
+                lo
+            }
+        };
+        (
+            clamp(self.w, POPUP_MIN.0, POPUP_MAX.0),
+            clamp(self.h, POPUP_MIN.1, POPUP_MAX.1),
+        )
+    }
 }
 
 /// One bookmark row as the page shows it.
@@ -68,6 +117,11 @@ pub enum Reply {
     },
     /// An install message for the extensions page (EXT-03, EXT-10, EXT-11, EXT-13, EXT-14).
     Notice { text: String },
+    Extensions {
+        rows: Vec<ExtensionRow>,
+        /// Shown instead of rows when none is installed (EXTM-02).
+        message: Option<String>,
+    },
 }
 
 /// The script that delivers `reply` to the page. It checks the origin again in the document
@@ -85,6 +139,15 @@ pub fn reply_script(reply: &Reply) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extp_02_popup_sizes_clamp_to_25x25_through_800x600() {
+        let size = |w, h| PopupSize { w, h }.clamped();
+        assert_eq!(size(f64::NAN, f64::INFINITY), (25, 25));
+        assert_eq!(size(24.2, 600.5), (25, 600));
+        assert_eq!(size(800.0, 25.0), (800, 25));
+        assert_eq!(size(1e12, -1.0), (800, 25));
+    }
 
     #[test]
     fn sec_01_authorizes_only_the_exact_internal_origin() {

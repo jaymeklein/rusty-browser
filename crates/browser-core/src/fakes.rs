@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::ports::{
-    Clock, Engine, Jobs, Ports, ProfileOps, Shell, Storage, TabView, ViewId, ViewKind,
+    Clock, Engine, Jobs, MenuItem, Ports, ProfileOps, Shell, Storage, TabView, ViewId, ViewKind,
 };
 
 #[derive(Debug, Default)]
@@ -23,7 +23,10 @@ pub struct FakeShell {
     pub status: String,
     pub star: bool,
     /// The items of the last menu shown.
-    pub menu: Vec<String>,
+    pub menu: Vec<MenuItem>,
+    /// The questions asked, and the answer the user gives to the next one.
+    pub confirms: Vec<String>,
+    pub confirm_answer: bool,
     /// The item the user picks from the next menu, by its text.
     pub menu_pick: Option<String>,
 }
@@ -54,10 +57,15 @@ impl Shell for FakeShell {
     fn set_status(&mut self, text: &str) {
         self.status = text.to_owned();
     }
-    fn show_menu(&mut self, items: &[String]) -> Option<usize> {
+    fn show_menu(&mut self, items: &[MenuItem]) -> Option<usize> {
         self.menu = items.to_vec();
         let pick = self.menu_pick.take()?;
-        items.iter().position(|i| *i == pick)
+        // A disabled entry cannot be chosen, as in a native menu.
+        items.iter().position(|i| i.text == pick && i.enabled)
+    }
+    fn confirm(&mut self, text: &str) -> bool {
+        self.confirms.push(text.to_owned());
+        self.confirm_answer
     }
 }
 
@@ -107,6 +115,8 @@ pub struct FakeView {
     pub suspended: bool,
     /// Scripts run in the view, in order.
     pub evals: Vec<String>,
+    /// The size a popup was last given, in CSS pixels (EXTP-02).
+    pub popup_size: Option<(u32, u32)>,
 }
 
 impl FakeView {
@@ -157,6 +167,7 @@ impl Engine for FakeEngine {
                 stopped: false,
                 suspended: false,
                 evals: Vec::new(),
+                popup_size: None,
             },
         );
     }
@@ -196,6 +207,11 @@ impl Engine for FakeEngine {
     }
     fn eval(&mut self, view: ViewId, js: &str) {
         self.get(view).evals.push(js.to_owned());
+    }
+    fn set_popup_size(&mut self, view: ViewId, width: u32, height: u32) {
+        let v = self.get(view);
+        assert_eq!(v.kind, ViewKind::Popup, "only popups are sized to content");
+        v.popup_size = Some((width, height));
     }
 }
 

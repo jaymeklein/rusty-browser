@@ -24,7 +24,7 @@ Before S1, one scaffolding commit holds the specs, `scripts/cargo.sh`, `scripts/
   Where: `crates/crx/src/*`, `crates/crx/tests/fixtures/` (RSA and P-256 test keys)
 - [x] **S7** Install from the Chrome Web Store end to end: menu entry on store pages, download, add to the profile, replace, failures - EXT-01, EXT-04, EXT-08, EXT-10..14, PRIV-02
   Where: `extensions.rs`, `browser.rs` install flow; `rusty-browser/net.rs`, `engine/` ProfileOps, `win/` extensions menu; `tests/engine.rs` EXT-08 with a locally signed CRX
-- [ ] **S8** Manage extensions and open popups - EXTM-01..04, EXTP-01..04
+- [x] **S8** Manage extensions and open popups - EXTM-01..04, EXTP-01..04
   Where: `pages/extensions.html`; `engine/` popup window and its init script (design R12)
 - [ ] **S9** Native ad blocking with adblock-rust: request blocking, cosmetic CSS, weekly lists, cached engine, per-site shield - ADB-01..10, PRIV-01
   Where: `adblock.rs`; `engine/` WebResourceRequested (all source kinds), environment arguments (design R3); filter-list job; `win/` shield button

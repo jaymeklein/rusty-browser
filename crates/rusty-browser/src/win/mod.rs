@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::mpsc::Sender;
 
 use browser_core::keys::{self, Key};
-use browser_core::{Action, AppEvent, Shell, TabView};
+use browser_core::{Action, AppEvent, MenuItem, Shell, TabView};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, ClientToScreen, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HFONT,
@@ -28,10 +28,11 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, GetClientRect,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsChild,
-    IsWindowVisible, LoadCursorW, MF_STRING, MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDYES, IsChild,
+    IsWindowVisible, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_GRAYED, MF_STRING,
+    MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY,
     WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD,
@@ -41,6 +42,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::events::{EventSink, Msg, WM_APP_WAKE};
+
+pub mod popup;
 
 const CLASS_NAME: PCWSTR = w!("RustyBrowserMainWindow");
 
@@ -735,7 +738,19 @@ impl Shell for Win32Shell {
         }
     }
 
-    fn show_menu(&mut self, items: &[String]) -> Option<usize> {
+    fn confirm(&mut self, text: &str) -> bool {
+        // SAFETY: a modal message box owned by our window; the HSTRING outlives the call.
+        unsafe {
+            MessageBoxW(
+                Some(self.controls.main),
+                &HSTRING::from(text),
+                w!("Rusty Browser"),
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+            ) == IDYES
+        }
+    }
+
+    fn show_menu(&mut self, items: &[MenuItem]) -> Option<usize> {
         let button = self.controls.extensions;
         let mut rect = RECT::default();
         // SAFETY: the menu is created, shown modally and destroyed here; the strings outlive the
@@ -745,7 +760,12 @@ impl Shell for Win32Shell {
             let _ = GetWindowRect(button, &mut rect);
             let menu = CreatePopupMenu().ok()?;
             for (i, item) in items.iter().enumerate() {
-                let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(item.as_str()));
+                let flags = if item.enabled {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let _ = AppendMenuW(menu, flags, i + 1, &HSTRING::from(item.text.as_str()));
             }
             let flags = TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN;
             let owner = self.controls.main;

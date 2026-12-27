@@ -9,10 +9,12 @@
 </head>
 <body>
 <h1>Extensions</h1>
+<ul id="rows" class="rows extensions"></ul>
+<p id="message" class="message" hidden></p>
 <h2>Install from Chrome Web Store</h2>
 <p>Paste a Chrome Web Store link or a 32-letter extension ID. The package is downloaded from Google and installed after its signatures check out.</p>
-<form id="install" class="search">
-  <input id="input" name="input" placeholder="https://chromewebstore.google.com/detail/…" autocomplete="off" aria-label="Store link or extension ID">
+<form id="install" class="bar">
+  <input id="input" name="input" type="search" placeholder="https://chromewebstore.google.com/detail/…" autocomplete="off" aria-label="Store link or extension ID">
   <button type="submit">Install</button>
 </form>
 <p id="notice" role="status"></p>

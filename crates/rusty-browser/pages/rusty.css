@@ -16,3 +16,5 @@ form.settings .hint, form.settings div { grid-column: 1 / -1; margin: 0; }
 form.settings input { font: inherit; padding: 4px 8px; }
 .error { color: #c42b1c; }
 ul.rows li button { padding: 2px 10px; }
+ul.rows .name { font-weight: 600; }
+ul.rows li.off .name { color: GrayText; }

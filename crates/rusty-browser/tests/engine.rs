@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 12] = [
+        let scenarios: [Scenario; 14] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -83,6 +83,14 @@ mod windows_only {
             (
                 "BOOK-04 BOOK-05 the bookmarks page lists, deletes and shows its empty message",
                 book_04,
+            ),
+            (
+                "EXTM-01 EXTM-02 the extensions page lists rows, shows its empty message and sends switch and remove",
+                extm_01,
+            ),
+            (
+                "EXTM-03 EXTP-02 EXTP-03 a switched-off extension stays off after a restart; its popup sizes to content and closes on deactivation",
+                extm_03,
             ),
             (
                 "EXT-08 EXT-11 EXT-12 EXT-14 a verified package loads with its store ID, runs in open tabs, updates in place, and a broken folder is refused",
@@ -728,14 +736,208 @@ mod windows_only {
         }
         profile.list();
         match wait_job(&rx, "list", |j| matches!(j, JobResult::Listed(_)))? {
-            JobResult::Listed(list) if list.iter().any(|e| e.id == ubol.as_str()) => {
-                println!(
-                    "    installed {} {} (popup {:?})",
-                    unpacked.info.name, unpacked.info.version, unpacked.info.popup
-                );
-                Ok(())
-            }
-            other => Err(format!("listed: {other:?}")),
+            JobResult::Listed(list) if list.iter().any(|e| e.id == ubol.as_str()) => {}
+            other => return Err(format!("listed: {other:?}")),
         }
+        // EXTP-02: its popup opens and reports a size.
+        let page = unpacked
+            .info
+            .popup
+            .clone()
+            .ok_or("uBlock Origin Lite declares no popup")?;
+        engine.set_activate_popups(false);
+        let popup = ViewId(2);
+        engine.create(
+            popup,
+            ViewKind::Popup,
+            &format!("chrome-extension://{ubol}/{page}"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Core(AppEvent::Ipc { view, body, .. }) = msg
+                    && view == popup
+                    && let Ok(m) = serde_json::from_str::<ipc::PopupMessage>(&body)
+                {
+                    let (w, h) = m.popup_size.clamped();
+                    println!(
+                        "    installed {} {}; popup {page} is {w}x{h}",
+                        unpacked.info.name, unpacked.info.version
+                    );
+                    engine.destroy(popup);
+                    return Ok(());
+                }
+            }
+            pump_once();
+        }
+        Err("the popup never reported its size".into())
+    }
+
+    fn extm_01() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::Extensions.serve_url());
+        let (_, first) = wait_ipc(&rx, view, "the list query")?;
+        expect(first, r#"{"cmd":"listExtensions"}"#)?;
+        let empty = ipc::Reply::Extensions {
+            rows: vec![],
+            message: Some(browser_core::extensions::NONE_INSTALLED.into()),
+        };
+        engine.eval(view, &ipc::reply_script(&empty));
+        engine.eval(
+            view,
+            "window.ipc.postMessage(message.textContent + '|' + message.hidden)",
+        );
+        let (_, shown) = wait_ipc(&rx, view, "the empty message")?;
+        expect(
+            shown,
+            &format!("{}|false", browser_core::extensions::NONE_INSTALLED),
+        )?;
+        let row = |id: &str, name: &str, enabled| ipc::ExtensionRow {
+            id: id.into(),
+            name: name.into(),
+            version: "1.0".into(),
+            enabled,
+        };
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let rows = vec![row(&a, "Alpha", true), row(&b, "Beta", false)];
+        engine.eval(
+            view,
+            &ipc::reply_script(&ipc::Reply::Extensions {
+                rows,
+                message: None,
+            }),
+        );
+        engine.eval(view, "window.ipc.postMessage([...document.querySelectorAll('#rows li')].map(li => li.querySelector('.name').textContent + ':' + li.querySelector('input').checked + ':' + li.querySelector('.url').textContent.length).join(',') + '|' + message.hidden)");
+        let (_, shown) = wait_ipc(&rx, view, "the rows")?;
+        expect(shown, "Alpha:true:32,Beta:false:32|true")?;
+        engine.eval(view, "document.querySelector('#rows li input').click()");
+        let (_, sent) = wait_ipc(&rx, view, "the switch command")?;
+        expect(
+            sent,
+            &format!(r#"{{"cmd":"setExtensionEnabled","id":"{a}","enabled":false}}"#),
+        )?;
+        engine.eval(
+            view,
+            "document.querySelectorAll('#rows li button')[1].click()",
+        );
+        let (_, sent) = wait_ipc(&rx, view, "the remove command")?;
+        expect(sent, &format!(r#"{{"cmd":"removeExtension","id":"{b}"}}"#))
+    }
+
+    fn extm_03() -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WA_INACTIVE, WM_ACTIVATE};
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let extensions = dir.path().join("Extensions");
+        let id = crx::testing::developer_id();
+        let popup_html = br#"<!doctype html><title>Popup</title><body style="margin:0"><div style="width:210px;height:130px">Hi</div></body>"#;
+        let package = crx::testing::Package::new()
+            .file("popup.html", popup_html)
+            .build();
+        let unpacked = browser_core::install::prepare(&id, "1", &Offline(package), &extensions)?;
+        let start = || -> Result<(WebEngine, Profile, Receiver<Msg>), String> {
+            let (tx, rx) = mpsc::channel();
+            let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+            let environment = engine::create_environment(&dir.path().join("Profile"))
+                .map_err(|e| e.to_string())?;
+            let sink = EventSink::new(tx, controls.main);
+            let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+            engine.set_activate_popups(false);
+            engine.set_bounds(win::content_rect(&controls));
+            let profile = Profile::new(engine.shared_profile(), sink);
+            engine.create(ViewId(1), ViewKind::Tab, "about:blank");
+            Ok((engine, profile, rx))
+        };
+        {
+            let (_engine, mut profile, rx) = start()?;
+            profile.add(&id, &unpacked.dir);
+            match wait_job(&rx, "add", |j| matches!(j, JobResult::Added { .. }))? {
+                JobResult::Added { result: Ok(()), .. } => {}
+                other => return Err(format!("add: {other:?}")),
+            }
+            profile.set_enabled(id.as_str(), false);
+            match wait_job(&rx, "disabled", |j| matches!(j, JobResult::Listed(_)))? {
+                JobResult::Listed(l) if l.iter().any(|e| e.id == id.as_str() && !e.enabled) => {}
+                other => return Err(format!("after switching off: {other:?}")),
+            }
+        }
+        // A fresh engine on the same profile: the extension is still off (EXTM-03).
+        let (mut engine, mut profile, rx) = start()?;
+        profile.list();
+        match wait_job(&rx, "list after restart", |j| {
+            matches!(j, JobResult::Listed(_))
+        })? {
+            JobResult::Listed(l) if l.iter().any(|e| e.id == id.as_str() && !e.enabled) => {}
+            other => return Err(format!("after restart: {other:?}")),
+        }
+        profile.set_enabled(id.as_str(), true);
+        wait_job(
+            &rx,
+            "enabled",
+            |j| matches!(j, JobResult::Listed(l) if l.iter().any(|e| e.enabled)),
+        )?;
+
+        // EXTP-02: the popup page loads and reports its content size.
+        let popup = ViewId(2);
+        engine.create(
+            popup,
+            ViewKind::Popup,
+            &format!("chrome-extension://{id}/popup.html"),
+        );
+        let window = engine.popup_window(popup).ok_or("no popup window")?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut size = None;
+        while Instant::now() < deadline && size.is_none() {
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Core(AppEvent::Ipc { view, body, .. }) = msg
+                    && view == popup
+                    && let Ok(m) = serde_json::from_str::<ipc::PopupMessage>(&body)
+                {
+                    size = Some(m.popup_size.clamped());
+                }
+            }
+            pump_once();
+        }
+        if size != Some((210, 130)) {
+            return Err(format!("popup size {size:?}"));
+        }
+        engine.set_popup_size(popup, 210, 130);
+
+        // EXTP-03: losing activation asks the controller to close it.
+        // SAFETY: delivering a message to our own live popup window.
+        unsafe {
+            SendMessageW(
+                window,
+                WM_ACTIVATE,
+                Some(WPARAM(WA_INACTIVE as usize)),
+                Some(LPARAM(0)),
+            )
+        };
+        wait_for(&rx, popup, "popup closed", |e| {
+            *e == EngineEvent::PopupClosed
+        })?;
+        engine.destroy(popup);
+        if engine.popup_window(popup).is_some() {
+            return Err("popup window survived destroy".into());
+        }
+        Ok(())
+    }
+
+    /// Handle the window messages waiting now, then yield briefly.
+    fn pump_once() {
+        let mut msg = MSG::default();
+        // SAFETY: the standard message pump on this thread with a valid out-pointer.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
