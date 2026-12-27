@@ -229,8 +229,13 @@ fn run_window() -> anyhow::Result<()> {
         // The cached engine is loaded now; downloads and rebuilds run in the background
         // (ADB-03, ADB-04, ADB-05).
         let now = SystemClock.unix_ms();
-        let cached = adblock::cached_engine(&paths.adblock);
-        browser.start_adblock(cached, adblock::due(&paths.adblock, now), &mut ports);
+        let lists = browser.settings().filter_lists();
+        let cached = adblock::cached_engine(&paths.adblock, &lists);
+        let due = adblock::due(&paths.adblock, now, &lists);
+        let rows = adblock::statuses(&paths.adblock, &lists);
+        let engine_bytes = cached.as_ref().map_or(0, |b| b.len() as u64);
+        browser.set_filter_rows(rows, engine_bytes);
+        browser.start_adblock(cached, due, &mut ports);
     }
     APP.set(Some(app));
     pump();

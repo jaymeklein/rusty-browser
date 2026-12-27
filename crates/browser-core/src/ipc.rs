@@ -26,6 +26,10 @@ pub enum Command {
     GetSettings,
     /// Save the tab memory times as typed; the browser validates them (MEM-08, MEM-09).
     SaveSettings { suspend: String, discard: String },
+    /// The filter lists and their state (FLT-01).
+    ListFilters,
+    /// Add a filter list by the URL the user typed (FLT-03).
+    AddFilterList { url: String },
     /// Install from a store link or ID (EXT-02, EXT-03).
     InstallExtension { input: String },
     /// List installed extensions (EXTM-01, EXTM-02).
@@ -114,6 +118,17 @@ pub enum Reply {
         error: Option<String>,
         /// The last save was applied.
         saved: bool,
+    },
+    /// The filter lists section of the settings page (FLT-01).
+    #[serde(rename_all = "camelCase")]
+    FilterLists {
+        rows: Vec<crate::adblock::ListStatus>,
+        /// "Filter engine: N MB", in tenths of a MB.
+        engine_mb: String,
+        /// Why the last add was refused (FLT-03).
+        error: Option<String>,
+        /// A refresh is running (FLT-04).
+        updating: bool,
     },
     /// An install message for the extensions page (EXT-03, EXT-10, EXT-11, EXT-13, EXT-14).
     Notice { text: String },

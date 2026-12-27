@@ -113,7 +113,7 @@ pub enum JobResult {
         result: Result<(), String>,
     },
     /// A filter-list refresh finished: a new engine, no change, or why it failed (ADB-03…ADB-06).
-    FilterEngine(Result<crate::adblock::Refreshed, String>),
+    FilterEngine(Result<crate::adblock::Report, String>),
 }
 
 /// Extensions menu entries (EXTP-01).
@@ -182,6 +182,17 @@ pub struct Browser {
     popup: Option<ViewId>,
     /// Shared with the engine's synchronous request handler; borrowed only for one call.
     blocker: Rc<RefCell<AdBlocker>>,
+    filters: FilterState,
+}
+
+/// The filter-list job and what the settings page shows (FLT-01, FLT-04).
+#[derive(Debug, Default)]
+struct FilterState {
+    running: bool,
+    /// A job asked for while one runs: the largest fetch and whether to rebuild.
+    queued: Option<(adblock::Fetch, bool)>,
+    rows: Vec<adblock::ListStatus>,
+    engine_bytes: u64,
 }
 
 impl Browser {
@@ -276,18 +287,28 @@ impl Browser {
                 return;
             }
             JobResult::FilterEngine(result) => {
+                self.filters.running = false;
                 match result {
-                    Ok(adblock::Refreshed::Engine(bytes)) => {
-                        if let Err(e) = self.blocker.borrow_mut().load(&bytes) {
-                            tracing::error!("a freshly built filter engine failed to load: {e}");
+                    Ok(report) => {
+                        if let Some(bytes) = report.engine {
+                            if let Err(e) = self.blocker.borrow_mut().load(&bytes) {
+                                tracing::error!(
+                                    "a freshly built filter engine failed to load: {e}"
+                                );
+                            }
                         }
+                        self.filters.rows = report.rows;
+                        self.filters.engine_bytes = report.engine_bytes;
                     }
-                    Ok(adblock::Refreshed::Unchanged) => {}
                     Err(e) => tracing::warn!("filter lists: {e}"),
                 }
                 if !self.blocker.borrow().is_loaded() {
                     out.shell.set_status(adblock::UNAVAILABLE);
                 }
+                if let Some((fetch, rebuild)) = self.filters.queued.take() {
+                    self.filter_job(fetch, rebuild, out);
+                }
+                self.send_filters(None, out);
                 return;
             }
             JobResult::Removed { id, result } => {
@@ -330,11 +351,16 @@ impl Browser {
     }
 
     fn to_extension_pages(&self, reply: &Reply, out: &mut Ports<'_>) {
+        self.to_pages(Page::Extensions, reply, out);
+    }
+
+    /// Send `reply` to every open tab showing `page`.
+    fn to_pages(&self, page: Page, reply: &Reply, out: &mut Ports<'_>) {
         let script = ipc::reply_script(reply);
         let pages: Vec<ViewId> = self
             .tabs
             .iter()
-            .filter(|t| internal::page_of(&t.url) == Some(Page::Extensions))
+            .filter(|t| internal::page_of(&t.url) == Some(page))
             .filter_map(|t| t.view)
             .collect();
         for view in pages {
@@ -619,6 +645,16 @@ impl Browser {
                 }
                 self.bookmarks_reply()
             }
+            Command::ListFilters => self.filters_reply(None),
+            Command::AddFilterList { url } => match self.settings.add_list(&url) {
+                Ok(_) => {
+                    self.dirty.insert(StoreId::Settings);
+                    self.flush(out);
+                    self.filter_job(adblock::Fetch::MissingOnly, false, out);
+                    self.filters_reply(None)
+                }
+                Err(e) => self.filters_reply(Some(e)),
+            },
             Command::InstallExtension { input } => {
                 self.install(&input, out);
                 return;
@@ -681,6 +717,62 @@ impl Browser {
             .is_empty()
             .then(|| bookmarks::EMPTY_MESSAGE.to_owned());
         Reply::Bookmarks { rows, message }
+    }
+
+    fn filters_reply(&self, error: Option<&str>) -> Reply {
+        let lists = self.settings.filter_lists();
+        // Lists the last job has not reported on yet (a list just added) show as pending.
+        let rows = lists
+            .iter()
+            .map(|l| {
+                self.filters
+                    .rows
+                    .iter()
+                    .find(|r| r.url == l.url)
+                    .cloned()
+                    .map(|mut r| {
+                        r.enabled = l.enabled;
+                        r
+                    })
+                    .unwrap_or_else(|| adblock::ListStatus {
+                        url: l.url.clone(),
+                        title: crate::filters::title("", &l.url),
+                        enabled: l.enabled,
+                        default: crate::filters::is_default(&l.url),
+                        rules: None,
+                        updated_at: 0,
+                        error: None,
+                    })
+            })
+            .collect();
+        Reply::FilterLists {
+            rows,
+            engine_mb: format!("{:.1}", self.filters.engine_bytes as f64 / 1_048_576.0),
+            error: error.map(str::to_owned),
+            updating: self.filters.running,
+        }
+    }
+
+    fn send_filters(&self, error: Option<&str>, out: &mut Ports<'_>) {
+        self.to_pages(Page::Settings, &self.filters_reply(error), out);
+    }
+
+    /// Start a filter-list job, or queue it behind the running one (FLT-04).
+    fn filter_job(&mut self, fetch: adblock::Fetch, rebuild: bool, out: &mut Ports<'_>) {
+        if self.filters.running {
+            let (f, r) = self.filters.queued.unwrap_or((fetch, rebuild));
+            self.filters.queued = Some((f.max(fetch), r || rebuild));
+            return;
+        }
+        self.filters.running = true;
+        out.jobs
+            .filter_lists(self.settings.filter_lists(), fetch, rebuild);
+    }
+
+    /// The rows saved by the last refresh, shown until the first job reports (FLT-01).
+    pub fn set_filter_rows(&mut self, rows: Vec<adblock::ListStatus>, engine_bytes: u64) {
+        self.filters.rows = rows;
+        self.filters.engine_bytes = engine_bytes;
     }
 
     fn settings_reply(&self, error: Option<&str>, saved: bool) -> Reply {
@@ -779,7 +871,12 @@ impl Browser {
             None => false,
         };
         if due || !loaded {
-            out.jobs.filter_lists(due, !loaded);
+            let fetch = if due {
+                adblock::Fetch::Due
+            } else {
+                adblock::Fetch::MissingOnly
+            };
+            self.filter_job(fetch, !loaded, out);
         }
     }
 
@@ -2047,5 +2144,162 @@ mod tests {
             Some(1)
         );
         assert_eq!(rig.shell.status, "");
+    }
+
+    fn filter_report(lists: &[(&str, &str)], rows: Vec<crate::adblock::ListStatus>) -> JobResult {
+        let texts: Vec<(String, crate::filters::Format)> = lists
+            .iter()
+            .map(|(_, t)| ((*t).to_owned(), crate::filters::detect(t)))
+            .collect();
+        let engine = crate::adblock::build(&texts).serialize();
+        JobResult::FilterEngine(Ok(crate::adblock::Report {
+            engine_bytes: engine.len() as u64,
+            engine: Some(engine),
+            rows,
+        }))
+    }
+
+    const HOSTS_LIST: &str = "https://lists.example/hosts.txt";
+
+    #[test]
+    fn flt_01_the_settings_page_lists_every_filter_list_with_its_state() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"listFilters"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["kind"], "filterLists");
+        let rows = reply["rows"].as_array().expect("rows");
+        let titles: Vec<&str> = rows
+            .iter()
+            .map(|r| r["title"].as_str().expect("title"))
+            .collect();
+        assert_eq!(
+            titles,
+            crate::filters::DEFAULTS
+                .iter()
+                .map(|(_, t)| *t)
+                .collect::<Vec<_>>()
+        );
+        for row in rows {
+            assert_eq!(row["enabled"], true);
+            assert_eq!(row["default"], true);
+            assert_eq!(row["rules"], serde_json::Value::Null, "not downloaded yet");
+        }
+        assert_eq!(reply["engineMb"], "0.0");
+        // A finished refresh fills in each list's title, rule count, update time and error.
+        let row = crate::adblock::ListStatus {
+            url: crate::filters::DEFAULTS[0].0.to_owned(),
+            title: "EasyList".into(),
+            enabled: true,
+            default: true,
+            rules: Some(2),
+            updated_at: 1_700_000_000_000,
+            error: Some("Download failed: HTTP 503".into()),
+        };
+        let done = JobResult::FilterEngine(Ok(crate::adblock::Report {
+            engine: None,
+            rows: vec![row],
+            engine_bytes: 3_250_000,
+        }));
+        b.handle(AppEvent::Job(done), &mut rig.ports());
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["rows"][0]["rules"], 2);
+        assert_eq!(reply["rows"][0]["updatedAt"], 1_700_000_000_000_i64);
+        assert_eq!(reply["rows"][0]["error"], "Download failed: HTTP 503");
+        assert_eq!(reply["engineMb"], "3.1", "3,250,000 bytes in MB");
+        assert_eq!(reply["updating"], false);
+    }
+
+    #[test]
+    fn flt_03_flt_04_an_added_list_is_saved_and_blocks_once_the_background_job_ends() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        let body = format!(r#"{{"cmd":"addFilterList","url":" {HOSTS_LIST} "}}"#);
+        let view = ipc(&mut b, &mut rig, INTERNAL_SETTINGS, &body);
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["error"], serde_json::Value::Null);
+        assert_eq!(
+            reply["updating"], true,
+            "the page shows the refresh running"
+        );
+        let last = reply["rows"]
+            .as_array()
+            .expect("rows")
+            .last()
+            .cloned()
+            .expect("row");
+        assert_eq!(last["url"], HOSTS_LIST);
+        assert_eq!(
+            (last["enabled"].clone(), last["default"].clone()),
+            (true.into(), false.into())
+        );
+        let saved = rig.storage.json(StoreId::Settings.file());
+        assert_eq!(saved["filter_lists"].as_array().expect("saved").len(), 7);
+        assert_eq!(
+            rig.jobs.filter_lists,
+            vec![(crate::adblock::Fetch::MissingOnly, false)],
+            "only the new list is downloaded"
+        );
+        assert!(rig.jobs.filter_sets[0].iter().any(|l| l.url == HOSTS_LIST));
+        // Pages keep loading meanwhile, with the old engine (none here).
+        let page = crate::adblock::Source::Document("https://news.example/");
+        assert!(!b.blocker().borrow().should_block(
+            "https://ads.example/a.js",
+            page.clone(),
+            "script"
+        ));
+        let done = filter_report(&[(HOSTS_LIST, "0.0.0.0 ads.example\n")], vec![]);
+        b.handle(AppEvent::Job(done), &mut rig.ports());
+        assert!(
+            b.blocker()
+                .borrow()
+                .should_block("https://ads.example/a.js", page, "script")
+        );
+        assert_eq!(last_reply(&rig, view)["updating"], false);
+    }
+
+    #[test]
+    fn flt_03_a_bad_or_repeated_address_is_refused_and_nothing_changes() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        for (url, message) in [
+            (
+                "ftp://lists.example/a.txt",
+                "Enter an http:// or https:// address",
+            ),
+            ("lists.example", "Enter an http:// or https:// address"),
+            (crate::filters::DEFAULTS[2].0, "That list is already added"),
+        ] {
+            let body = serde_json::json!({ "cmd": "addFilterList", "url": url }).to_string();
+            let view = ipc(&mut b, &mut rig, INTERNAL_SETTINGS, &body);
+            assert_eq!(last_reply(&rig, view)["error"], message, "{url}");
+        }
+        assert!(rig.jobs.filter_lists.is_empty());
+        assert_eq!(b.settings().filter_lists, None, "the set is unchanged");
+    }
+
+    #[test]
+    fn flt_04_one_refresh_runs_at_a_time_and_a_later_change_follows_it() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        for url in [HOSTS_LIST, "https://lists.example/second.txt"] {
+            let body = serde_json::json!({ "cmd": "addFilterList", "url": url }).to_string();
+            ipc(&mut b, &mut rig, INTERNAL_SETTINGS, &body);
+        }
+        assert_eq!(rig.jobs.filter_lists.len(), 1, "the second waits");
+        b.handle(AppEvent::Job(filter_report(&[], vec![])), &mut rig.ports());
+        assert_eq!(rig.jobs.filter_lists.len(), 2, "then runs");
+        assert!(
+            rig.jobs.filter_sets[1]
+                .iter()
+                .any(|l| l.url == "https://lists.example/second.txt")
+        );
+        b.handle(AppEvent::Job(filter_report(&[], vec![])), &mut rig.ports());
+        assert_eq!(rig.jobs.filter_lists.len(), 2, "nothing more is queued");
     }
 }

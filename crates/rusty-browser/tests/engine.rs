@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 17] = [
+        let scenarios: [Scenario; 19] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -47,6 +47,14 @@ mod windows_only {
             (
                 "SESS-01 the profile folder holds browsing data and survives engine shutdown",
                 sess_01,
+            ),
+            (
+                "FLT-05 FLT-04 a downloaded hosts list blocks its hosts in the engine",
+                flt_05,
+            ),
+            (
+                "FLT-01 FLT-03 the settings page shows each list and sends an added URL",
+                flt_01,
             ),
             (
                 "NAV-09 NAV-07 NAV-06 the engine reports URL, load and history changes, and goes back",
@@ -424,6 +432,8 @@ mod windows_only {
         engine.create(view, ViewKind::Tab, &Page::Settings.serve_url());
         let (_, first) = wait_ipc(&rx, view, "the settings query")?;
         expect(first, r#"{"cmd":"getSettings"}"#)?;
+        let (_, second) = wait_ipc(&rx, view, "the filter lists query")?;
+        expect(second, r#"{"cmd":"listFilters"}"#)?;
         let reply = ipc::Reply::Settings {
             suspend: 7,
             discard: 20,
@@ -448,6 +458,70 @@ mod windows_only {
         expect(
             sent,
             r#"{"cmd":"saveSettings","suspend":"abc","discard":"20"}"#,
+        )
+    }
+
+    fn flt_01() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::Settings.serve_url());
+        wait_ipc(&rx, view, "the settings query")?;
+        wait_ipc(&rx, view, "the filter lists query")?;
+        let row = |title: &str, rules, updated_at, error: Option<&str>| {
+            browser_core::adblock::ListStatus {
+                url: format!("https://lists.example/{title}.txt"),
+                title: title.to_owned(),
+                enabled: true,
+                default: false,
+                rules,
+                updated_at,
+                error: error.map(str::to_owned),
+            }
+        };
+        let reply = ipc::Reply::FilterLists {
+            rows: vec![
+                row("Hosts", Some(1234), 1_700_000_000_000, None),
+                row("Broken", None, 0, Some("Download failed: HTTP 404")),
+            ],
+            engine_mb: "9.5".into(),
+            error: None,
+            updating: true,
+        };
+        engine.eval(view, &ipc::reply_script(&reply));
+        engine.eval(
+            view,
+            "window.ipc.postMessage([engine.textContent, ...[...lists.children].map(li => [...li.children].map(c => c.textContent.replace(/Updated .*/, 'Updated <time>')).join(' / '))].join('|'))",
+        );
+        let (_, shown) = wait_ipc(&rx, view, "the shown lists")?;
+        expect(
+            shown,
+            "Filter engine: 9.5 MB (updating…)|Hosts / https://lists.example/Hosts.txt / 1,234 rules · Updated <time>|Broken / https://lists.example/Broken.txt / Not downloaded yet / Download failed: HTTP 404",
+        )?;
+        engine.eval(
+            view,
+            "url.value = 'https://lists.example/new.txt'; document.getElementById('add').requestSubmit()",
+        );
+        let (_, sent) = wait_ipc(&rx, view, "the add command")?;
+        expect(
+            sent,
+            r#"{"cmd":"addFilterList","url":"https://lists.example/new.txt"}"#,
+        )?;
+        let refused = ipc::Reply::FilterLists {
+            rows: vec![],
+            engine_mb: "9.5".into(),
+            error: Some("That list is already added".into()),
+            updating: false,
+        };
+        engine.eval(view, &ipc::reply_script(&refused));
+        engine.eval(
+            view,
+            "window.ipc.postMessage(added.textContent + '|' + url.value)",
+        );
+        let (_, shown) = wait_ipc(&rx, view, "the refusal")?;
+        expect(
+            shown,
+            "That list is already added|https://lists.example/new.txt",
         )
     }
 
@@ -1091,6 +1165,79 @@ mod windows_only {
         Ok((format!("http://localhost:{port}"), hits))
     }
 
+    /// A local server that answers every path with `text` as plain text.
+    fn serve_text(text: &'static str) -> Result<String, String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let base = format!(
+            "http://{}",
+            listener.local_addr().map_err(|e| e.to_string())?
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+            }
+        });
+        Ok(base)
+    }
+
+    fn flt_05() -> Outcome {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        // One server answers the page, its scripts and the list itself.
+        let page = r#"<!doctype html><title>hosts</title><p>news</p>"#;
+        let (base, hits) = serve_counting(page)?;
+        let port = base.rsplit(':').next().unwrap_or_default().to_owned();
+        let list_base = serve_text(
+            "# Pi-hole style\n127.0.0.1 localhost\n0.0.0.0 blocked.localhost\n*.wild.localhost\n",
+        )?;
+        let set = vec![browser_core::filters::FilterList {
+            url: format!("{list_base}/"),
+            enabled: true,
+        }];
+        let downloader = rusty_browser::net::UreqDownloader::default();
+        let report = browser_core::adblock::refresh(
+            &dir.path().join("adblock"),
+            &downloader,
+            1,
+            &set,
+            browser_core::adblock::Fetch::MissingOnly,
+            false,
+        )?;
+        let row = report.rows.first().ok_or("no row")?;
+        if row.rules != Some(2) {
+            return Err(format!("the list was read as {row:?}"));
+        }
+        let mut blocker = browser_core::adblock::AdBlocker::default();
+        blocker.load(&report.engine.ok_or("no engine")?)?;
+        let (mut engine, rx) = engine_with_events(&dir.path().join("profile"))?;
+        engine.set_blocker(Rc::new(RefCell::new(blocker)));
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &format!("{base}/"));
+        wait_for(&rx, view, "load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+        let probe = format!(
+            "Promise.all(['http://blocked.localhost:{port}/a.js', 'http://x.wild.localhost:{port}/b.js', '/c.js'].map(u => fetch(u).then(r => 'ok', e => 'blocked'))).then(r => window.ipc.postMessage(r.join('|')))"
+        );
+        engine.eval(view, &probe);
+        let (_, result) = wait_ipc(&rx, view, "the probe")?;
+        expect(result, "blocked|blocked|ok")?;
+        let asked = hits.lock().map_err(|e| e.to_string())?.clone();
+        if asked.iter().any(|p| p == "/a.js" || p == "/b.js") {
+            return Err(format!("a blocked host reached the server: {asked:?}"));
+        }
+        Ok(())
+    }
+
     fn adb_01() -> Outcome {
         use std::cell::RefCell;
         use std::rc::Rc;
@@ -1171,8 +1318,16 @@ mod windows_only {
         drop(plain);
         let downloader = rusty_browser::net::UreqDownloader::default();
         let lists = dir.path().join("adblock");
-        let built = browser_core::adblock::refresh(&lists, &downloader, 1, true, false)?;
-        let browser_core::adblock::Refreshed::Engine(bytes) = built else {
+        let set = browser_core::settings::Settings::default().filter_lists();
+        let built = browser_core::adblock::refresh(
+            &lists,
+            &downloader,
+            1,
+            &set,
+            browser_core::adblock::Fetch::All,
+            false,
+        )?;
+        let Some(bytes) = built.engine else {
             return Err("no engine built".into());
         };
         let mut blocker = browser_core::adblock::AdBlocker::default();
@@ -1180,7 +1335,7 @@ mod windows_only {
         let (mut engine, rx) = engine_with_events(&dir.path().join("blocking"))?;
         engine.set_blocker(Rc::new(RefCell::new(blocker)));
         let with = percent(&score(&mut engine, &rx, ViewId(1))?)?;
-        println!("    without the blocker {without}%, with EasyList + EasyPrivacy {with}%");
+        println!("    without the blocker {without}%, with the default lists {with}%");
         if with > without {
             Ok(())
         } else {

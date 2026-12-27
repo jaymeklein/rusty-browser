@@ -1,4 +1,5 @@
-//! The ad blocker: Brave's adblock-rust engine over EasyList and EasyPrivacy (ADB-01…ADB-10).
+//! The ad blocker: Brave's adblock-rust engine over the user's filter lists (ADB-01…ADB-10,
+//! FLT-01…FLT-14).
 //!
 //! [`AdBlocker`] answers the engine's synchronous request checks and gives the hide stylesheet
 //! for a page. [`refresh`] runs on a worker: it downloads the lists, builds the engine, and
@@ -9,17 +10,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::filters::{self, FilterList, Format};
 use crate::install::{Downloader, Fetched, NetError};
 use crate::store;
-
-/// The lists, in the order they are fetched (ADB-03).
-pub const LISTS: [(&str, &str); 2] = [
-    ("https://easylist.to/easylist/easylist.txt", "easylist.txt"),
-    (
-        "https://easylist.to/easylist/easyprivacy.txt",
-        "easyprivacy.txt",
-    ),
-];
 
 /// Largest filter list downloaded (ADB-06).
 pub const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
@@ -41,14 +34,31 @@ pub const ENGINE_VERSION: &str = concat!("adblock-0.14.0+", env!("CARGO_PKG_VERS
 /// as a network error without reaching any server (ADB-01, spec Q21).
 pub const BLOCKED_URI: &str = "http://0.0.0.0/";
 
-/// `lists.json`: when the lists were fetched and the ETag of each (ADB-04).
+/// One list's cached copy, by URL in `lists.json` (FLT-01, FLT-04).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListCache {
+    /// The file name under the ad-block folder.
+    pub file: String,
+    pub etag: Option<String>,
+    pub title: String,
+    pub rules: usize,
+    pub format: Format,
+    /// Unix milliseconds of the last successful download; 0 before the first.
+    pub updated_at: i64,
+    pub error: Option<String>,
+}
+
+/// `lists.json`: when the lists were last checked, and each list's cache (ADB-04, FLT-10).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ListsState {
-    /// Unix milliseconds of the last successful fetch; 0 when never fetched.
+    /// Unix milliseconds of the last check of every enabled list; 0 when never.
     pub fetched_at: i64,
     pub engine_version: String,
-    pub etags: BTreeMap<String, String>,
+    /// The enabled list URLs the cached engine was built from, sorted.
+    pub engine_lists: Vec<String>,
+    pub lists: BTreeMap<String, ListCache>,
 }
 
 impl ListsState {
@@ -56,6 +66,75 @@ impl ListsState {
     pub fn needs_fetch(&self, now_ms: i64) -> bool {
         self.fetched_at == 0 || now_ms - self.fetched_at > REFRESH_AFTER_MS
     }
+}
+
+/// The cache file of a list: a hash of its URL, so any URL is a safe file name.
+pub fn list_file(url: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(url.as_bytes());
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("list-{hex}.txt")
+}
+
+/// What to download in a refresh (FLT-04, FLT-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fetch {
+    /// Only enabled lists with no cached copy.
+    MissingOnly,
+    /// Every enabled list when the last check is 7 days old, else only the missing ones.
+    Due,
+    /// Every enabled list now ("Update now").
+    All,
+}
+
+/// One list as the settings page shows it (FLT-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListStatus {
+    pub url: String,
+    pub title: String,
+    pub enabled: bool,
+    pub default: bool,
+    pub rules: Option<usize>,
+    pub updated_at: i64,
+    pub error: Option<String>,
+}
+
+/// The rows for `lists`, from what is cached in `dir`.
+pub fn statuses(dir: &Path, lists: &[FilterList]) -> Vec<ListStatus> {
+    let state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
+    rows(&state, lists)
+}
+
+fn rows(state: &ListsState, lists: &[FilterList]) -> Vec<ListStatus> {
+    lists
+        .iter()
+        .map(|l| {
+            let cache = state.lists.get(&l.url);
+            ListStatus {
+                url: l.url.clone(),
+                title: cache
+                    .map(|c| c.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| filters::title("", &l.url)),
+                enabled: l.enabled,
+                default: filters::is_default(&l.url),
+                rules: cache.filter(|c| c.updated_at > 0).map(|c| c.rules),
+                updated_at: cache.map_or(0, |c| c.updated_at),
+                error: cache.and_then(|c| c.error.clone()),
+            }
+        })
+        .collect()
+}
+
+fn enabled_urls(lists: &[FilterList]) -> Vec<String> {
+    let mut urls: Vec<String> = lists
+        .iter()
+        .filter(|l| l.enabled)
+        .map(|l| l.url.clone())
+        .collect();
+    urls.sort();
+    urls
 }
 
 /// WebView2's resource contexts, by their numeric value, as adblock request types
@@ -105,8 +184,13 @@ impl std::fmt::Debug for AdBlocker {
 impl AdBlocker {
     /// An engine straight from filter text, for tests.
     pub fn from_rules(rules: &str) -> Self {
+        Self::from_lists(&[(rules.to_owned(), Format::Adblock)])
+    }
+
+    /// An engine from list texts and their formats, for tests.
+    pub fn from_lists(lists: &[(String, Format)]) -> Self {
         Self {
-            engine: Some(build(&[rules.to_owned()])),
+            engine: Some(build(lists)),
             paused: BTreeSet::new(),
         }
     }
@@ -207,82 +291,138 @@ pub fn host_of(page: &str) -> Option<String> {
     url.host_str().map(str::to_ascii_lowercase)
 }
 
-fn build(texts: &[String]) -> ::adblock::Engine {
+pub(crate) fn build(lists: &[(String, Format)]) -> ::adblock::Engine {
     let mut set = ::adblock::lists::FilterSet::new(false);
-    for text in texts {
-        set.add_filter_list(text.clone(), ::adblock::lists::ParseOptions::default());
+    for (text, format) in lists {
+        let engine_format = match format {
+            Format::Adblock => ::adblock::lists::FilterFormat::Standard,
+            Format::Hosts => ::adblock::lists::FilterFormat::Hosts,
+        };
+        set.add_filter_list(
+            filters::prepare(text, *format),
+            ::adblock::lists::ParseOptions {
+                format: engine_format,
+                ..::adblock::lists::ParseOptions::default()
+            },
+        );
     }
     ::adblock::Engine::new_with_filter_set(set)
 }
 
 /// What a refresh produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Refreshed {
-    /// A new engine, serialized; it has been saved to disk.
-    Engine(Vec<u8>),
-    /// The lists had not changed and the cached engine is current.
-    Unchanged,
+pub struct Report {
+    /// A new engine, serialized and saved to disk; `None` when the cached one is current.
+    pub engine: Option<Vec<u8>>,
+    pub rows: Vec<ListStatus>,
+    /// The size of the engine in use, serialized (FLT-01).
+    pub engine_bytes: u64,
 }
 
-/// Bring the cached lists and engine in `dir` up to date (ADB-03, ADB-04, ADB-05, ADB-06).
+/// Bring the cached lists and engine in `dir` up to date for `lists` (ADB-03…ADB-06, FLT-04).
 ///
-/// With `fetch`, each list is downloaded with its stored ETag; a 304 keeps the stored text. The
-/// engine is rebuilt from the stored text when any list changed, when it is missing or from
-/// another version, or when `rebuild` is set (the cached one failed to load). A failed
+/// `fetch` says which enabled lists are downloaded, each with its stored ETag; a 304 keeps the
+/// stored text. The engine is rebuilt from the cached text of the enabled lists when any list
+/// changed, when the enabled set differs from the one it was built from, when it is missing or
+/// from another version, or when `rebuild` is set (the cached one failed to load). A failed
 /// download leaves the cache as it was.
 pub fn refresh(
     dir: &Path,
     downloader: &dyn Downloader,
     now_ms: i64,
-    fetch: bool,
+    lists: &[FilterList],
+    fetch: Fetch,
     rebuild: bool,
-) -> Result<Refreshed, String> {
+) -> Result<Report, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
-    let mut changed = false;
-    if fetch {
-        let mut fetched = Vec::new();
-        for (url, file) in LISTS {
-            let have_text = dir.join(file).exists();
-            let etag = state
-                .etags
-                .get(url)
-                .filter(|_| have_text)
-                .map(String::as_str);
-            match downloader.fetch(url, etag, MAX_LIST_BYTES) {
-                Ok(Fetched::NotModified) => {}
-                Ok(Fetched::Body { bytes, etag }) => fetched.push((url, file, bytes, etag)),
-                Err(e) => return Err(describe(url, &e)),
-            }
+    let enabled = enabled_urls(lists);
+    let missing = |state: &ListsState, url: &str| {
+        state
+            .lists
+            .get(url)
+            .is_none_or(|c| c.updated_at == 0 || !dir.join(&c.file).exists())
+    };
+    let everything = match fetch {
+        Fetch::All => true,
+        Fetch::Due => state.needs_fetch(now_ms),
+        Fetch::MissingOnly => false,
+    };
+    let wanted: Vec<&String> = enabled
+        .iter()
+        .filter(|u| everything || missing(&state, u))
+        .collect();
+    let mut fetched = Vec::new();
+    for url in &wanted {
+        let file = list_file(url);
+        let etag = state
+            .lists
+            .get(*url)
+            .filter(|c| dir.join(&c.file).exists())
+            .and_then(|c| c.etag.as_deref());
+        match downloader.fetch(url, etag, MAX_LIST_BYTES) {
+            Ok(Fetched::NotModified) => {}
+            Ok(Fetched::Body { bytes, etag }) => fetched.push(((*url).clone(), file, bytes, etag)),
+            Err(e) => return Err(describe(url, &e)),
         }
-        // Every list arrived: only now is the cache changed.
-        for (url, file, bytes, etag) in fetched {
-            store::atomic_write(&dir.join(file), &bytes).map_err(|e| e.to_string())?;
-            match etag {
-                Some(etag) => state.etags.insert(url.to_owned(), etag),
-                None => state.etags.remove(url),
-            };
-            changed = true;
-        }
+    }
+    // Every list arrived: only now is the cache changed.
+    let changed = !fetched.is_empty();
+    for (url, file, bytes, etag) in fetched {
+        store::atomic_write(&dir.join(&file), &bytes).map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&bytes);
+        let format = filters::detect(&text);
+        state.lists.insert(
+            url.clone(),
+            ListCache {
+                file,
+                etag,
+                title: filters::title(&text, &url),
+                rules: filters::rule_count(&text, format),
+                format,
+                updated_at: now_ms,
+                error: None,
+            },
+        );
+    }
+    if everything {
         state.fetched_at = now_ms;
     }
-    let stale = state.engine_version != ENGINE_VERSION || !dir.join(ENGINE_FILE).exists();
-    let result = if changed || stale || rebuild {
+    let stale = state.engine_version != ENGINE_VERSION
+        || state.engine_lists != enabled
+        || !dir.join(ENGINE_FILE).exists();
+    let engine = if changed || stale || rebuild {
         let mut texts = Vec::new();
-        for (_, file) in LISTS {
-            let bytes = std::fs::read(dir.join(file)).map_err(|_| UNAVAILABLE.to_owned())?;
-            texts.push(String::from_utf8_lossy(&bytes).into_owned());
+        for url in &enabled {
+            let Some(cache) = state.lists.get(url) else {
+                continue;
+            };
+            if let Ok(bytes) = std::fs::read(dir.join(&cache.file)) {
+                texts.push((String::from_utf8_lossy(&bytes).into_owned(), cache.format));
+            }
+        }
+        if texts.is_empty() && !enabled.is_empty() {
+            return Err(UNAVAILABLE.to_owned());
         }
         let serialized = build(&texts).serialize();
         store::atomic_write(&dir.join(ENGINE_FILE), &serialized).map_err(|e| e.to_string())?;
         state.engine_version = ENGINE_VERSION.to_owned();
-        Refreshed::Engine(serialized)
+        state.engine_lists = enabled;
+        Some(serialized)
     } else {
-        Refreshed::Unchanged
+        None
     };
     let json = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
     store::atomic_write(&dir.join(STATE_FILE), &json).map_err(|e| e.to_string())?;
-    Ok(result)
+    let engine_bytes = match &engine {
+        Some(bytes) => bytes.len() as u64,
+        None => std::fs::metadata(dir.join(ENGINE_FILE)).map_or(0, |m| m.len()),
+    };
+    Ok(Report {
+        engine,
+        rows: rows(&state, lists),
+        engine_bytes,
+    })
 }
 
 fn describe(url: &str, error: &NetError) -> String {
@@ -293,19 +433,26 @@ fn describe(url: &str, error: &NetError) -> String {
     format!("{url}: {error}")
 }
 
-/// The cached engine, when one exists for this build's engine format (ADB-05).
-pub fn cached_engine(dir: &Path) -> Option<Vec<u8>> {
+/// The cached engine, when one exists for this build's engine format and for exactly the
+/// enabled lists (ADB-05, FLT-04).
+pub fn cached_engine(dir: &Path, lists: &[FilterList]) -> Option<Vec<u8>> {
     let state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
-    if state.engine_version != ENGINE_VERSION {
+    if state.engine_version != ENGINE_VERSION || state.engine_lists != enabled_urls(lists) {
         return None;
     }
     std::fs::read(dir.join(ENGINE_FILE)).ok()
 }
 
-/// Whether the cached lists are due for a download (ADB-03, ADB-04).
-pub fn due(dir: &Path, now_ms: i64) -> bool {
+/// Whether the enabled lists are due for a download (ADB-03, ADB-04).
+pub fn due(dir: &Path, now_ms: i64, lists: &[FilterList]) -> bool {
     let state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
-    state.needs_fetch(now_ms) || LISTS.iter().any(|(_, f)| !dir.join(f).exists())
+    state.needs_fetch(now_ms)
+        || lists.iter().filter(|l| l.enabled).any(|l| {
+            state
+                .lists
+                .get(&l.url)
+                .is_none_or(|c| !dir.join(&c.file).exists())
+        })
 }
 
 #[cfg(test)]
@@ -469,15 +616,32 @@ mod tests {
 
     const DAY: i64 = 24 * 60 * 60 * 1000;
 
+    use crate::filters::DEFAULTS;
+
+    /// The two lists of the original ad blocker, both enabled.
+    fn two() -> Vec<FilterList> {
+        DEFAULTS[..2]
+            .iter()
+            .map(|(url, _)| FilterList {
+                url: (*url).to_owned(),
+                enabled: true,
+            })
+            .collect()
+    }
+
     #[test]
     fn adb_03_a_first_start_downloads_both_lists_builds_and_saves_the_engine() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(due(dir.path(), 1_000));
+        assert!(due(dir.path(), 1_000, &two()));
         let lists = Lists::new(vec![
-            (LISTS[0].0, body("||ads.example^\n", "e1")),
-            (LISTS[1].0, body("||tracker.example^\n", "p1")),
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("||tracker.example^\n", "p1")),
         ]);
-        let Ok(Refreshed::Engine(bytes)) = refresh(dir.path(), &lists, 1_000, true, false) else {
+        let Ok(Report {
+            engine: Some(bytes),
+            ..
+        }) = refresh(dir.path(), &lists, 1_000, &two(), Fetch::Due, false)
+        else {
             panic!("no engine built");
         };
         let asked: Vec<_> = lists
@@ -489,8 +653,8 @@ mod tests {
         assert_eq!(
             asked,
             vec![
-                (LISTS[0].0.to_owned(), None, 16 * 1024 * 1024),
-                (LISTS[1].0.to_owned(), None, 16 * 1024 * 1024),
+                (DEFAULTS[0].0.to_owned(), None, 16 * 1024 * 1024),
+                (DEFAULTS[1].0.to_owned(), None, 16 * 1024 * 1024),
             ]
         );
         let mut blocker = AdBlocker::default();
@@ -500,28 +664,27 @@ mod tests {
             Source::Document(PAGE),
             "script"
         ));
-        assert_eq!(cached_engine(dir.path()), Some(bytes));
-        assert!(!due(dir.path(), 1_000 + DAY));
+        assert_eq!(cached_engine(dir.path(), &two()), Some(bytes));
+        assert!(!due(dir.path(), 1_000 + DAY, &two()));
     }
 
     #[test]
     fn adb_04_after_seven_days_lists_are_fetched_with_their_etag_and_304_keeps_the_engine() {
         let dir = tempfile::tempdir().expect("tempdir");
         let first = Lists::new(vec![
-            (LISTS[0].0, body("||ads.example^\n", "e1")),
-            (LISTS[1].0, body("||t.example^\n", "p1")),
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("||t.example^\n", "p1")),
         ]);
-        refresh(dir.path(), &first, 1, true, false).expect("first");
-        assert!(!due(dir.path(), 1 + 7 * DAY));
-        assert!(due(dir.path(), 2 + 7 * DAY));
+        refresh(dir.path(), &first, 1, &two(), Fetch::Due, false).expect("first");
+        assert!(!due(dir.path(), 1 + 7 * DAY, &two()));
+        assert!(due(dir.path(), 2 + 7 * DAY, &two()));
         let again = Lists::new(vec![
-            (LISTS[0].0, Ok(Fetched::NotModified)),
-            (LISTS[1].0, Ok(Fetched::NotModified)),
+            (DEFAULTS[0].0, Ok(Fetched::NotModified)),
+            (DEFAULTS[1].0, Ok(Fetched::NotModified)),
         ]);
-        assert_eq!(
-            refresh(dir.path(), &again, 2 + 7 * DAY, true, false),
-            Ok(Refreshed::Unchanged)
-        );
+        let report =
+            refresh(dir.path(), &again, 2 + 7 * DAY, &two(), Fetch::Due, false).expect("refresh");
+        assert_eq!(report.engine, None, "a 304 keeps the engine");
         let etags: Vec<_> = again
             .asked
             .borrow()
@@ -529,13 +692,19 @@ mod tests {
             .map(|(_, e, _)| e.clone())
             .collect();
         assert_eq!(etags, vec![Some("e1".into()), Some("p1".into())]);
-        assert!(!due(dir.path(), 3 + 7 * DAY), "a 304 counts as fetched");
+        assert!(
+            !due(dir.path(), 3 + 7 * DAY, &two()),
+            "a 304 counts as fetched"
+        );
         // A 200 for one list rebuilds the engine.
         let changed = Lists::new(vec![
-            (LISTS[0].0, body("||new-ads.example^\n", "e2")),
-            (LISTS[1].0, Ok(Fetched::NotModified)),
+            (DEFAULTS[0].0, body("||new-ads.example^\n", "e2")),
+            (DEFAULTS[1].0, Ok(Fetched::NotModified)),
         ]);
-        let Ok(Refreshed::Engine(bytes)) = refresh(dir.path(), &changed, 20 * DAY, true, false)
+        let Ok(Report {
+            engine: Some(bytes),
+            ..
+        }) = refresh(dir.path(), &changed, 20 * DAY, &two(), Fetch::Due, false)
         else {
             panic!("no rebuild");
         };
@@ -556,20 +725,24 @@ mod tests {
     fn adb_05_a_cached_engine_from_another_version_or_one_that_fails_is_rebuilt_from_stored_text() {
         let dir = tempfile::tempdir().expect("tempdir");
         let lists = Lists::new(vec![
-            (LISTS[0].0, body("||ads.example^\n", "e1")),
-            (LISTS[1].0, body("", "p1")),
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("", "p1")),
         ]);
-        refresh(dir.path(), &lists, 1, true, false).expect("first");
+        refresh(dir.path(), &lists, 1, &two(), Fetch::Due, false).expect("first");
         let offline = Lists::new(vec![]);
         // A broken engine file: the caller asks for a rebuild; nothing is downloaded.
         std::fs::write(dir.path().join(ENGINE_FILE), b"garbage").expect("corrupt");
         let mut blocker = AdBlocker::default();
         assert!(
             blocker
-                .load(&cached_engine(dir.path()).expect("cached"))
+                .load(&cached_engine(dir.path(), &two()).expect("cached"))
                 .is_err()
         );
-        let Ok(Refreshed::Engine(bytes)) = refresh(dir.path(), &offline, 2, false, true) else {
+        let Ok(Report {
+            engine: Some(bytes),
+            ..
+        }) = refresh(dir.path(), &offline, 2, &two(), Fetch::MissingOnly, true)
+        else {
             panic!("no rebuild");
         };
         assert!(offline.asked.borrow().is_empty());
@@ -584,10 +757,13 @@ mod tests {
             serde_json::to_vec(&state).expect("json"),
         )
         .expect("write");
-        assert_eq!(cached_engine(dir.path()), None);
+        assert_eq!(cached_engine(dir.path(), &two()), None);
         assert!(matches!(
-            refresh(dir.path(), &offline, 3, false, false),
-            Ok(Refreshed::Engine(_))
+            refresh(dir.path(), &offline, 3, &two(), Fetch::MissingOnly, false),
+            Ok(Report {
+                engine: Some(_),
+                ..
+            })
         ));
     }
 
@@ -595,31 +771,113 @@ mod tests {
     fn adb_06_a_failed_download_keeps_the_cache_and_retries_next_start() {
         let dir = tempfile::tempdir().expect("tempdir");
         let failing = Lists::new(vec![
-            (LISTS[0].0, body("||ads.example^\n", "e1")),
-            (LISTS[1].0, Err(NetError::TooLarge { limit_mib: 16 })),
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, Err(NetError::TooLarge { limit_mib: 16 })),
         ]);
         assert_eq!(
-            refresh(dir.path(), &failing, 1, true, false),
-            Err(format!("{}: list larger than 16 MiB", LISTS[1].0))
+            refresh(dir.path(), &failing, 1, &two(), Fetch::Due, false),
+            Err(format!("{}: list larger than 16 MiB", DEFAULTS[1].0))
         );
-        assert_eq!(cached_engine(dir.path()), None);
-        assert!(due(dir.path(), 2), "tried again at the next start");
+        assert_eq!(cached_engine(dir.path(), &two()), None);
+        assert!(due(dir.path(), 2, &two()), "tried again at the next start");
         assert!(
-            !dir.path().join(LISTS[0].1).exists(),
+            !dir.path().join(list_file(DEFAULTS[0].0)).exists(),
             "a half-fetched set changes nothing"
         );
         // With a cached engine, a later failure leaves it in place.
         let good = Lists::new(vec![
-            (LISTS[0].0, body("||ads.example^\n", "e1")),
-            (LISTS[1].0, body("", "p1")),
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("", "p1")),
         ]);
-        refresh(dir.path(), &good, 3, true, false).expect("good");
-        let cached = cached_engine(dir.path()).expect("cached");
+        refresh(dir.path(), &good, 3, &two(), Fetch::Due, false).expect("good");
+        let cached = cached_engine(dir.path(), &two()).expect("cached");
         let down = Lists::new(vec![]);
-        assert!(refresh(dir.path(), &down, 10 * DAY, true, false).is_err());
-        assert_eq!(cached_engine(dir.path()), Some(cached));
-        assert!(due(dir.path(), 10 * DAY));
+        assert!(refresh(dir.path(), &down, 10 * DAY, &two(), Fetch::Due, false).is_err());
+        assert_eq!(cached_engine(dir.path(), &two()), Some(cached));
+        assert!(due(dir.path(), 10 * DAY, &two()));
         assert_eq!(UNAVAILABLE, "Ad blocker: filter lists unavailable");
+    }
+    #[test]
+    fn flt_04_an_added_list_is_the_only_download_and_the_engine_has_every_enabled_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Lists::new(vec![
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("||t.example^\n", "p1")),
+        ]);
+        refresh(dir.path(), &first, 1, &two(), Fetch::Due, false).expect("first");
+        let mut set = two();
+        set.push(FilterList {
+            url: "https://lists.example/hosts.txt".into(),
+            enabled: true,
+        });
+        let added = Lists::new(vec![(
+            "https://lists.example/hosts.txt",
+            body(
+                "! Title: Local hosts\n0.0.0.0 hosts.example\n*.wild.example\n",
+                "h1",
+            ),
+        )]);
+        let report = refresh(dir.path(), &added, 2, &set, Fetch::MissingOnly, false).expect("add");
+        let asked: Vec<String> = added
+            .asked
+            .borrow()
+            .iter()
+            .map(|(u, _, _)| u.clone())
+            .collect();
+        assert_eq!(asked, vec!["https://lists.example/hosts.txt".to_owned()]);
+        let mut blocker = AdBlocker::default();
+        blocker
+            .load(&report.engine.expect("rebuilt"))
+            .expect("load");
+        for url in [
+            "https://ads.example/a",
+            "https://t.example/a",
+            "https://hosts.example/a",
+            "https://x.wild.example/a",
+        ] {
+            assert!(
+                blocker.should_block(url, Source::Document(PAGE), "script"),
+                "{url}"
+            );
+        }
+        let row = report.rows.last().expect("row");
+        assert_eq!(
+            (row.title.as_str(), row.rules, row.updated_at, row.default),
+            ("Local hosts", Some(2), 2, false)
+        );
+        assert_eq!(
+            report.engine_bytes,
+            std::fs::metadata(dir.path().join(ENGINE_FILE))
+                .expect("engine")
+                .len()
+        );
+        assert_eq!(
+            cached_engine(dir.path(), &set).map(|b| b.len() as u64),
+            Some(report.engine_bytes)
+        );
+        assert_eq!(
+            cached_engine(dir.path(), &two()),
+            None,
+            "built for another set"
+        );
+        // The same set again: nothing to download, nothing to rebuild.
+        let quiet = Lists::new(vec![]);
+        let report =
+            refresh(dir.path(), &quiet, 3, &set, Fetch::MissingOnly, false).expect("again");
+        assert!(quiet.asked.borrow().is_empty());
+        assert_eq!(report.engine, None);
+        assert_eq!(statuses(dir.path(), &set), report.rows);
+    }
+
+    #[test]
+    fn flt_01_each_list_has_its_own_hashed_cache_file() {
+        let a = list_file("https://lists.example/a.txt");
+        assert_ne!(a, list_file("https://lists.example/b.txt"));
+        assert!(
+            a.starts_with("list-") && a.ends_with(".txt") && a.len() == "list-".len() + 16 + 4,
+            "{a}"
+        );
+        assert_eq!(a, list_file("https://lists.example/a.txt"));
     }
 }
 
@@ -640,7 +898,7 @@ mod controller_tests {
     }
 
     fn engine_bytes() -> Vec<u8> {
-        build(&[RULES.to_owned()]).serialize()
+        build(&[(RULES.to_owned(), Format::Adblock)]).serialize()
     }
 
     fn visit(browser: &mut Browser, rig: &mut Rig, view: ViewId, url: &str) {
@@ -670,22 +928,26 @@ mod controller_tests {
     fn adb_05_a_cached_engine_that_fails_to_load_is_rebuilt() {
         let (mut browser, mut rig, _) = started();
         browser.start_adblock(Some(b"broken".to_vec()), false, &mut rig.ports());
-        assert_eq!(rig.jobs.filter_lists, vec![(false, true)]);
+        assert_eq!(rig.jobs.filter_lists, vec![(Fetch::MissingOnly, true)]);
     }
 
     #[test]
     fn adb_03_adb_04_no_engine_or_due_lists_start_a_background_download() {
         let (mut browser, mut rig, _) = started();
         browser.start_adblock(None, true, &mut rig.ports());
-        assert_eq!(rig.jobs.filter_lists, vec![(true, true)]);
+        assert_eq!(rig.jobs.filter_lists, vec![(Fetch::Due, true)]);
         let (mut browser, mut rig, _) = started();
         browser.start_adblock(Some(engine_bytes()), true, &mut rig.ports());
         assert_eq!(
             rig.jobs.filter_lists,
-            vec![(true, false)],
+            vec![(Fetch::Due, false)],
             "the cached engine serves meanwhile"
         );
-        let job = JobResult::FilterEngine(Ok(Refreshed::Engine(engine_bytes())));
+        let job = JobResult::FilterEngine(Ok(Report {
+            engine: Some(engine_bytes()),
+            rows: vec![],
+            engine_bytes: 0,
+        }));
         browser.handle(AppEvent::Job(job), &mut rig.ports());
         assert!(browser.blocker().borrow().is_loaded());
     }

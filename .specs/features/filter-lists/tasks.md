@@ -10,7 +10,7 @@ Testing follows STATE.md `## Testing`. Engine scenarios that need the real store
 
 ## Slices
 
-- [ ] **S1** Walking skeleton: add a list by URL on `rusty://settings`, its format detected, and it blocks after a background rebuild - FLT-01, FLT-03, FLT-04, FLT-05
+- [x] **S1** Walking skeleton: add a list by URL on `rusty://settings`, its format detected, and it blocks after a background rebuild - FLT-01, FLT-03, FLT-04, FLT-05
   Where: `browser-core/{filters,settings,adblock,ipc,browser}.rs` (list set, `detect`, `prepare`, per-list `refresh`, `Report`, `FilterLists` reply, single-job queue); `pages/settings.{html,js}`, `rusty.css`; `rusty-browser/jobs.rs`; `tests/engine.rs` add-and-block scenario with a local hosts list
 - [ ] **S2** Defaults, switch, remove, and the set survives restarts - FLT-02, FLT-06, FLT-07, FLT-12
   Where: `filters.rs` `DEFAULTS`; `settings.rs` defaults merge, `set_list_enabled`, `remove_list`; cache-file pruning in `refresh`; settings page switch and Remove

@@ -111,9 +111,14 @@ pub trait ProfileOps {
 pub trait Jobs {
     /// Download, verify and unpack `id`; completes with `JobResult::Prepared`.
     fn install(&mut self, id: &crx::ExtensionId);
-    /// Refresh the filter lists and engine; completes with `JobResult::FilterEngine`.
-    /// `fetch` downloads the lists; `rebuild` rebuilds the engine from the stored text.
-    fn filter_lists(&mut self, fetch: bool, rebuild: bool);
+    /// Refresh `lists` and the engine; completes with `JobResult::FilterEngine`. `fetch` says
+    /// which lists are downloaded; `rebuild` rebuilds the engine from the stored text.
+    fn filter_lists(
+        &mut self,
+        lists: Vec<crate::filters::FilterList>,
+        fetch: crate::adblock::Fetch,
+        rebuild: bool,
+    );
 }
 
 /// Where stores are saved, one file per store (DATA-01).

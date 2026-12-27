@@ -64,7 +64,12 @@ impl Jobs for WorkerJobs {
         }
     }
 
-    fn filter_lists(&mut self, fetch: bool, rebuild: bool) {
+    fn filter_lists(
+        &mut self,
+        lists: Vec<browser_core::filters::FilterList>,
+        fetch: adblock::Fetch,
+        rebuild: bool,
+    ) {
         let sink = self.sink.clone();
         let downloader = Arc::clone(&self.downloader);
         let dir = self.adblock_dir.clone();
@@ -74,7 +79,8 @@ impl Jobs for WorkerJobs {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                let result = adblock::refresh(&dir, downloader.as_ref(), now, fetch, rebuild);
+                let result =
+                    adblock::refresh(&dir, downloader.as_ref(), now, &lists, fetch, rebuild);
                 sink.core(AppEvent::Job(JobResult::FilterEngine(result)));
             });
         if let Err(e) = spawned {

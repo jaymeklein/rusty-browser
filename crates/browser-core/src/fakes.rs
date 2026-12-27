@@ -100,15 +100,23 @@ impl ProfileOps for FakeProfile {
 pub struct FakeJobs {
     pub installs: Vec<crx::ExtensionId>,
     /// Filter-list jobs started, as (fetch, rebuild).
-    pub filter_lists: Vec<(bool, bool)>,
+    pub filter_lists: Vec<(crate::adblock::Fetch, bool)>,
+    /// The list set of each filter-list job.
+    pub filter_sets: Vec<Vec<crate::filters::FilterList>>,
 }
 
 impl Jobs for FakeJobs {
     fn install(&mut self, id: &crx::ExtensionId) {
         self.installs.push(id.clone());
     }
-    fn filter_lists(&mut self, fetch: bool, rebuild: bool) {
+    fn filter_lists(
+        &mut self,
+        lists: Vec<crate::filters::FilterList>,
+        fetch: crate::adblock::Fetch,
+        rebuild: bool,
+    ) {
         self.filter_lists.push((fetch, rebuild));
+        self.filter_sets.push(lists);
     }
 }
 

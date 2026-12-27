@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::filters::{self, FilterList};
 use crate::memory::{DEFAULT_DISCARD_MINUTES, DEFAULT_SUSPEND_MINUTES, MemoryPolicy};
 
 /// Largest accepted time: one day (MEM-09).
@@ -19,6 +20,8 @@ pub struct Settings {
     pub discard_minutes: u32,
     /// Hosts where the user paused the ad blocker.
     pub paused_hosts: BTreeSet<String>,
+    /// The user's filter lists; `None` until the set is first changed (FLT-02).
+    pub filter_lists: Option<Vec<FilterList>>,
 }
 
 impl Default for Settings {
@@ -27,6 +30,7 @@ impl Default for Settings {
             suspend_minutes: DEFAULT_SUSPEND_MINUTES,
             discard_minutes: DEFAULT_DISCARD_MINUTES,
             paused_hosts: BTreeSet::new(),
+            filter_lists: None,
         }
     }
 }
@@ -41,6 +45,35 @@ impl Settings {
             self.discard_minutes = DEFAULT_DISCARD_MINUTES;
         }
         self
+    }
+
+    /// The list set: the saved one with every default present, or the defaults (FLT-02).
+    pub fn filter_lists(&self) -> Vec<FilterList> {
+        let mut set = self.filter_lists.clone().unwrap_or_default();
+        for (i, (url, _)) in filters::DEFAULTS.iter().enumerate() {
+            if !set.iter().any(|l| l.url == *url) {
+                set.insert(
+                    i.min(set.len()),
+                    FilterList {
+                        url: (*url).to_owned(),
+                        enabled: true,
+                    },
+                );
+            }
+        }
+        set
+    }
+
+    /// Add a list the user typed, enabled (FLT-03).
+    pub fn add_list(&mut self, input: &str) -> Result<String, &'static str> {
+        let mut set = self.filter_lists();
+        let url = filters::parse_list_url(input, &set)?;
+        set.push(FilterList {
+            url: url.clone(),
+            enabled: true,
+        });
+        self.filter_lists = Some(set);
+        Ok(url)
     }
 
     pub fn policy(&self) -> MemoryPolicy {

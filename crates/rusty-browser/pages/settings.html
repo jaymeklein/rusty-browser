@@ -19,5 +19,15 @@
   <p class="hint">0 = never. A discarded tab reloads when you open it.</p>
   <div><button type="submit">Save</button> <span id="result" role="status"></span></div>
 </form>
+<h2>Filter lists</h2>
+<p>The ad blocker uses these lists. Adblock lists, hosts files (Pi-hole) and plain domain lists all work.</p>
+<p id="engine" class="hint"></p>
+<ul id="lists" class="rows"></ul>
+<form id="add" class="add">
+  <label for="url">Add list URL</label>
+  <input id="url" name="url" type="url" autocomplete="off" placeholder="https://">
+  <button type="submit">Add</button>
+  <span id="added" role="status"></span>
+</form>
 </body>
 </html>

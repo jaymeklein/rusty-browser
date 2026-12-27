@@ -17,5 +17,38 @@
     rusty.send({ cmd: 'saveSettings', suspend: suspend.value, discard: discard.value });
   });
 
+  const lists = document.getElementById('lists');
+  const engine = document.getElementById('engine');
+  const add = document.getElementById('add');
+  const url = document.getElementById('url');
+  const added = document.getElementById('added');
+
+  const updated = (ms) => (ms ? `Updated ${new Date(ms).toLocaleString()}` : 'Not downloaded yet');
+
+  rusty.on('filterLists', (reply) => {
+    engine.textContent = `Filter engine: ${reply.engineMb} MB${reply.updating ? ' (updating…)' : ''}`;
+    added.className = reply.error ? 'error' : '';
+    added.textContent = reply.error || '';
+    if (!reply.error && add.dataset.sent) url.value = '';
+    delete add.dataset.sent;
+    lists.replaceChildren(...reply.rows.map((row) => {
+      const details = row.rules === null ? updated(0) : `${row.rules.toLocaleString()} rules · ${updated(row.updatedAt)}`;
+      const parts = [
+        rusty.el('span', { className: 'name', textContent: row.title }),
+        rusty.el('span', { className: 'url', textContent: row.url, title: row.url }),
+        rusty.el('span', { className: 'time', textContent: details }),
+      ];
+      if (row.error) parts.push(rusty.el('span', { className: 'error', textContent: row.error }));
+      return rusty.el('li', { className: row.enabled ? '' : 'off' }, parts);
+    }));
+  });
+
+  add.addEventListener('submit', (event) => {
+    event.preventDefault();
+    add.dataset.sent = '1';
+    rusty.send({ cmd: 'addFilterList', url: url.value });
+  });
+
   rusty.send({ cmd: 'getSettings' });
+  rusty.send({ cmd: 'listFilters' });
 })();

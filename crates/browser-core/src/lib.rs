@@ -7,6 +7,7 @@ pub mod adblock;
 pub mod bookmarks;
 pub mod browser;
 pub mod extensions;
+pub mod filters;
 pub mod history;
 pub mod install;
 pub mod internal;
