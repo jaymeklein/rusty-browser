@@ -26,8 +26,10 @@ const HTML: &str = "text/html; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
 
 #[rustfmt::skip]
-const FILES: [(&str, &str, &[u8]); 9] = [
+const FILES: [(&str, &str, &[u8]); 11] = [
     ("history", HTML, include_bytes!("../pages/history.html")),
+    ("extensions", HTML, include_bytes!("../pages/extensions.html")),
+    ("extensions.js", JS, include_bytes!("../pages/extensions.js")),
     ("history.js", JS, include_bytes!("../pages/history.js")),
     ("bookmarks", HTML, include_bytes!("../pages/bookmarks.html")),
     ("bookmarks.js", JS, include_bytes!("../pages/bookmarks.js")),

@@ -1,6 +1,7 @@
 //! Wires the controller to the native window and the engine, and runs the message loop.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +16,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, SW_SHOWDEFAULT, ShowWindow, TranslateMessage,
 };
 
+use crate::engine::profile::Profile;
 use crate::engine::{self, WebEngine};
 use crate::events::{EventSink, Msg};
+use crate::jobs::WorkerJobs;
+use crate::net::UreqDownloader;
 use crate::paths::Paths;
 use crate::storage::DiskStorage;
 use crate::win::{self, Controls, Win32Shell};
@@ -26,6 +30,8 @@ struct App {
     shell: Win32Shell,
     engine: WebEngine,
     storage: DiskStorage,
+    profile: Profile,
+    jobs: WorkerJobs,
     controls: Controls,
     rx: Receiver<Msg>,
 }
@@ -37,6 +43,8 @@ impl App {
             shell,
             engine,
             storage,
+            profile,
+            jobs,
             ..
         } = self;
         (
@@ -46,6 +54,8 @@ impl App {
                 engine,
                 clock: &SystemClock,
                 storage,
+                profile,
+                jobs,
             },
         )
     }
@@ -168,10 +178,21 @@ fn run_window() -> anyhow::Result<()> {
         let _ = ShowWindow(controls.main, SW_SHOWDEFAULT);
     }
     let environment = engine::create_environment(&paths.profile)?;
-    let mut engine = WebEngine::new(
-        environment,
-        controls.main,
-        EventSink::new(tx, controls.main),
+    let sink = EventSink::new(tx, controls.main);
+    let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+    let recovery = crx::unpack::recover(&paths.extensions);
+    if !recovery.restored.is_empty() {
+        tracing::warn!(
+            "restored interrupted extension updates: {:?}",
+            recovery.restored
+        );
+    }
+    let profile = Profile::new(engine.shared_profile(), sink.clone());
+    let jobs = WorkerJobs::new(
+        sink,
+        Arc::new(UreqDownloader::default()),
+        paths.extensions.clone(),
+        engine.runtime_version(),
     );
     let mut shell = Win32Shell::new(controls);
     if !stores.damaged.is_empty() {
@@ -182,11 +203,14 @@ fn run_window() -> anyhow::Result<()> {
     browser.set_history(stores.history);
     browser.set_bookmarks(stores.bookmarks);
     browser.set_settings(stores.settings);
+    browser.set_extensions_dir(paths.extensions.clone());
     let mut app = App {
         browser,
         shell,
         engine,
         storage: DiskStorage::new(paths.data.clone()),
+        profile,
+        jobs,
         controls,
         rx,
     };

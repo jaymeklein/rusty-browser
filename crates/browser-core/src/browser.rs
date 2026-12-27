@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 
 use crate::bookmarks::{self, Bookmarks};
+use crate::extensions::{Extensions, Next, ProfileExtension};
 use crate::history::History;
+use crate::install;
 use crate::internal::{self, Page};
 use crate::ipc::{self, BookmarkRow, Command, HistoryRow, Reply};
 use crate::memory::{MemAction, MemoryPolicy};
@@ -80,7 +82,36 @@ pub enum Action {
     OpenPage(Page),
     /// The star button or Ctrl+D (BOOK-01, BOOK-02).
     ToggleBookmark,
+    /// The Extensions toolbar button (EXT-01, EXTP-01).
+    OpenExtensionsMenu,
 }
+
+/// A worker or engine-profile operation finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobResult {
+    /// Download, verify and unpack finished (EXT-04…EXT-10).
+    Prepared {
+        id: crx::ExtensionId,
+        result: Result<Box<crx::unpack::Unpacked>, String>,
+    },
+    /// The engine accepted or refused the extension (EXT-11, EXT-14).
+    Added {
+        id: crx::ExtensionId,
+        result: Result<(), String>,
+    },
+    /// The profile's extensions.
+    Listed(Vec<ProfileExtension>),
+    /// An extension was removed from the profile.
+    Removed {
+        id: String,
+        result: Result<(), String>,
+    },
+}
+
+/// Extensions menu entries (EXTP-01).
+pub const MENU_INSTALL: &str = "Install from Chrome Web Store…";
+pub const MENU_MANAGE: &str = "Manage extensions";
+pub const MENU_ADD_THIS: &str = "Add to Rusty Browser";
 
 /// Something a web view reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +147,8 @@ pub enum AppEvent {
         source: String,
         body: String,
     },
+    /// A worker or profile operation finished.
+    Job(JobResult),
 }
 
 /// The state machine behind one browser window.
@@ -134,6 +167,7 @@ pub struct Browser {
     dirty: BTreeSet<StoreId>,
     /// Stores whose last save failed; each shows its message once until a save succeeds.
     failing: BTreeSet<StoreId>,
+    extensions: Extensions,
 }
 
 impl Browser {
@@ -186,6 +220,119 @@ impl Browser {
     pub fn start(&mut self, out: &mut Ports<'_>) {
         self.open_tab(None, NEW_TAB_URL, out);
         out.shell.focus_address(true);
+        out.profile.list();
+    }
+
+    /// Where extensions are unpacked, `%LOCALAPPDATA%\RustyBrowser\Extensions`.
+    pub fn set_extensions_dir(&mut self, dir: std::path::PathBuf) {
+        self.extensions = Extensions::new(dir);
+    }
+
+    pub fn extensions(&self) -> &Extensions {
+        &self.extensions
+    }
+
+    /// Start installing what `input` names (EXT-01, EXT-02, EXT-03, EXT-13).
+    pub fn install(&mut self, input: &str, out: &mut Ports<'_>) {
+        let id = match crx::store::parse_store_input(input) {
+            Ok(id) => id,
+            Err(e) => return self.notify(&e.to_string(), out),
+        };
+        if !self.extensions.begin(&id) {
+            return self.notify(install::ALREADY_INSTALLING, out);
+        }
+        out.jobs.install(&id);
+        self.notify(&format!("Installing {id}…"), out);
+    }
+
+    fn job(&mut self, result: JobResult, out: &mut Ports<'_>) {
+        let next = match result {
+            JobResult::Prepared { id, result } => self.extensions.prepared(&id, result),
+            JobResult::Added { id, result } => {
+                let next = self.extensions.added(&id, result);
+                out.profile.list();
+                next
+            }
+            JobResult::Listed(list) => {
+                for (id, dir) in self.extensions.listed(list) {
+                    out.profile.add(&id, &dir);
+                }
+                return;
+            }
+            JobResult::Removed { result, .. } => {
+                if let Err(e) = result {
+                    self.notify(&e, out);
+                }
+                out.profile.list();
+                return;
+            }
+        };
+        match next {
+            Next::Add(id, dir) => out.profile.add(&id, &dir),
+            Next::Done(message) if message.is_empty() => {}
+            Next::Done(message) => self.notify(&message, out),
+            Next::Installed { message, disable } => {
+                if let Some(id) = disable {
+                    out.profile.set_enabled(&id, false);
+                }
+                self.notify(&message, out);
+            }
+        }
+    }
+
+    /// Show an install message in the status bar and on every open extensions page.
+    fn notify(&mut self, text: &str, out: &mut Ports<'_>) {
+        out.shell.set_status(text);
+        let script = ipc::reply_script(&Reply::Notice {
+            text: text.to_owned(),
+        });
+        let pages: Vec<ViewId> = self
+            .tabs
+            .iter()
+            .filter(|t| internal::page_of(&t.url) == Some(Page::Extensions))
+            .filter_map(|t| t.view)
+            .collect();
+        for view in pages {
+            out.engine.eval(view, &script);
+        }
+    }
+
+    /// The Extensions menu (EXT-01, EXTP-01).
+    fn extensions_menu(&mut self, out: &mut Ports<'_>) {
+        let store_id = self
+            .tabs
+            .active()
+            .and_then(|t| url::Url::parse(&t.url).ok())
+            .and_then(|u| crx::store::id_from_store_page(&u));
+        let mut items = vec![MENU_INSTALL.to_owned(), MENU_MANAGE.to_owned()];
+        if store_id.is_some() {
+            items.push(MENU_ADD_THIS.to_owned());
+        }
+        let Some(choice) = out.shell.show_menu(&items) else {
+            return;
+        };
+        match items.get(choice).map(String::as_str) {
+            Some(MENU_INSTALL) | Some(MENU_MANAGE) => self.open_page(Page::Extensions, out),
+            Some(MENU_ADD_THIS) => {
+                if let Some(id) = store_id {
+                    self.install(id.as_str(), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Show an internal page: select a tab that already shows it, or open one.
+    fn open_page(&mut self, page: Page, out: &mut Ports<'_>) {
+        let open = self
+            .tabs
+            .iter()
+            .position(|t| internal::page_of(&t.url) == Some(page));
+        if let Some(index) = open {
+            self.select(index, out);
+        } else {
+            self.open_tab(Some(self.tabs.active_index()), &page.serve_url(), out);
+        }
     }
 
     pub fn handle(&mut self, event: AppEvent, out: &mut Ports<'_>) {
@@ -197,6 +344,7 @@ impl Browser {
                 self.flush(out);
             }
             AppEvent::Ipc { view, source, body } => self.ipc(view, &source, &body, out),
+            AppEvent::Job(result) => self.job(result, out),
         }
     }
 
@@ -297,6 +445,7 @@ impl Browser {
                 self.show_tabs(out);
             }
             Action::ToggleBookmark => self.toggle_bookmark(out),
+            Action::OpenExtensionsMenu => self.extensions_menu(out),
             Action::OpenPage(page) => {
                 self.open_tab(Some(self.tabs.active_index()), &page.serve_url(), out);
             }
@@ -334,6 +483,10 @@ impl Browser {
                     self.flush(out);
                 }
                 self.bookmarks_reply()
+            }
+            Command::InstallExtension { input } => {
+                self.install(&input, out);
+                return;
             }
             Command::GetSettings => self.settings_reply(None, false),
             Command::SaveSettings { suspend, discard } => {

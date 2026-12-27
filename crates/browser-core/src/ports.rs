@@ -33,6 +33,8 @@ pub trait Shell {
     fn close_window(&mut self);
     /// Show the star filled when the active page is bookmarked (BOOK-01, BOOK-02).
     fn set_star(&mut self, bookmarked: bool);
+    /// Show a menu under the Extensions button and return the chosen item's index (EXTP-01).
+    fn show_menu(&mut self, items: &[String]) -> Option<usize>;
     /// Show `text` in the status bar; an empty text clears it (DATA-02, DATA-04).
     fn set_status(&mut self, text: &str);
 }
@@ -66,6 +68,25 @@ pub trait Clock {
     fn unix_ms(&self) -> i64;
 }
 
+/// The engine profile's extensions. Each call completes later with an
+/// [`AppEvent::Job`](crate::AppEvent::Job).
+pub trait ProfileOps {
+    /// Add the unpacked extension in `dir`; completes with `JobResult::Added`.
+    fn add(&mut self, id: &crx::ExtensionId, dir: &std::path::Path);
+    /// Enable or disable an extension; completes with `JobResult::Listed`.
+    fn set_enabled(&mut self, id: &str, enabled: bool);
+    /// Remove an extension; completes with `JobResult::Removed`.
+    fn remove(&mut self, id: &str);
+    /// List the profile's extensions; completes with `JobResult::Listed`.
+    fn list(&mut self);
+}
+
+/// Work that runs on a worker thread so the window keeps responding (EXT-13).
+pub trait Jobs {
+    /// Download, verify and unpack `id`; completes with `JobResult::Prepared`.
+    fn install(&mut self, id: &crx::ExtensionId);
+}
+
 /// Where stores are saved, one file per store (DATA-01).
 pub trait Storage {
     /// Replace `file` with `bytes` atomically.
@@ -78,6 +99,8 @@ pub struct Ports<'a> {
     pub engine: &'a mut dyn Engine,
     pub clock: &'a dyn Clock,
     pub storage: &'a mut dyn Storage,
+    pub profile: &'a mut dyn ProfileOps,
+    pub jobs: &'a mut dyn Jobs,
 }
 
 impl std::fmt::Debug for Ports<'_> {

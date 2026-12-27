@@ -32,10 +32,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, LoadCursorW, MF_STRING, MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
     SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY, WM_RBUTTONUP, WM_SETFONT,
-    WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY,
+    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -59,6 +60,7 @@ const ID_CLOSE_TAB: u16 = 105;
 const ID_STAR: u16 = 108;
 const ID_ADDRESS: u16 = 106;
 const ID_STATUS: u16 = 107;
+const ID_EXTENSIONS: u16 = 109;
 
 /// Edit-control notification codes (HIWORD of WM_COMMAND's wparam).
 const EN_SETFOCUS: u16 = 0x0100;
@@ -68,6 +70,8 @@ const EN_CHANGE: u16 = 0x0300;
 const RELOAD_GLYPH: &str = "⟳";
 const STAR_EMPTY: &str = "☆";
 const STAR_FILLED: &str = "★";
+/// The Extensions toolbar button (EXTP-01).
+const EXTENSIONS_GLYPH: &str = "🧩";
 
 /// The 15-second tick that drives the memory policy and later the history flush.
 const TICK_TIMER: usize = 1;
@@ -92,6 +96,8 @@ pub struct Controls {
     new_tab: HWND,
     /// Bookmarks the active page (BOOK-01, BOOK-02).
     star: HWND,
+    /// Opens the Extensions menu (EXT-01, EXTP-01).
+    extensions: HWND,
     close_tab: HWND,
     /// Shows DATA-02 and DATA-04 messages; hidden while there is none.
     status: HWND,
@@ -99,10 +105,11 @@ pub struct Controls {
 }
 
 impl Controls {
-    fn children(&self) -> [HWND; 9] {
+    fn children(&self) -> [HWND; 10] {
         [
             self.status,
             self.star,
+            self.extensions,
             self.tabs,
             self.address,
             self.back,
@@ -286,6 +293,15 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             plain,
             ID_STAR,
         )?;
+        let extensions = child(
+            instance,
+            main,
+            w!("BUTTON"),
+            EXTENSIONS_GLYPH,
+            button,
+            plain,
+            ID_EXTENSIONS,
+        )?;
         let edit_style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let address = child(
             instance,
@@ -317,6 +333,7 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             reload,
             new_tab,
             star,
+            extensions,
             close_tab,
             status,
             font: HFONT::default(),
@@ -381,10 +398,12 @@ fn layout(c: Controls) {
             let _ = MoveWindow(hwnd, x, row_y, button, row_h, true);
         }
         let address_x = margin + 3 * (button + margin);
-        let address_w = (width - address_x - 2 * margin - button).max(0);
+        let address_w = (width - address_x - 3 * margin - 2 * button).max(0);
         let _ = MoveWindow(c.address, address_x, row_y, address_w, row_h, true);
         let star_x = address_x + address_w + margin;
         let _ = MoveWindow(c.star, star_x, row_y, button, row_h, true);
+        let extensions_x = star_x + button + margin;
+        let _ = MoveWindow(c.extensions, extensions_x, row_y, button, row_h, true);
         // The status bar sizes and places itself on WM_SIZE.
         SendMessageW(c.status, WM_SIZE, None, None);
     }
@@ -445,6 +464,7 @@ fn on_command(id: u16, code: u16) {
         (ID_NEW_TAB, _) => Action::NewTab,
         (ID_CLOSE_TAB, _) => Action::CloseActive,
         (ID_STAR, _) => Action::ToggleBookmark,
+        (ID_EXTENSIONS, _) => Action::OpenExtensionsMenu,
         (ID_ADDRESS, EN_SETFOCUS) => Action::AddressFocused,
         (ID_ADDRESS, EN_KILLFOCUS) => Action::AddressBlurred,
         (ID_ADDRESS, EN_CHANGE) if !WRITING_ADDRESS.get() => Action::AddressEdited,
@@ -712,6 +732,26 @@ impl Shell for Win32Shell {
         // SAFETY: relabelling our own button; the HSTRING outlives the call.
         unsafe {
             let _ = SetWindowTextW(self.controls.star, &HSTRING::from(glyph));
+        }
+    }
+
+    fn show_menu(&mut self, items: &[String]) -> Option<usize> {
+        let button = self.controls.extensions;
+        let mut rect = RECT::default();
+        // SAFETY: the menu is created, shown modally and destroyed here; the strings outlive the
+        // calls. Messages that arrive meanwhile are queued, not handled, so the controller is not
+        // re-entered (design R5).
+        unsafe {
+            let _ = GetWindowRect(button, &mut rect);
+            let menu = CreatePopupMenu().ok()?;
+            for (i, item) in items.iter().enumerate() {
+                let _ = AppendMenuW(menu, MF_STRING, i + 1, &HSTRING::from(item.as_str()));
+            }
+            let flags = TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN;
+            let owner = self.controls.main;
+            let choice = TrackPopupMenu(menu, flags, rect.right, rect.bottom, None, owner, None).0;
+            let _ = DestroyMenu(menu);
+            usize::try_from(choice).ok()?.checked_sub(1)
         }
     }
 

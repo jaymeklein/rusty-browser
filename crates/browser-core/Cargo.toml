@@ -17,6 +17,7 @@ tracing = "0.1.45"
 url = "2.5.9"
 
 [dev-dependencies]
+crx = { path = "../crx", features = ["testing"] }
 tempfile = "3.27.0"
 
 [lints]

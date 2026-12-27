@@ -22,7 +22,7 @@ Before S1, one scaffolding commit holds the specs, `scripts/cargo.sh`, `scripts/
   Where: `bookmarks.rs`, `settings.rs`; `pages/{bookmarks,settings}.html`; `win/` star button
 - [x] **S6** CRX3 verification and safe unpacking in the `crx` crate - EXT-02, EXT-03, EXT-05, EXT-06, EXT-07, EXT-09, DATA-03
   Where: `crates/crx/src/*`, `crates/crx/tests/fixtures/` (RSA and P-256 test keys)
-- [ ] **S7** Install from the Chrome Web Store end to end: menu entry on store pages, download, add to the profile, replace, failures - EXT-01, EXT-04, EXT-08, EXT-10..14, PRIV-02
+- [x] **S7** Install from the Chrome Web Store end to end: menu entry on store pages, download, add to the profile, replace, failures - EXT-01, EXT-04, EXT-08, EXT-10..14, PRIV-02
   Where: `extensions.rs`, `browser.rs` install flow; `rusty-browser/net.rs`, `engine/` ProfileOps, `win/` extensions menu; `tests/engine.rs` EXT-08 with a locally signed CRX
 - [ ] **S8** Manage extensions and open popups - EXTM-01..04, EXTP-01..04
   Where: `pages/extensions.html`; `engine/` popup window and its init script (design R12)

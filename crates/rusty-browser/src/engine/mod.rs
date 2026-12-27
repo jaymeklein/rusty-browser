@@ -11,7 +11,7 @@ use browser_core::{AppEvent, Engine, EngineEvent, ViewId, ViewKind};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, CreateCoreWebView2EnvironmentWithOptions,
-    ICoreWebView2, ICoreWebView2_3, ICoreWebView2_8, ICoreWebView2Environment,
+    ICoreWebView2, ICoreWebView2_3, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2Environment,
     ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
@@ -30,6 +30,8 @@ use wry::raw_window_handle::{
 use wry::{
     NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
 };
+
+pub mod profile;
 
 use crate::events::EventSink;
 use crate::pages;
@@ -89,6 +91,7 @@ pub struct WebEngine {
     sink: EventSink,
     bounds: RECT,
     views: HashMap<ViewId, WebView>,
+    profile: profile::SharedProfile,
 }
 
 impl std::fmt::Debug for WebEngine {
@@ -107,6 +110,25 @@ impl WebEngine {
             sink,
             bounds: RECT::default(),
             views: HashMap::new(),
+            profile: profile::SharedProfile::default(),
+        }
+    }
+
+    /// The profile every view shares, set when the first view is created.
+    pub fn shared_profile(&self) -> profile::SharedProfile {
+        self.profile.clone()
+    }
+
+    /// The installed WebView2 runtime version, sent as `prodversion` (EXT-04).
+    pub fn runtime_version(&self) -> String {
+        let mut version = PWSTR::null();
+        // SAFETY: valid out-pointer on the live environment; take_pwstr frees the string.
+        match unsafe { self.environment.BrowserVersionString(&mut version) } {
+            Ok(()) => runtime_number(&take_pwstr(version)),
+            Err(e) => {
+                tracing::error!("BrowserVersionString failed: {e}");
+                String::from("131.0")
+            }
         }
     }
 
@@ -280,6 +302,31 @@ impl WebEngine {
     }
 }
 
+/// The profile behind a web view, which extension calls go through.
+fn profile_of(
+    core: &ICoreWebView2,
+) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7> {
+    // SAFETY: plain interface queries on a live web view.
+    let profile = unsafe { core.cast::<ICoreWebView2_13>().and_then(|c| c.Profile()) };
+    match profile.and_then(|p| p.cast()) {
+        Ok(profile) => Some(profile),
+        Err(e) => {
+            tracing::error!("this WebView2 runtime has no extension support: {e}");
+            None
+        }
+    }
+}
+
+/// The dotted version number at the start of a runtime version string such as
+/// `"131.0.2903.70 canary"`.
+pub fn runtime_number(version: &str) -> String {
+    version
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// The web view's current top-level URL.
 fn source(webview: &ICoreWebView2) -> windows_core::Result<String> {
     let mut uri = PWSTR::null();
@@ -300,6 +347,9 @@ impl Engine for WebEngine {
         match kind {
             ViewKind::Tab => match self.build(view, url) {
                 Ok(webview) => {
+                    if self.profile.borrow().is_none() {
+                        *self.profile.borrow_mut() = profile_of(&webview.webview());
+                    }
                     self.views.insert(view, webview);
                 }
                 Err(e) => tracing::error!("creating a web view failed: {e}"),

@@ -5,7 +5,9 @@
 
 pub mod bookmarks;
 pub mod browser;
+pub mod extensions;
 pub mod history;
+pub mod install;
 pub mod internal;
 pub mod ipc;
 pub mod keys;
@@ -19,5 +21,7 @@ pub mod tabs;
 #[cfg(test)]
 mod fakes;
 
-pub use browser::{Action, AppEvent, Browser, EngineEvent, NEW_TAB_URL};
-pub use ports::{Clock, Engine, Ports, Shell, Storage, TabView, ViewId, ViewKind};
+pub use browser::{Action, AppEvent, Browser, EngineEvent, JobResult, NEW_TAB_URL};
+pub use ports::{
+    Clock, Engine, Jobs, Ports, ProfileOps, Shell, Storage, TabView, ViewId, ViewKind,
+};

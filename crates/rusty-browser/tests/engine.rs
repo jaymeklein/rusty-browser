@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 11] = [
+        let scenarios: [Scenario; 12] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -84,9 +84,19 @@ mod windows_only {
                 "BOOK-04 BOOK-05 the bookmarks page lists, deletes and shows its empty message",
                 book_04,
             ),
+            (
+                "EXT-08 EXT-11 EXT-12 EXT-14 a verified package loads with its store ID, runs in open tabs, updates in place, and a broken folder is refused",
+                ext_08,
+            ),
         ];
+        let online: &[Scenario] = &[(
+            "EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID",
+            c2_online,
+        )];
+        let wants_online = std::env::args().any(|a| a == "--online");
+        let extra = if wants_online { online } else { &[] };
         let mut failed = 0;
-        for (name, scenario) in scenarios {
+        for &(name, scenario) in scenarios.iter().chain(extra) {
             match scenario() {
                 Ok(()) => println!("test {name} ... ok"),
                 Err(why) => {
@@ -542,5 +552,190 @@ mod windows_only {
             return Err(format!("{} is empty after shutdown", data.display()));
         }
         Ok(())
+    }
+
+    /// A test extension whose content script prefixes every page title with `tag`.
+    fn tagging_package(tag: &str) -> Vec<u8> {
+        let manifest = r#"{
+  "manifest_version": 3,
+  "name": "__MSG_name__",
+  "version": "1.0.0",
+  "default_locale": "en",
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["tag.js"], "run_at": "document_idle" }]
+}"#;
+        crx::testing::Package::new()
+            .file("manifest.json", manifest.as_bytes())
+            .file(
+                "_locales/en/messages.json",
+                br#"{"name":{"message":"Title Tagger"}}"#,
+            )
+            .file(
+                "tag.js",
+                format!("document.title = '{tag}:' + document.title;").as_bytes(),
+            )
+            .build()
+    }
+
+    /// Serves one fixed package to `install::prepare`, standing in for the store download.
+    struct Offline(Vec<u8>);
+
+    impl browser_core::install::Downloader for Offline {
+        fn get(&self, _: &str, _: u64) -> Result<Vec<u8>, browser_core::install::NetError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Pump messages until a job result satisfies `want`, or 20 s pass.
+    fn wait_job(
+        rx: &Receiver<Msg>,
+        what: &str,
+        want: impl Fn(&browser_core::JobResult) -> bool,
+    ) -> Result<browser_core::JobResult, String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        while Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Core(AppEvent::Job(job)) = msg {
+                    if want(&job) {
+                        return Ok(job);
+                    }
+                    seen.push(format!("{job:?}"));
+                }
+            }
+            let mut msg = MSG::default();
+            // SAFETY: the standard message pump on this thread with a valid out-pointer.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(format!("timed out waiting for {what}; saw {seen:?}"))
+    }
+
+    fn ext_08() -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let extensions = dir.path().join("Extensions");
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment =
+            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        engine.set_bounds(win::content_rect(&controls));
+        let mut profile = Profile::new(engine.shared_profile(), sink);
+        let id = crx::testing::developer_id();
+        let base = serve("page")?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &format!("{base}/before"));
+        wait_for(&rx, view, "first load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+
+        // EXT-08: the verified package is unpacked and loads with its store ID.
+        let unpacked =
+            browser_core::install::prepare(&id, "1", &Offline(tagging_package("V1")), &extensions)?;
+        if unpacked.info.name != "Title Tagger" {
+            return Err(format!(
+                "manifest name {:?} (EXT-11 locale)",
+                unpacked.info.name
+            ));
+        }
+        profile.add(&id, &unpacked.dir);
+        match wait_job(&rx, "add", |j| matches!(j, JobResult::Added { .. }))? {
+            JobResult::Added {
+                result: Ok(()),
+                id: got,
+            } if got == id => {}
+            other => return Err(format!("first add: {other:?}")),
+        }
+        profile.list();
+        match wait_job(&rx, "list", |j| matches!(j, JobResult::Listed(_)))? {
+            JobResult::Listed(list) if list.iter().any(|e| e.id == id.as_str() && e.enabled) => {}
+            other => return Err(format!("listed: {other:?}")),
+        }
+
+        // EXT-11: it runs in the tab that was already open, without a restart.
+        engine.reload(view);
+        wait_for(&rx, view, "tagged title", |e| {
+            *e == EngineEvent::TitleChanged("V1:/before".into())
+        })?;
+
+        // EXT-12: installing the same ID again replaces its files in place.
+        let second =
+            browser_core::install::prepare(&id, "1", &Offline(tagging_package("V2")), &extensions)?;
+        profile.add(&id, &second.dir);
+        match wait_job(&rx, "re-add", |j| matches!(j, JobResult::Added { .. }))? {
+            JobResult::Added { result: Ok(()), .. } => crx::unpack::finish(&second),
+            other => return Err(format!("second add: {other:?}")),
+        }
+        engine.navigate(view, &format!("{base}/after"));
+        wait_for(&rx, view, "new version's title", |e| {
+            *e == EngineEvent::TitleChanged("V2:/after".into())
+        })?;
+        profile.list();
+        match wait_job(&rx, "list again", |j| matches!(j, JobResult::Listed(_)))? {
+            JobResult::Listed(list) if list.iter().filter(|e| e.id == id.as_str()).count() == 1 => {
+            }
+            other => return Err(format!("after update: {other:?}")),
+        }
+
+        // EXT-14: a folder the engine cannot load is refused with its error.
+        let broken = crx::ExtensionId::from_raw(&[5; 16]);
+        let broken_dir = extensions.join(broken.as_str());
+        std::fs::create_dir_all(&broken_dir).map_err(|e| e.to_string())?;
+        profile.add(&broken, &broken_dir);
+        match wait_job(&rx, "refusal", |j| matches!(j, JobResult::Added { .. }))? {
+            JobResult::Added {
+                result: Err(error), ..
+            } if !error.is_empty() => Ok(()),
+            other => Err(format!("broken folder: {other:?}")),
+        }
+    }
+
+    /// C2: a real store download, verified and added to a real profile (needs the network).
+    fn c2_online() -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let ubol = crx::ExtensionId::parse("ddkjiahejlhfcafbddmgiahcphecmpfh")
+            .map_err(|e| e.to_string())?;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment =
+            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        let mut profile = Profile::new(engine.shared_profile(), sink);
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, "about:blank");
+        let downloader = rusty_browser::net::UreqDownloader::default();
+        let version = engine.runtime_version();
+        let unpacked = browser_core::install::prepare(
+            &ubol,
+            &version,
+            &downloader,
+            &dir.path().join("Extensions"),
+        )?;
+        profile.add(&ubol, &unpacked.dir);
+        match wait_job(&rx, "add", |j| matches!(j, JobResult::Added { .. }))? {
+            JobResult::Added { result: Ok(()), .. } => {}
+            other => return Err(format!("add: {other:?}")),
+        }
+        profile.list();
+        match wait_job(&rx, "list", |j| matches!(j, JobResult::Listed(_)))? {
+            JobResult::Listed(list) if list.iter().any(|e| e.id == ubol.as_str()) => {
+                println!(
+                    "    installed {} {} (popup {:?})",
+                    unpacked.info.name, unpacked.info.version, unpacked.info.popup
+                );
+                Ok(())
+            }
+            other => Err(format!("listed: {other:?}")),
+        }
     }
 }

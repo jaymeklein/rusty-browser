@@ -26,6 +26,8 @@ pub enum Command {
     GetSettings,
     /// Save the tab memory times as typed; the browser validates them (MEM-08, MEM-09).
     SaveSettings { suspend: String, discard: String },
+    /// Install from a store link or ID (EXT-02, EXT-03).
+    InstallExtension { input: String },
 }
 
 /// One bookmark row as the page shows it.
@@ -64,6 +66,8 @@ pub enum Reply {
         /// The last save was applied.
         saved: bool,
     },
+    /// An install message for the extensions page (EXT-03, EXT-10, EXT-11, EXT-13, EXT-14).
+    Notice { text: String },
 }
 
 /// The script that delivers `reply` to the page. It checks the origin again in the document

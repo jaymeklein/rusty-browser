@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::ports::{Clock, Engine, Ports, Shell, Storage, TabView, ViewId, ViewKind};
+use crate::ports::{
+    Clock, Engine, Jobs, Ports, ProfileOps, Shell, Storage, TabView, ViewId, ViewKind,
+};
 
 #[derive(Debug, Default)]
 pub struct FakeShell {
@@ -20,6 +22,10 @@ pub struct FakeShell {
     pub closed: bool,
     pub status: String,
     pub star: bool,
+    /// The items of the last menu shown.
+    pub menu: Vec<String>,
+    /// The item the user picks from the next menu, by its text.
+    pub menu_pick: Option<String>,
 }
 
 impl Shell for FakeShell {
@@ -47,6 +53,44 @@ impl Shell for FakeShell {
     }
     fn set_status(&mut self, text: &str) {
         self.status = text.to_owned();
+    }
+    fn show_menu(&mut self, items: &[String]) -> Option<usize> {
+        self.menu = items.to_vec();
+        let pick = self.menu_pick.take()?;
+        items.iter().position(|i| *i == pick)
+    }
+}
+
+/// The engine profile's extension calls, recorded in order.
+#[derive(Debug, Default)]
+pub struct FakeProfile {
+    pub calls: Vec<String>,
+}
+
+impl ProfileOps for FakeProfile {
+    fn add(&mut self, id: &crx::ExtensionId, dir: &std::path::Path) {
+        self.calls.push(format!("add {id} {}", dir.display()));
+    }
+    fn set_enabled(&mut self, id: &str, enabled: bool) {
+        self.calls.push(format!("enable {id} {enabled}"));
+    }
+    fn remove(&mut self, id: &str) {
+        self.calls.push(format!("remove {id}"));
+    }
+    fn list(&mut self) {
+        self.calls.push("list".into());
+    }
+}
+
+/// Worker jobs started, in order.
+#[derive(Debug, Default)]
+pub struct FakeJobs {
+    pub installs: Vec<crx::ExtensionId>,
+}
+
+impl Jobs for FakeJobs {
+    fn install(&mut self, id: &crx::ExtensionId) {
+        self.installs.push(id.clone());
     }
 }
 
@@ -222,6 +266,8 @@ pub struct Rig {
     pub engine: FakeEngine,
     pub clock: FakeClock,
     pub storage: FakeStorage,
+    pub profile: FakeProfile,
+    pub jobs: FakeJobs,
 }
 
 impl Rig {
@@ -231,6 +277,8 @@ impl Rig {
             engine: &mut self.engine,
             clock: &self.clock,
             storage: &mut self.storage,
+            profile: &mut self.profile,
+            jobs: &mut self.jobs,
         }
     }
 }

@@ -11,6 +11,8 @@ pub struct Paths {
     pub profile: PathBuf,
     /// History, bookmarks and settings files (DATA-01).
     pub data: PathBuf,
+    /// Unpacked extensions, one folder per ID (EXT-08).
+    pub extensions: PathBuf,
 }
 
 impl Paths {
@@ -20,6 +22,7 @@ impl Paths {
         Self {
             profile: root.join("Profile"),
             data: root.join("data"),
+            extensions: root.join("Extensions"),
             root,
         }
     }
@@ -34,6 +37,7 @@ impl Paths {
     /// Create every folder of the layout that does not exist yet.
     pub fn ensure(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.profile)?;
+        std::fs::create_dir_all(&self.extensions)?;
         std::fs::create_dir_all(&self.data)
     }
 }
@@ -47,6 +51,15 @@ mod tests {
         let base = Path::new(r"C:\Users\someone\AppData\Local");
         let paths = Paths::under(base);
         assert_eq!(paths.profile, base.join("RustyBrowser").join("Profile"));
+    }
+
+    #[test]
+    fn ext_08_extensions_live_in_rustybrowser_extensions() {
+        let base = Path::new(r"C:\Users\someone\AppData\Local");
+        assert_eq!(
+            Paths::under(base).extensions,
+            base.join("RustyBrowser").join("Extensions")
+        );
     }
 
     #[test]
