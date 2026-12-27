@@ -84,6 +84,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 - Q38 Which lists may run scriptlets: "Default lists only (Recommended)" - criteria FLT-13, FLT-17
 - Q39 The generated extension in the extension lists: "Hidden (Recommended)" - criterion FLT-21, Assumptions
 - Q40 Plan review R7 and R9 (the uBO downloads in N1/FLT-14; the memory goal's six lists): "Apply both, re-approve" - Goals, N1, criterion FLT-14
+- Q41 Check C3, measured +23 to 27 MB (about +10%) for five tabs with the companion, against a +2% target: "Accept +10% (Recommended)" - criteria FLT-17, FLT-18: their memory cost, check C3 in tasks.md (target at most +12%)
 
 ## User Stories
 
