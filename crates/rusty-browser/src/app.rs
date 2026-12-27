@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
 
-use browser_core::{Browser, Ports};
+use std::time::Instant;
+
+use browser_core::{Browser, Clock, Ports};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, SW_SHOWDEFAULT, ShowWindow, TranslateMessage,
@@ -32,9 +34,26 @@ impl App {
             ..
         } = self;
         match msg {
-            Msg::Core(event) => browser.handle(event, &mut Ports { shell, engine }),
+            Msg::Core(event) => browser.handle(
+                event,
+                &mut Ports {
+                    shell,
+                    engine,
+                    clock: &SystemClock,
+                },
+            ),
             Msg::Resized => engine.set_bounds(win::content_rect(controls)),
         }
+    }
+}
+
+/// The monotonic clock.
+#[derive(Debug)]
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 }
 
@@ -101,6 +120,7 @@ fn run_window() -> anyhow::Result<()> {
     browser.start(&mut Ports {
         shell: &mut shell,
         engine: &mut engine,
+        clock: &SystemClock,
     });
     APP.set(Some(App {
         browser,

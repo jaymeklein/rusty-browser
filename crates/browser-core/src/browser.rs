@@ -1,8 +1,9 @@
 //! The browser controller: turns user actions and engine events into window and engine calls.
 
+use crate::memory::{MemAction, MemoryPolicy};
 use crate::omnibox;
 use crate::ports::{Ports, ViewId, ViewKind};
-use crate::tabs::{Closed, Tab, TabId, TabStrip};
+use crate::tabs::{Closed, Tab, TabId, TabStrip, ViewState};
 
 /// What a new tab loads (TAB-01, TAB-02).
 pub const NEW_TAB_URL: &str = "https://duckduckgo.com/";
@@ -34,6 +35,8 @@ pub enum Action {
     AddressBlurred,
     /// The user changed the address-bar text.
     AddressEdited,
+    /// "Keep this tab awake" / "Allow this tab to sleep" on the tab at this position (MEM-10).
+    ToggleKeepAwake(usize),
 }
 
 /// Something a web view reported.
@@ -52,6 +55,8 @@ pub enum EngineEvent {
     },
     /// The page asked to open a new window (`target="_blank"`, `window.open`).
     NewWindowRequested(String),
+    /// The page started or stopped playing audio (MEM-06).
+    AudioChanged(bool),
 }
 
 /// One input to the controller.
@@ -59,6 +64,8 @@ pub enum EngineEvent {
 pub enum AppEvent {
     Action(Action),
     Engine(ViewId, EngineEvent),
+    /// The periodic timer fired: apply the memory policy (MEM-03, MEM-04).
+    Tick,
 }
 
 /// The state machine behind one browser window.
@@ -69,6 +76,7 @@ pub struct Browser {
     address_focused: bool,
     /// The user edited the address bar since it gained focus (NAV-09).
     address_dirty: bool,
+    policy: MemoryPolicy,
 }
 
 impl Browser {
@@ -90,6 +98,49 @@ impl Browser {
         match event {
             AppEvent::Action(action) => self.act(action, out),
             AppEvent::Engine(view, event) => self.engine_event(view, event, out),
+            AppEvent::Tick => self.tick(out),
+        }
+    }
+
+    pub fn policy(&self) -> MemoryPolicy {
+        self.policy
+    }
+
+    /// Apply new suspend and discard times to every tab at once (MEM-08).
+    pub fn set_policy(&mut self, policy: MemoryPolicy, out: &mut Ports<'_>) {
+        self.policy = policy;
+        self.tick(out);
+    }
+
+    /// Suspend or discard every hidden tab whose time has come (MEM-03, MEM-04).
+    fn tick(&mut self, out: &mut Ports<'_>) {
+        let now = out.clock.now();
+        let active = self.tabs.active_index();
+        let policy = self.policy;
+        let mut changed = false;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if index == active {
+                continue;
+            }
+            let (Some(step), Some(view)) = (policy.decide(tab, now), tab.view) else {
+                continue;
+            };
+            match step {
+                MemAction::Suspend => {
+                    out.engine.suspend(view);
+                    tab.state = ViewState::Suspended;
+                }
+                MemAction::Discard => {
+                    out.engine.destroy(view);
+                    tab.view = None;
+                    tab.state = ViewState::Discarded;
+                    tab.loading = false;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.show_tabs(out);
         }
     }
 
@@ -135,6 +186,18 @@ impl Browser {
                 self.address_dirty = false;
             }
             Action::AddressEdited => self.address_dirty = self.address_focused,
+            Action::ToggleKeepAwake(index) => {
+                let now = out.clock.now();
+                let active = self.tabs.active_index();
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.keep_awake = !tab.keep_awake;
+                    if !tab.keep_awake && index != active {
+                        // Its hidden time starts when it is allowed to sleep again.
+                        tab.hidden_since = Some(now);
+                    }
+                }
+                self.show_tabs(out);
+            }
         }
     }
 
@@ -172,6 +235,16 @@ impl Browser {
             EngineEvent::LoadStarted | EngineEvent::LoadFinished { .. } => {
                 if let Some(tab) = self.tabs.by_view_mut(view) {
                     tab.loading = matches!(event, EngineEvent::LoadStarted);
+                }
+            }
+            EngineEvent::AudioChanged(playing) => {
+                let now = out.clock.now();
+                if let Some(tab) = self.tabs.by_view_mut(view) {
+                    tab.playing_audio = playing;
+                    if !playing && !is_active {
+                        // The hidden time starts again when the audio stops (MEM-06).
+                        tab.hidden_since = Some(now);
+                    }
                 }
             }
         }
@@ -238,21 +311,42 @@ impl Browser {
         self.show_active(out);
     }
 
-    fn hide_active(&self, out: &mut Ports<'_>) {
-        if let Some(view) = self.tabs.active().and_then(|t| t.view) {
-            out.engine.set_visible(view, false);
+    fn hide_active(&mut self, out: &mut Ports<'_>) {
+        let now = out.clock.now();
+        if let Some(tab) = self.tabs.active_mut() {
+            tab.hidden_since = Some(now);
+            if let Some(view) = tab.view {
+                out.engine.set_visible(view, false);
+            }
         }
     }
 
-    /// Show the active tab's page, URL, navigation state and the strip (TAB-05).
+    /// Show the active tab's page, URL, navigation state and the strip (TAB-05). A suspended
+    /// page is resumed (MEM-07); a discarded one gets a new web view at its URL (MEM-05).
     fn show_active(&mut self, out: &mut Ports<'_>) {
         self.address_dirty = false;
-        if let Some(tab) = self.tabs.active() {
-            if let Some(view) = tab.view {
+        let fresh = ViewId(self.next_id + 1);
+        let Some(tab) = self.tabs.active_mut() else {
+            return;
+        };
+        tab.hidden_since = None;
+        match (tab.state, tab.view) {
+            (ViewState::Discarded, _) | (_, None) => {
+                out.engine.create(fresh, ViewKind::Tab, &tab.url);
+                tab.view = Some(fresh);
+                tab.can_back = false;
+                tab.can_fwd = false;
+                self.next_id += 1;
+            }
+            (ViewState::Suspended, Some(view)) => {
+                out.engine.resume(view);
                 out.engine.set_visible(view, true);
             }
-            out.shell.set_address(&tab.url);
+            (ViewState::Live, Some(view)) => out.engine.set_visible(view, true),
         }
+        tab.state = ViewState::Live;
+        let url = tab.url.clone();
+        out.shell.set_address(&url);
         self.show_nav(out);
         self.show_tabs(out);
     }
@@ -674,5 +768,195 @@ mod tests {
         submit(&mut browser, &mut rig, "example.com");
         assert_eq!(rig.engine.views.len(), browser.tabs().len());
         assert!(rig.engine.views.values().all(|v| v.kind == ViewKind::Tab));
+    }
+
+    use std::time::Duration;
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    fn tick(b: &mut Browser, rig: &mut Rig) {
+        b.handle(AppEvent::Tick, &mut rig.ports());
+    }
+
+    /// Two tabs: the first loaded at site1 and hidden, the second active.
+    fn hidden_first_tab() -> (Browser, Rig, ViewId) {
+        let (mut b, mut rig) = started();
+        let v1 = active_view(&b);
+        submit(&mut b, &mut rig, "site1.example");
+        act(&mut b, &mut rig, Action::NewTab);
+        (b, rig, v1)
+    }
+
+    fn first_state(b: &Browser) -> ViewState {
+        b.tabs().get(0).map(|t| t.state).expect("first tab")
+    }
+
+    #[test]
+    fn mem_03_a_tab_hidden_for_five_minutes_is_suspended_on_the_next_tick() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        rig.clock.advance(5 * MIN - Duration::from_secs(1));
+        tick(&mut b, &mut rig);
+        assert!(!rig.engine.view(v1).suspended);
+        rig.clock.advance(Duration::from_secs(1));
+        tick(&mut b, &mut rig);
+        assert!(rig.engine.view(v1).suspended);
+        assert_eq!(first_state(&b), ViewState::Suspended);
+        let active = active_view(&b);
+        assert!(
+            !rig.engine.view(active).suspended,
+            "the active tab is never suspended"
+        );
+    }
+
+    #[test]
+    fn mem_03_the_active_tab_is_never_suspended_however_long_it_is_shown() {
+        let (mut b, mut rig) = started();
+        let v = active_view(&b);
+        rig.clock.advance(120 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(!rig.engine.view(v).suspended);
+        assert!(rig.engine.views.contains_key(&v));
+    }
+
+    #[test]
+    fn mem_04_a_tab_hidden_for_fifteen_minutes_is_discarded_keeping_url_title_and_position() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        engine(
+            &mut b,
+            &mut rig,
+            v1,
+            EngineEvent::TitleChanged("Site one".into()),
+        );
+        rig.clock.advance(5 * MIN);
+        tick(&mut b, &mut rig);
+        rig.clock.advance(10 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(
+            !rig.engine.views.contains_key(&v1),
+            "the web view is destroyed"
+        );
+        let tab = b.tabs().get(0).expect("tab keeps its position");
+        assert_eq!(tab.state, ViewState::Discarded);
+        assert_eq!(tab.view, None);
+        assert_eq!(tab.url, "https://site1.example");
+        assert_eq!(rig.shell.tabs[0].label, "Site one");
+        assert_eq!(rig.shell.tabs.len(), 2);
+    }
+
+    #[test]
+    fn mem_05_selecting_a_discarded_tab_creates_a_new_view_at_its_last_url() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        rig.clock.advance(15 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(!rig.engine.views.contains_key(&v1));
+        act(&mut b, &mut rig, Action::SelectAt(0));
+        let fresh = active_view(&b);
+        assert_ne!(fresh, v1);
+        assert_eq!(
+            rig.engine.view(fresh).loads,
+            vec!["https://site1.example".to_owned()]
+        );
+        assert_eq!(rig.engine.visible(), Some(fresh));
+        assert_eq!(first_state(&b), ViewState::Live);
+        assert_eq!(rig.shell.address, "https://site1.example");
+        engine(
+            &mut b,
+            &mut rig,
+            fresh,
+            EngineEvent::TitleChanged("Back again".into()),
+        );
+        assert_eq!(rig.shell.tabs[0].label, "Back again");
+    }
+
+    #[test]
+    fn mem_06_a_tab_playing_audio_is_neither_suspended_nor_discarded() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        engine(&mut b, &mut rig, v1, EngineEvent::AudioChanged(true));
+        rig.clock.advance(60 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(rig.engine.views.contains_key(&v1));
+        assert!(!rig.engine.view(v1).suspended);
+    }
+
+    #[test]
+    fn mem_06_the_hidden_time_starts_again_when_the_audio_stops() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        engine(&mut b, &mut rig, v1, EngineEvent::AudioChanged(true));
+        rig.clock.advance(60 * MIN);
+        engine(&mut b, &mut rig, v1, EngineEvent::AudioChanged(false));
+        rig.clock.advance(4 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(
+            !rig.engine.view(v1).suspended,
+            "only 4 minutes since the audio stopped"
+        );
+        rig.clock.advance(MIN);
+        tick(&mut b, &mut rig);
+        assert!(rig.engine.view(v1).suspended);
+    }
+
+    #[test]
+    fn mem_07_selecting_a_suspended_tab_resumes_the_same_view() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        rig.clock.advance(5 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(rig.engine.view(v1).suspended);
+        act(&mut b, &mut rig, Action::SelectAt(0));
+        assert_eq!(active_view(&b), v1, "the page is kept, not reloaded");
+        assert!(!rig.engine.view(v1).suspended);
+        assert_eq!(rig.engine.visible(), Some(v1));
+        assert_eq!(rig.engine.view(v1).loads.len(), 2, "no extra load");
+        assert_eq!(first_state(&b), ViewState::Live);
+    }
+
+    #[test]
+    fn mem_07_a_resumed_tab_hidden_again_waits_a_full_suspend_time() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        rig.clock.advance(5 * MIN);
+        tick(&mut b, &mut rig);
+        act(&mut b, &mut rig, Action::SelectAt(0));
+        act(&mut b, &mut rig, Action::SelectAt(1));
+        rig.clock.advance(4 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(!rig.engine.view(v1).suspended);
+    }
+
+    #[test]
+    fn mem_10_a_tab_kept_awake_is_never_suspended_or_discarded_and_shows_as_kept_awake() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        act(&mut b, &mut rig, Action::ToggleKeepAwake(0));
+        assert!(rig.shell.tabs[0].kept_awake);
+        assert!(!rig.shell.tabs[1].kept_awake);
+        rig.clock.advance(60 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(rig.engine.views.contains_key(&v1));
+        assert!(!rig.engine.view(v1).suspended);
+    }
+
+    #[test]
+    fn mem_10_allowing_the_tab_to_sleep_again_restarts_its_hidden_time() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        act(&mut b, &mut rig, Action::ToggleKeepAwake(0));
+        rig.clock.advance(60 * MIN);
+        act(&mut b, &mut rig, Action::ToggleKeepAwake(0));
+        assert!(!rig.shell.tabs[0].kept_awake);
+        tick(&mut b, &mut rig);
+        assert!(!rig.engine.view(v1).suspended);
+        rig.clock.advance(5 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(rig.engine.view(v1).suspended);
+    }
+
+    #[test]
+    fn mem_08_new_times_apply_to_every_tab_at_once() {
+        let (mut b, mut rig, v1) = hidden_first_tab();
+        rig.clock.advance(2 * MIN);
+        tick(&mut b, &mut rig);
+        assert!(!rig.engine.view(v1).suspended);
+        b.set_policy(MemoryPolicy::from_minutes(1, 2), &mut rig.ports());
+        assert!(
+            !rig.engine.views.contains_key(&v1),
+            "2 minutes hidden reaches the new discard time"
+        );
     }
 }

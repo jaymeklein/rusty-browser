@@ -5,6 +5,7 @@
 
 pub mod browser;
 pub mod keys;
+pub mod memory;
 pub mod omnibox;
 pub mod ports;
 pub mod tabs;
@@ -13,4 +14,4 @@ pub mod tabs;
 mod fakes;
 
 pub use browser::{Action, AppEvent, Browser, EngineEvent, NEW_TAB_URL};
-pub use ports::{Engine, Ports, Shell, TabView, ViewId, ViewKind};
+pub use ports::{Clock, Engine, Ports, Shell, TabView, ViewId, ViewKind};

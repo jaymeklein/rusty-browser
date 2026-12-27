@@ -10,7 +10,8 @@ use browser_core::keys::{self, Key};
 use browser_core::{Action, AppEvent, Shell, TabView};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HFONT, HGDIOBJ,
+    COLOR_BTNFACE, ClientToScreen, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HFONT,
+    HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -24,14 +25,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, ES_AUTOHSCROLL, GetClientRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    IDC_ARROW, IsChild, LoadCursorW, MSG, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY, WM_SETFONT,
-    WM_SIZE, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    AppendMenuW, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, GetClientRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsChild, LoadCursorW, MF_STRING, MSG,
+    MoveWindow, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SPI_GETNONCLIENTMETRICS, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos,
+    SetWindowTextW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY,
+    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -60,6 +63,16 @@ const EN_KILLFOCUS: u16 = 0x0200;
 const EN_CHANGE: u16 = 0x0300;
 
 const RELOAD_GLYPH: &str = "⟳";
+
+/// The 15-second tick that drives the memory policy and later the history flush.
+const TICK_TIMER: usize = 1;
+const TICK_MS: u32 = 15_000;
+
+/// Tab right-click menu (MEM-10).
+pub const KEEP_AWAKE_ON: &str = "Keep this tab awake";
+pub const KEEP_AWAKE_OFF: &str = "Allow this tab to sleep";
+/// Shown before the label of a kept-awake tab.
+pub const KEPT_AWAKE_MARK: &str = "☀ ";
 const STOP_GLYPH: &str = "✕";
 
 /// The native controls of the main window.
@@ -96,6 +109,8 @@ thread_local! {
     static ON_WAKE: Cell<Option<fn()>> = const { Cell::new(None) };
     /// Set while the browser itself writes the address bar, so EN_CHANGE is not a user edit.
     static WRITING_ADDRESS: Cell<bool> = const { Cell::new(false) };
+    /// Which tabs are kept awake, in strip order, for the tab right-click menu (MEM-10).
+    static KEPT_AWAKE: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Register the function the window procedure calls on [`WM_APP_WAKE`].
@@ -216,6 +231,8 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             None,
         )?;
         SINK.set(Some(EventSink::new(tx, main)));
+        // The memory policy runs on this tick (MEM-03, MEM-04).
+        SetTimer(Some(main), TICK_TIMER, TICK_MS, None);
         let plain = WINDOW_EX_STYLE(0);
         let button = WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32);
         let tab_style = WINDOW_STYLE(TCS_FOCUSNEVER);
@@ -447,6 +464,10 @@ unsafe extern "system" fn main_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TICK_TIMER => {
+            queue(Msg::Core(AppEvent::Tick));
+            LRESULT(0)
+        }
         WM_APP_WAKE => {
             if let Some(handler) = ON_WAKE.get() {
                 handler();
@@ -499,23 +520,77 @@ unsafe extern "system" fn tabs_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    if msg == WM_MBUTTONUP {
-        let x = (lparam.0 & 0xFFFF) as i16 as i32;
-        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-        let mut hit = TCHITTESTINFO {
-            pt: POINT { x, y },
-            ..Default::default()
-        };
-        let hit_ptr = LPARAM(&mut hit as *mut _ as isize);
-        // SAFETY: `hit` lives across the call to our own tab control.
-        let index = unsafe { SendMessageW(hwnd, TCM_HITTEST, None, Some(hit_ptr)) }.0;
-        if index >= 0 {
-            queue_action(Action::CloseAt(index as usize));
+    match msg {
+        WM_MBUTTONUP => {
+            if let Some(index) = tab_at(hwnd, lparam) {
+                queue_action(Action::CloseAt(index));
+            }
+            return LRESULT(0);
         }
-        return LRESULT(0);
+        WM_RBUTTONUP => {
+            if let Some(index) = tab_at(hwnd, lparam) {
+                tab_menu(hwnd, lparam, index);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
     }
     // SAFETY: default handling by the tab control.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// The tab under a mouse position given in client coordinates of the tab control.
+fn tab_at(tabs: HWND, lparam: LPARAM) -> Option<usize> {
+    let mut hit = TCHITTESTINFO {
+        pt: point(lparam),
+        ..Default::default()
+    };
+    let hit_ptr = LPARAM(&mut hit as *mut _ as isize);
+    // SAFETY: `hit` lives across the call to our own tab control.
+    let index = unsafe { SendMessageW(tabs, TCM_HITTEST, None, Some(hit_ptr)) }.0;
+    usize::try_from(index).ok()
+}
+
+fn point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    }
+}
+
+/// The tab's right-click menu: keep it awake or let it sleep (MEM-10), or close it.
+fn tab_menu(tabs: HWND, lparam: LPARAM, index: usize) {
+    const KEEP: usize = 1;
+    const CLOSE: usize = 2;
+    let kept = KEPT_AWAKE.with_borrow(|k| k.get(index).copied().unwrap_or(false));
+    let label = if kept { KEEP_AWAKE_OFF } else { KEEP_AWAKE_ON };
+    let mut at = point(lparam);
+    // SAFETY: the menu is created, shown modally and destroyed here; strings outlive the calls.
+    let choice = unsafe {
+        let _ = ClientToScreen(tabs, &mut at);
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, KEEP, &HSTRING::from(label));
+        let _ = AppendMenuW(menu, MF_STRING, CLOSE, w!("Close tab"));
+        let owner = CONTROLS.get().map_or(tabs, |c| c.main);
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+        let choice = TrackPopupMenu(menu, flags, at.x, at.y, None, owner, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        choice
+    };
+    match choice {
+        KEEP => queue_action(Action::ToggleKeepAwake(index)),
+        CLOSE => queue_action(Action::CloseAt(index)),
+        _ => {}
+    }
+}
+
+/// The tab-strip text: kept-awake tabs carry a marker (MEM-10).
+fn strip_label(tab: &TabView) -> String {
+    if tab.kept_awake {
+        format!("{KEPT_AWAKE_MARK}{}", tab.label)
+    } else {
+        tab.label.clone()
+    }
 }
 
 /// Implements [`Shell`] on the native controls.
@@ -537,7 +612,7 @@ impl Shell for Win32Shell {
         unsafe {
             SendMessageW(hwnd, TCM_DELETEALLITEMS, None, None);
             for (index, tab) in tabs.iter().enumerate() {
-                let mut text: Vec<u16> = tab.label.encode_utf16().chain(Some(0)).collect();
+                let mut text: Vec<u16> = strip_label(tab).encode_utf16().chain(Some(0)).collect();
                 let item = TCITEMW {
                     mask: TCIF_TEXT,
                     pszText: PWSTR(text.as_mut_ptr()),
@@ -548,6 +623,7 @@ impl Shell for Win32Shell {
             }
             SendMessageW(hwnd, TCM_SETCURSEL, Some(WPARAM(active)), None);
         }
+        KEPT_AWAKE.set(tabs.iter().map(|t| t.kept_awake).collect());
     }
 
     fn set_address(&mut self, text: &str) {

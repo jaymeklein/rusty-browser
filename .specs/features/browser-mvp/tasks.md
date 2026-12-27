@@ -14,7 +14,7 @@ Before S1, one scaffolding commit holds the specs, `scripts/cargo.sh`, `scripts/
   Where: `browser-core/{browser,ports,tabs,omnibox}.rs`; `rusty-browser/{lib,main,paths}.rs`, `win/`, `engine/` (environment, tab view), `build.rs` + app manifest; `tests/engine.rs` harness; `scripts/measure-shell-memory.ps1`
 - [x] **S2** Tabs and navigation: new, close, select, titles, popups-as-tabs, back/forward/reload/stop, address-bar focus and URL sync - TAB-02..07, NAV-06..09
   Where: `browser.rs`, `tabs.rs`; `win/` tab control, buttons, accelerators, AcceleratorKeyPressed; `engine/` navigation events (design R2)
-- [ ] **S3** Memory policy: suspend, discard, re-create, audio exemption, keep awake - MEM-03..07, MEM-10
+- [x] **S3** Memory policy: suspend, discard, re-create, audio exemption, keep awake - MEM-03..07, MEM-10
   Where: `memory.rs`, `browser.rs` tick; `win/` tab context menu and WM_TIMER; `engine/` TrySuspend, audio events
 - [ ] **S4** Data stores and internal pages, then history on top: atomic writes, quarantine, the `rusty-internal` protocol, origin-gated IPC - DATA-01, DATA-02, DATA-04, SEC-01, SEC-02, NAV-10, HIST-01..07
   Where: `store.rs`, `ipc.rs`, `internal.rs`, `history.rs`; `rusty-browser/pages/{rusty.js,rusty.css,history.html}`, `engine/` protocol handler

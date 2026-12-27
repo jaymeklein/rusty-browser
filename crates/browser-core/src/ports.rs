@@ -15,6 +15,8 @@ pub enum ViewKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabView {
     pub label: String,
+    /// The tab is kept awake (MEM-10): shown in the strip and in its right-click menu.
+    pub kept_awake: bool,
 }
 
 /// The native browser window: tab strip, address bar and buttons.
@@ -45,12 +47,22 @@ pub trait Engine {
     fn forward(&mut self, view: ViewId);
     fn reload(&mut self, view: ViewId);
     fn stop(&mut self, view: ViewId);
+    /// Suspend a hidden web view; its page stays intact (MEM-03).
+    fn suspend(&mut self, view: ViewId);
+    /// Resume a suspended web view (MEM-07).
+    fn resume(&mut self, view: ViewId);
+}
+
+/// The time source. The app reads the monotonic clock; tests move a fake one.
+pub trait Clock {
+    fn now(&self) -> std::time::Instant;
 }
 
 /// Everything the controller may call while it handles one event.
 pub struct Ports<'a> {
     pub shell: &'a mut dyn Shell,
     pub engine: &'a mut dyn Engine,
+    pub clock: &'a dyn Clock,
 }
 
 impl std::fmt::Debug for Ports<'_> {

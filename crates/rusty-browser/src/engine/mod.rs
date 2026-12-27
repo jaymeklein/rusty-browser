@@ -10,16 +10,18 @@ use browser_core::{AppEvent, Engine, EngineEvent, ViewId, ViewKind};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, CreateCoreWebView2EnvironmentWithOptions,
-    ICoreWebView2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2, ICoreWebView2_3, ICoreWebView2_8, ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2EnvironmentCompletedHandler, HistoryChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler, SourceChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, SourceChangedEventHandler, TrySuspendCompletedHandler,
     take_pwstr,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, RECT};
-use windows_core::{BOOL, HSTRING, PCWSTR, PWSTR};
+use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
@@ -191,6 +193,23 @@ impl WebEngine {
                 })),
                 &mut token,
             )?;
+            let e = emit.clone();
+            core.cast::<ICoreWebView2_8>()?
+                .add_IsDocumentPlayingAudioChanged(
+                    &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(
+                        move |sender, _| {
+                            if let Some(sender) =
+                                sender.and_then(|s| s.cast::<ICoreWebView2_8>().ok())
+                            {
+                                let mut playing = BOOL(0);
+                                sender.IsDocumentPlayingAudio(&mut playing)?;
+                                e(EngineEvent::AudioChanged(playing.as_bool()));
+                            }
+                            Ok(())
+                        },
+                    )),
+                    &mut token,
+                )?;
             let e = emit;
             core.add_HistoryChanged(
                 &HistoryChangedEventHandler::create(Box::new(move |sender, _| {
@@ -231,6 +250,15 @@ impl WebEngine {
             )?;
         }
         Ok(())
+    }
+
+    /// Whether the engine reports `view` as suspended.
+    pub fn is_suspended(&self, view: ViewId) -> Option<bool> {
+        let core = self.core(view)?.cast::<ICoreWebView2_3>().ok()?;
+        let mut suspended = BOOL(0);
+        // SAFETY: `suspended` is a valid out-pointer.
+        unsafe { core.IsSuspended(&mut suspended) }.ok()?;
+        Some(suspended.as_bool())
     }
 
     fn core(&self, view: ViewId) -> Option<ICoreWebView2> {
@@ -311,6 +339,36 @@ impl Engine for WebEngine {
         if let Some(core) = self.core(view) {
             // SAFETY: a plain call on a live web view.
             check("Stop", unsafe { core.Stop() });
+        }
+    }
+
+    fn suspend(&mut self, view: ViewId) {
+        let Some(core) = self
+            .core(view)
+            .and_then(|c| c.cast::<ICoreWebView2_3>().ok())
+        else {
+            return;
+        };
+        // MemoryUsageTargetLevel is never set alongside this (design: Q13).
+        let done = TrySuspendCompletedHandler::create(Box::new(|result, suspended| {
+            if let Err(e) = result {
+                tracing::warn!("TrySuspend failed: {e}");
+            } else if !suspended {
+                tracing::debug!("the engine declined to suspend a tab");
+            }
+            Ok(())
+        }));
+        // SAFETY: the view is hidden (the controller suspends only hidden tabs) and live.
+        check("TrySuspend", unsafe { core.TrySuspend(&done) });
+    }
+
+    fn resume(&mut self, view: ViewId) {
+        if let Some(core) = self
+            .core(view)
+            .and_then(|c| c.cast::<ICoreWebView2_3>().ok())
+        {
+            // SAFETY: a plain call on a live web view.
+            check("Resume", unsafe { core.Resume() });
         }
     }
 }

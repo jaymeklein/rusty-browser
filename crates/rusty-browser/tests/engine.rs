@@ -36,7 +36,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 4] = [
+        let scenarios: [Scenario; 5] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -52,6 +52,10 @@ mod windows_only {
             (
                 "TAB-07 a page's window.open is reported as a new-window request, not a window",
                 tab_07,
+            ),
+            (
+                "MEM-03 MEM-07 a hidden view suspends in the engine and resumes when shown",
+                mem_03,
             ),
         ];
         let mut failed = 0;
@@ -185,6 +189,50 @@ mod windows_only {
         wait_for(&rx, view, "can go forward", |e| {
             matches!(e, EngineEvent::HistoryChanged { can_fwd: true, .. })
         })?;
+        Ok(())
+    }
+
+    /// Pump messages until `done` holds, or 20 s pass.
+    fn pump_until(what: &str, done: impl Fn() -> bool) -> Outcome {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if done() {
+                return Ok(());
+            }
+            let mut msg = MSG::default();
+            // SAFETY: the standard message pump on this thread with a valid out-pointer.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Err(format!("timed out waiting for {what}"))
+    }
+
+    fn mem_03() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let base = serve("page")?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &format!("{base}/a"));
+        wait_for(&rx, view, "load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+        engine.set_visible(view, false);
+        engine.suspend(view);
+        let engine = std::cell::RefCell::new(engine);
+        pump_until("suspended", || {
+            engine.borrow().is_suspended(view) == Some(true)
+        })?;
+        let mut engine = engine.into_inner();
+        engine.resume(view);
+        engine.set_visible(view, true);
+        if engine.is_suspended(view) != Some(false) {
+            return Err("the view is still suspended after resume".into());
+        }
         Ok(())
     }
 

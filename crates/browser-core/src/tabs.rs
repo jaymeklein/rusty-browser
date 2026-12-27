@@ -1,5 +1,7 @@
 //! The ordered set of tabs in the window and which one is active.
 
+use std::time::Instant;
+
 use crate::ports::{TabView, ViewId};
 
 /// Longest tab label before it is cut (TAB-06).
@@ -9,17 +11,34 @@ pub const LABEL_MAX_CHARS: usize = 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TabId(pub u64);
 
+/// What the tab's web view is doing with its memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ViewState {
+    #[default]
+    Live,
+    /// Suspended by the engine; the page is intact (MEM-03, MEM-07).
+    Suspended,
+    /// The web view is gone; only URL, title and position remain (MEM-04).
+    Discarded,
+}
+
 /// One browser tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tab {
     pub id: TabId,
-    /// The web view showing the tab, or `None` when it has none.
+    /// The web view showing the tab, or `None` once it is discarded.
     pub view: Option<ViewId>,
     pub url: String,
     pub title: String,
     pub can_back: bool,
     pub can_fwd: bool,
     pub loading: bool,
+    pub state: ViewState,
+    /// When the tab was last hidden, or `None` while it is the active tab.
+    pub hidden_since: Option<Instant>,
+    pub playing_audio: bool,
+    /// The user chose "Keep this tab awake" (MEM-10).
+    pub keep_awake: bool,
 }
 
 impl Tab {
@@ -32,6 +51,10 @@ impl Tab {
             can_back: false,
             can_fwd: false,
             loading: false,
+            state: ViewState::Live,
+            hidden_since: None,
+            playing_audio: false,
+            keep_awake: false,
         }
     }
 }
@@ -133,6 +156,14 @@ impl TabStrip {
         self.tabs.get(index)
     }
 
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut Tab> {
+        self.tabs.get_mut(index)
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
+        self.tabs.iter_mut()
+    }
+
     pub fn index_of_view(&self, view: ViewId) -> Option<usize> {
         self.tabs.iter().position(|t| t.view == Some(view))
     }
@@ -149,7 +180,10 @@ impl TabStrip {
     pub fn views(&self) -> Vec<TabView> {
         self.tabs
             .iter()
-            .map(|t| TabView { label: label(t) })
+            .map(|t| TabView {
+                label: label(t),
+                kept_awake: t.keep_awake,
+            })
             .collect()
     }
 }

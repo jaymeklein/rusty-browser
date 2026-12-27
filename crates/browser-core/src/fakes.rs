@@ -1,9 +1,11 @@
 //! Test doubles for the ports. They keep the state a real window and engine would show, so tests
 //! assert outcomes (what is on screen, which views exist) rather than call counts.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
-use crate::ports::{Engine, Ports, Shell, TabView, ViewId, ViewKind};
+use crate::ports::{Clock, Engine, Ports, Shell, TabView, ViewId, ViewKind};
 
 #[derive(Debug, Default)]
 pub struct FakeShell {
@@ -50,6 +52,7 @@ pub struct FakeView {
     /// How many steps back the view has gone, minus forward steps.
     pub history_offset: i32,
     pub stopped: bool,
+    pub suspended: bool,
 }
 
 impl FakeView {
@@ -98,6 +101,7 @@ impl Engine for FakeEngine {
                 visible: true,
                 history_offset: 0,
                 stopped: false,
+                suspended: false,
             },
         );
     }
@@ -127,6 +131,40 @@ impl Engine for FakeEngine {
     fn stop(&mut self, view: ViewId) {
         self.get(view).stopped = true;
     }
+    fn suspend(&mut self, view: ViewId) {
+        let v = self.get(view);
+        assert!(!v.visible, "only a hidden view can be suspended");
+        v.suspended = true;
+    }
+    fn resume(&mut self, view: ViewId) {
+        self.get(view).suspended = false;
+    }
+}
+
+/// A clock that moves only when a test says so.
+#[derive(Debug)]
+pub struct FakeClock {
+    now: Cell<Instant>,
+}
+
+impl Default for FakeClock {
+    fn default() -> Self {
+        Self {
+            now: Cell::new(Instant::now()),
+        }
+    }
+}
+
+impl FakeClock {
+    pub fn advance(&self, by: Duration) {
+        self.now.set(self.now.get() + by);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
 }
 
 /// A shell and an engine, lent out as [`Ports`].
@@ -134,6 +172,7 @@ impl Engine for FakeEngine {
 pub struct Rig {
     pub shell: FakeShell,
     pub engine: FakeEngine,
+    pub clock: FakeClock,
 }
 
 impl Rig {
@@ -141,6 +180,7 @@ impl Rig {
         Ports {
             shell: &mut self.shell,
             engine: &mut self.engine,
+            clock: &self.clock,
         }
     }
 }
