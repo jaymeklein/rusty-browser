@@ -195,6 +195,8 @@ struct CompanionState {
     current: Option<std::path::PathBuf>,
     /// A generation being added; it replaces `current` once the profile takes it.
     pending: Option<std::path::PathBuf>,
+    /// The tab to reload once the generation a shield toggle asked for is in (FLT-20).
+    reload: Option<ViewId>,
 }
 
 /// The filter-list job and what the settings page shows (FLT-01, FLT-04).
@@ -382,6 +384,7 @@ impl Browser {
                     out.shell.set_status(adblock::UNAVAILABLE);
                 }
                 self.next_filter_job(out);
+                self.reload_when_protected(out);
                 self.send_filters(None, out);
                 return;
             }
@@ -395,6 +398,7 @@ impl Browser {
                     Err(e) => tracing::warn!("page protection: {e}"),
                 }
                 self.next_filter_job(out);
+                self.reload_when_protected(out);
                 return;
             }
             JobResult::Removed { id, result } => {
@@ -1030,6 +1034,7 @@ impl Browser {
             if let Err(e) = result {
                 tracing::error!("the previous page protection was refused too: {e}");
             }
+            self.reload_when_protected(out);
             return;
         };
         match result {
@@ -1049,6 +1054,7 @@ impl Browser {
                 }
             }
         }
+        self.reload_when_protected(out);
     }
 
     /// Use the uBlock Origin resources saved by the last refresh, so stand-ins work from the
@@ -1097,11 +1103,29 @@ impl Browser {
         self.dirty.insert(StoreId::Settings);
         self.flush(out);
         self.show_star(out);
-        // Hiding and scriptlets follow once the companion is regenerated (FLT-20).
+        // Network blocking follows at once; hiding, scriptlets and stand-ins in the page follow
+        // once the companion is regenerated, so the tab reloads then (FLT-20).
         if self.filters.started {
+            self.companion.reload = self.tabs.active().and_then(|t| t.view);
             self.companion_job(out);
+        } else {
+            self.with_active_view(out, |out, v| out.engine.reload(v));
         }
-        self.with_active_view(out, |out, v| out.engine.reload(v));
+    }
+
+    /// Reload the tab a shield toggle left waiting, once no companion work is left: the new
+    /// generation is in, refused, or was never needed.
+    fn reload_when_protected(&mut self, out: &mut Ports<'_>) {
+        let busy = self.companion.pending.is_some()
+            || self.filters.running
+            || self.filters.companion_queued
+            || self.filters.queued.is_some();
+        if busy {
+            return;
+        }
+        if let Some(view) = self.companion.reload.take() {
+            out.engine.reload(view);
+        }
     }
 
     fn engine_event(&mut self, view: ViewId, event: EngineEvent, out: &mut Ports<'_>) {

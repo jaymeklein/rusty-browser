@@ -334,9 +334,13 @@ impl AdBlocker {
             .cloned()
             .collect();
         selectors.sort();
+        let mut exceptions: Vec<String> = resources.exceptions.into_iter().collect();
+        exceptions.sort();
         crate::companion::HostCode {
             script: resources.injected_script,
             selectors,
+            exceptions,
+            generichide: resources.generichide,
         }
     }
 }
@@ -621,6 +625,7 @@ pub fn generate_companion(
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .collect();
     let keys = crate::companion::keys(texts.iter().map(String::as_str));
+    let generic = crate::companion::generic(texts.iter().map(String::as_str));
     let code = |url: &str| blocker.host_code(url);
     let path = crate::companion::write(
         dir,
@@ -628,6 +633,7 @@ pub fn generate_companion(
             keys: &keys,
             code: &code,
             paused,
+            generic: &generic,
         },
     )?;
     let json = serde_json::to_vec(paused).map_err(|e| e.to_string())?;
@@ -812,6 +818,7 @@ mod tests {
                 keys: &keys,
                 code: &code,
                 paused: &paused,
+                generic: &Default::default(),
             },
             1,
         );
@@ -865,6 +872,7 @@ mod tests {
                 keys: &keys,
                 code: &code,
                 paused: &paused,
+                generic: &Default::default(),
             },
             1,
         );
@@ -1651,7 +1659,7 @@ mod tests {
     }
 
     #[test]
-    fn flt_16_a_redirect_rule_with_a_stand_in_answers_with_it_and_others_still_block() {
+    fn flt_16_flt_20_a_redirect_rule_with_a_stand_in_answers_with_it_and_others_still_block() {
         let dir = tempfile::tempdir().expect("tempdir");
         let copy =
             crate::ubo::fetch_copy(dir.path(), &crate::ubo::tests::Cdn::new("1.78.2"), "1.78.2")
@@ -1696,7 +1704,7 @@ mod tests {
             ),
             "the alias noopjs names noop.js"
         );
-        // A paused host is not touched.
+        // A paused host gets no stand-in either (FLT-20).
         blocker.set_paused(&BTreeSet::from(["news.example".to_owned()]));
         assert_eq!(
             blocker.check("https://ads.example/a.js", page, "script"),
@@ -1930,6 +1938,28 @@ mod controller_tests {
             "script"
         ));
         let loads = rig.engine.view(view).loads.len();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let id = crate::companion::id();
+        // The companion is regenerated without the host; the tab reloads once it is in.
+        let regenerated = |browser: &mut Browser, rig: &mut Rig, n: u32| {
+            let generation = dir.path().join(format!("companion-{n}"));
+            std::fs::create_dir_all(&generation).expect("dir");
+            browser.handle(
+                AppEvent::Job(JobResult::Companion(Ok(generation.clone()))),
+                &mut rig.ports(),
+            );
+            assert_eq!(
+                rig.profile.calls.last().map(String::as_str),
+                Some(format!("add {id} {}", generation.display()).as_str())
+            );
+            browser.handle(
+                AppEvent::Job(JobResult::Added {
+                    id: id.clone(),
+                    result: Ok(()),
+                }),
+                &mut rig.ports(),
+            );
+        };
         browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
         assert_eq!(rig.shell.shield, Some(false));
         assert!(!browser.blocker().borrow().should_block(
@@ -1937,6 +1967,17 @@ mod controller_tests {
             page.clone(),
             "script"
         ));
+        assert_eq!(
+            rig.jobs.companions.last(),
+            Some(&BTreeSet::from(["news.example".to_owned()])),
+            "FLT-20: regenerated without the paused host"
+        );
+        assert_eq!(
+            rig.engine.view(view).loads.len(),
+            loads,
+            "not before it is in"
+        );
+        regenerated(&mut browser, &mut rig, 1);
         assert_eq!(rig.engine.view(view).loads.len(), loads + 1, "reloaded");
         let evals = rig.engine.view(view).evals.len();
         browser.handle(
@@ -1955,6 +1996,41 @@ mod controller_tests {
             page,
             "script"
         ));
+        assert_eq!(rig.jobs.companions.last(), Some(&BTreeSet::new()));
+        regenerated(&mut browser, &mut rig, 2);
+        assert_eq!(rig.engine.view(view).loads.len(), loads + 2);
+    }
+
+    #[test]
+    fn flt_20_the_tab_reloads_even_when_the_companion_cannot_be_regenerated() {
+        let (mut browser, mut rig, view) = started();
+        browser.start_adblock(Some(engine_bytes()), false, &mut rig.ports());
+        visit(&mut browser, &mut rig, view, "https://news.example/a");
+        let loads = rig.engine.view(view).loads.len();
+        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        browser.handle(
+            AppEvent::Job(JobResult::Companion(Err("disk full".into()))),
+            &mut rig.ports(),
+        );
+        assert_eq!(rig.engine.view(view).loads.len(), loads + 1);
+        // Two quick toggles: one reload, after the job that covers both.
+        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        assert_eq!(
+            rig.jobs.companions.len(),
+            2,
+            "the second waits for the first"
+        );
+        browser.handle(
+            AppEvent::Job(JobResult::Companion(Err("disk full".into()))),
+            &mut rig.ports(),
+        );
+        assert_eq!(rig.jobs.companions.len(), 3, "the queued one starts");
+        assert_eq!(rig.engine.view(view).loads.len(), loads + 1);
+        browser.handle(
+            AppEvent::Job(JobResult::Companion(Err("disk full".into()))),
+            &mut rig.ports(),
+        );
         assert_eq!(rig.engine.view(view).loads.len(), loads + 2);
     }
 

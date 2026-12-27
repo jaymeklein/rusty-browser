@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 21] = [
+        let scenarios: [Scenario; 22] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -59,6 +59,10 @@ mod windows_only {
             (
                 "FLT-17 FLT-19 ADB-02 the companion runs scriptlets first in every frame and hides, leaving no trace",
                 flt_17,
+            ),
+            (
+                "FLT-18 FLT-20 generic hiding covers every host and later elements, except exceptions and paused hosts",
+                flt_18,
             ),
             (
                 "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 FLT-10 FLT-11 the settings page shows each list and sends its changes",
@@ -1338,6 +1342,7 @@ mod windows_only {
                 keys: &keys,
                 code: &code,
                 paused: &paused,
+                generic: &Default::default(),
             },
         )?;
         let main = r#"<!doctype html><html><head><script>window.early = String(window.adFlag);</script></head>
@@ -1399,6 +1404,81 @@ mod windows_only {
             }
         }
         Ok(())
+    }
+
+    fn flt_18() -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment =
+            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        engine.set_bounds(win::content_rect(&controls));
+        let mut profile = Profile::new(engine.shared_profile(), sink);
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(copy.join("js/resources")).map_err(|e| e.to_string())?;
+        std::fs::write(
+            copy.join("js/resources/scriptlets.js"),
+            "function setFlag(name, value) {\n    window[name] = value;\n}\nregisterScriptlet(setFlag, {\n    name: 'set-flag.js',\n});\n",
+        )
+        .map_err(|e| e.to_string())?;
+        let json =
+            serde_json::to_vec(&browser_core::ubo::convert(&copy)).map_err(|e| e.to_string())?;
+        let rules = "##.generic-ad\nquiet.localhost#@#.generic-ad\n@@||nohide.localhost^$generichide\nsite.localhost,paused.localhost##+js(set-flag, adFlag, 1)\n";
+        let mut blocker = browser_core::adblock::AdBlocker::from_default_rules(rules);
+        blocker.set_resources(&json)?;
+        let keys = browser_core::companion::keys([rules]);
+        let generic = browser_core::companion::generic([rules]);
+        let code = |url: &str| blocker.host_code(url);
+        let paused = std::collections::BTreeSet::from(["paused.localhost".to_owned()]);
+        let adblock_dir = dir.path().join("adblock");
+        std::fs::create_dir_all(&adblock_dir).map_err(|e| e.to_string())?;
+        let generated = browser_core::companion::write(
+            &adblock_dir,
+            &browser_core::companion::Input {
+                keys: &keys,
+                code: &code,
+                paused: &paused,
+                generic: &generic,
+            },
+        )?;
+        let page = r#"<!doctype html><body><div class="generic-ad" id="first">AD</div><div id="content">news</div></body>"#;
+        let port = serve_pages(vec![("/", page)])?;
+        let first = ViewId(1);
+        engine.create(
+            first,
+            ViewKind::Tab,
+            &format!("http://other.localhost:{port}/"),
+        );
+        wait_for(&rx, first, "first load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+        profile.add(&browser_core::companion::id(), &generated);
+        match wait_job(&rx, "the companion", |j| {
+            matches!(j, JobResult::Added { .. })
+        })? {
+            JobResult::Added { result: Ok(()), .. } => {}
+            other => return Err(format!("companion add: {other:?}")),
+        }
+        // The probe adds an ad after load, then reads what is shown.
+        let probe = "const late = document.createElement('div'); late.className = 'generic-ad'; document.body.appendChild(late); window.ipc.postMessage([getComputedStyle(document.getElementById('first')).display, getComputedStyle(late).display, getComputedStyle(document.getElementById('content')).display, String(window.adFlag)].join('|'))";
+        let mut seen = Vec::new();
+        for host in ["site", "quiet", "nohide", "paused"] {
+            engine.navigate(first, &format!("http://{host}.localhost:{port}/"));
+            wait_for(&rx, first, host, |e| {
+                matches!(e, EngineEvent::LoadFinished { ok: true })
+            })?;
+            engine.eval(first, probe);
+            let (_, state) = wait_ipc(&rx, first, host)?;
+            seen.push(format!("{host}:{state}"));
+        }
+        expect(
+            seen.join(" "),
+            "site:none|none|block|1 quiet:block|block|block|undefined nohide:block|block|block|undefined paused:block|block|block|undefined",
+        )
     }
 
     fn flt_16() -> Outcome {
