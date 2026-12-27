@@ -1,6 +1,6 @@
 # Configurable Filter Lists Specification
 
-**Approved**: pending (reopened by Q31-Q38; first approval 2026-12-27 - user: "Approve the spec")
+**Approved**: 2026-12-27 - user: "Approve the spec" (re-approval after Q31-Q39; first approval: "Approve the spec")
 
 ## Problem Statement
 
@@ -59,7 +59,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 | --- | --- | --- | --- |
 | A list's format is detected from its text, not chosen by the user | Hosts format when at least 90% of its rule lines are a hostname with an optional leading IP; otherwise adblock syntax | Q27 asked for all three formats to load; the probe shows a wrong format over-blocks, and detection needs no user decision | y - Q27 |
 | "Pinned to uBO's release tags" | The newest tag from jsDelivr's list that is digits and dots only (no beta suffix), with every file fetched at that exact tag | Q36's words; a beta is not a release | y - Q36 |
-| The generated extension | Hidden from the Extensions menu and `rusty://extensions`, like WebView2's own Microsoft extensions | It is part of the blocker, switched with it, not a user extension | n |
+| The generated extension | Hidden from the Extensions menu and `rusty://extensions`, like WebView2's own Microsoft extensions | It is part of the blocker, switched with it, not a user extension | y - Q39 |
 | A Pi-hole `*.domain` wildcard line | Read as `domain`, which blocks the domain and its subdomains | Hosts format rejects the wildcard (probe); blocking the parent too is what a DNS blocker's wildcard list intends | y - Q27 |
 
 **Open questions:** none - all resolved or logged above.
@@ -82,6 +82,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 - Q36 uBlock Origin code: "Download from uBO, pinned (Recommended)" - criteria FLT-15, FLT-16, FLT-17
 - Q37 uBlock Origin's lists: "Yes, on by default (Recommended)" - criterion FLT-02
 - Q38 Which lists may run scriptlets: "Default lists only (Recommended)" - criteria FLT-13, FLT-17
+- Q39 The generated extension in the extension lists: "Hidden (Recommended)" - criterion FLT-21, Assumptions
 
 ## User Stories
 
