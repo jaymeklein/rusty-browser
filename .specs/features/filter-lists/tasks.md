@@ -1,6 +1,6 @@
 # Configurable Filter Lists Tasks
 
-**Approved**: pending
+**Approved**: 2026-12-27 - user: "Approve the tasks"
 **Slice gate**: `bash scripts/test-ids.sh --workspace`
 **Run core**: `bash scripts/test-ids.sh -p crx -p browser-core`
 **Run app**: `bash scripts/test-ids.sh -p rusty-browser`
@@ -41,6 +41,6 @@ Proof: walk
 
 ## Handoff
 
-**Settled mid-build:** none
+**Settled mid-build:** push each slice commit to GitHub - user (browser-mvp): "Start commiting to github: https://github.com/jaymeklein/rusty-browser"; keep build output small - user: "remember to clear the build files, the folder has more than 6gb alreadt"
 **Dispatched:** none
 **Walked:** not yet
