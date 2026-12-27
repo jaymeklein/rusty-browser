@@ -63,6 +63,8 @@ struct Pending {
     /// Whether the extension was enabled before this install replaced it (EXT-12).
     was_enabled: Option<bool>,
     unpacked: Option<Unpacked>,
+    /// The engine refused an update and the previous version is being added back (EXT-12).
+    restoring: bool,
 }
 
 /// What the controller should do after an install step.
@@ -72,6 +74,13 @@ pub enum Next {
     Add(ExtensionId, PathBuf),
     /// Tell the user; the install is over.
     Done(String),
+    /// The engine refused an update: add the restored previous version back, and tell the user
+    /// (EXT-12, EXT-14).
+    Restore {
+        id: ExtensionId,
+        dir: PathBuf,
+        message: String,
+    },
     /// The engine took it; disable it again when it was disabled before (EXT-12).
     Installed {
         message: String,
@@ -122,6 +131,7 @@ impl Extensions {
             Pending {
                 was_enabled,
                 unpacked: None,
+                restoring: false,
             },
         );
         true
@@ -149,6 +159,19 @@ impl Extensions {
         let Some(pending) = self.installing.remove(id) else {
             return Next::Done(String::new());
         };
+        if pending.restoring {
+            // The previous version is back in the engine; it keeps its enabled state.
+            return match result {
+                Ok(()) => Next::Installed {
+                    message: String::new(),
+                    disable: (pending.was_enabled == Some(false)).then(|| id.to_string()),
+                },
+                Err(e) => {
+                    tracing::error!("adding back the previous version of {id} failed: {e}");
+                    Next::Done(String::new())
+                }
+            };
+        }
         let Some(unpacked) = pending.unpacked else {
             return Next::Done(String::new());
         };
@@ -161,10 +184,29 @@ impl Extensions {
                 Next::Installed { message, disable }
             }
             Err(error) => {
+                let message = crate::install::refused_message(&error);
+                let had_previous = unpacked.previous.is_some();
                 if let Err(e) = crx::unpack::restore(&unpacked) {
                     tracing::error!("restoring {} failed: {e}", unpacked.dir.display());
+                    return Next::Done(message);
                 }
-                Next::Done(crate::install::refused_message(&error))
+                if !had_previous {
+                    return Next::Done(message);
+                }
+                // The old version was removed from the engine to load the new one: add it back.
+                self.installing.insert(
+                    id.clone(),
+                    Pending {
+                        was_enabled: pending.was_enabled,
+                        unpacked: None,
+                        restoring: true,
+                    },
+                );
+                Next::Restore {
+                    id: id.clone(),
+                    dir: unpacked.dir.clone(),
+                    message,
+                }
             }
         }
     }
@@ -526,7 +568,88 @@ mod tests {
         let folder = dir.path().join(id.as_str());
         assert!(folder.join("v1.txt").exists());
         assert!(!folder.join("v2.txt").exists());
+        // Version 1 goes back into the engine, which had removed it to load version 2.
+        assert!(
+            rig.profile
+                .calls
+                .contains(&format!("add {id} {}", folder.display())),
+            "{:?}",
+            rig.profile.calls
+        );
+        assert_eq!(
+            rig.shell.status,
+            "The engine refused this extension: E_FAIL"
+        );
+        rig.profile.calls.clear();
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Added {
+                id: id.clone(),
+                result: Ok(()),
+            },
+        );
         assert!(!rig.profile.calls.iter().any(|c| c.starts_with("enable")));
+        assert_eq!(
+            rig.shell.status, "The engine refused this extension: E_FAIL",
+            "the refusal stays shown"
+        );
+        assert!(
+            !browser.extensions_installing(id.as_str()),
+            "the install is over"
+        );
+    }
+
+    #[test]
+    fn ext_12_ext_14_a_refused_update_of_a_disabled_extension_brings_it_back_disabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut browser, mut rig) = started(dir.path());
+        let id = developer_id();
+        ipc_install(&mut browser, &mut rig, id.as_str());
+        job(
+            &mut browser,
+            &mut rig,
+            prepared(dir.path(), Package::new().file("v1.txt", b"1").build()),
+        );
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Added {
+                id: id.clone(),
+                result: Ok(()),
+            },
+        );
+        job(&mut browser, &mut rig, listed(id.as_str(), false));
+        ipc_install(&mut browser, &mut rig, id.as_str());
+        job(
+            &mut browser,
+            &mut rig,
+            prepared(dir.path(), Package::new().file("v2.txt", b"2").build()),
+        );
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Added {
+                id: id.clone(),
+                result: Err("E_FAIL".into()),
+            },
+        );
+        let folder = dir.path().join(id.as_str());
+        assert!(folder.join("v1.txt").exists());
+        rig.profile.calls.clear();
+        job(
+            &mut browser,
+            &mut rig,
+            JobResult::Added {
+                id: id.clone(),
+                result: Ok(()),
+            },
+        );
+        assert!(
+            rig.profile.calls.contains(&format!("enable {id} false")),
+            "{:?}",
+            rig.profile.calls
+        );
     }
 
     #[test]

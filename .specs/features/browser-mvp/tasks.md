@@ -45,5 +45,5 @@ Proof: walk
 ## Handoff
 
 **Settled mid-build:** push each slice commit to GitHub - user: "start commiting to github", then "Start commiting to github: https://github.com/jaymeklein/rusty-browser" (remote `origin`, branch `main`)
-**Dispatched:** none
-**Walked:** not yet
+**Dispatched:** Verifier at 229873b (2026-12-27), range e47797b..229873b
+**Walked:** C3 on 2026-12-27 at 229873b, scripted in hidden windows (no focus taken): one tab 197.7 MB process tree; ten tabs loaded 615.3 MB; ten tabs with nine discarded 201.4 MB, +1.9% over one tab (limit 10%) - pass

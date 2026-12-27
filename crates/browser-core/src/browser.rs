@@ -303,11 +303,17 @@ impl Browser {
             Next::Add(id, dir) => out.profile.add(&id, &dir),
             Next::Done(message) if message.is_empty() => {}
             Next::Done(message) => self.notify(&message, out),
+            Next::Restore { id, dir, message } => {
+                out.profile.add(&id, &dir);
+                self.notify(&message, out);
+            }
             Next::Installed { message, disable } => {
                 if let Some(id) = disable {
                     out.profile.set_enabled(&id, false);
                 }
-                self.notify(&message, out);
+                if !message.is_empty() {
+                    self.notify(&message, out);
+                }
             }
         }
     }
@@ -750,6 +756,11 @@ impl Browser {
     }
 
     /// The ad blocker the engine's request handler consults (ADB-01).
+    /// Whether an install of `id` is still under way.
+    pub fn extensions_installing(&self, id: &str) -> bool {
+        self.extensions.is_installing(id)
+    }
+
     pub fn blocker(&self) -> Rc<RefCell<AdBlocker>> {
         Rc::clone(&self.blocker)
     }

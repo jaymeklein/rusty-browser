@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 16] = [
+        let scenarios: [Scenario; 17] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -103,6 +103,10 @@ mod windows_only {
             (
                 "EXT-08 EXT-11 EXT-12 EXT-14 a verified package loads with its store ID, runs in open tabs, updates in place, and a broken folder is refused",
                 ext_08,
+            ),
+            (
+                "EXT-12 EXT-14 a refused update puts the previous version back in the engine, still disabled",
+                ext_12_refused_update,
             ),
         ];
         let online: &[Scenario] = &[
@@ -724,6 +728,94 @@ mod windows_only {
                 result: Err(error), ..
             } if !error.is_empty() => Ok(()),
             other => Err(format!("broken folder: {other:?}")),
+        }
+    }
+
+    /// The Verifier's probe: version 1 installed and disabled, version 2 refused by the engine.
+    fn ext_12_refused_update() -> Outcome {
+        use browser_core::extensions::{Extensions, Next};
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let folder = dir.path().join("Extensions");
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment =
+            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        let mut profile = Profile::new(engine.shared_profile(), sink);
+        engine.create(ViewId(1), ViewKind::Tab, "about:blank");
+        let id = crx::testing::developer_id();
+        let mut extensions = Extensions::new(folder.clone());
+        let list = |profile: &mut Profile, what: &str| -> Result<Vec<_>, String> {
+            profile.list();
+            match wait_job(&rx, what, |j| matches!(j, JobResult::Listed(_)))? {
+                JobResult::Listed(list) => Ok(list),
+                other => Err(format!("{what}: {other:?}")),
+            }
+        };
+        let added = |what: &str| -> Result<Result<(), String>, String> {
+            match wait_job(&rx, what, |j| matches!(j, JobResult::Added { .. }))? {
+                JobResult::Added { result, .. } => Ok(result),
+                other => Err(format!("{what}: {other:?}")),
+            }
+        };
+
+        // Version 1, installed and then disabled by the user.
+        extensions.begin(&id);
+        let v1 =
+            browser_core::install::prepare(&id, "1", &Offline(tagging_package("V1")), &folder)?;
+        let Next::Add(_, v1_dir) = extensions.prepared(&id, Ok(Box::new(v1))) else {
+            return Err("version 1 was not added".into());
+        };
+        profile.add(&id, &v1_dir);
+        extensions.added(&id, added("version 1")?);
+        profile.set_enabled(id.as_str(), false);
+        wait_job(&rx, "disable", |j| matches!(j, JobResult::Listed(_)))?;
+        extensions.listed(list(&mut profile, "list v1")?);
+
+        // Version 2 names a content script it does not contain, so the engine refuses it.
+        let manifest = r#"{"manifest_version":3,"name":"Title Tagger","version":"2.0.0","content_scripts":[{"matches":["<all_urls>"],"js":["missing.js"]}]}"#;
+        let broken = crx::testing::Package::new()
+            .file("manifest.json", manifest.as_bytes())
+            .build();
+        extensions.begin(&id);
+        let v2 = browser_core::install::prepare(&id, "1", &Offline(broken), &folder)?;
+        let Next::Add(_, v2_dir) = extensions.prepared(&id, Ok(Box::new(v2))) else {
+            return Err("version 2 was not added".into());
+        };
+        profile.add(&id, &v2_dir);
+        let refused = added("version 2")?;
+        if refused.is_ok() {
+            return Err("the engine took the broken version 2".into());
+        }
+        let Next::Restore { dir: back, .. } = extensions.added(&id, refused) else {
+            return Err("a refused update did not restore version 1".into());
+        };
+        profile.add(&id, &back);
+        if let Next::Installed {
+            disable: Some(off), ..
+        } = extensions.added(&id, added("version 1 again")?)
+        {
+            profile.set_enabled(&off, false);
+            wait_job(&rx, "disable again", |j| matches!(j, JobResult::Listed(_)))?;
+        } else {
+            return Err("version 1 came back without being disabled again".into());
+        }
+        let list = list(&mut profile, "list after refusal")?;
+        match list.iter().find(|e| e.id == id.as_str()) {
+            Some(e) if !e.enabled => {}
+            other => {
+                return Err(format!(
+                    "version 1 after the refusal: {other:?} in {list:?}"
+                ));
+            }
+        }
+        extensions.listed(list);
+        match extensions.installed().as_slice() {
+            [one] if one.version == "1.0.0" && !one.enabled => Ok(()),
+            other => Err(format!("listed as installed: {other:?}")),
         }
     }
 
