@@ -1,0 +1,68 @@
+# Check C1 (MEM-02): the browser shell process alone stays at or below the budget.
+# Builds the release binary, starts it with a throwaway profile, waits for the first tab to
+# settle, reads the shell's private bytes (WebView2 child processes are not counted), and
+# stops only the process it started.
+param(
+    [int]$BudgetMB = 30,
+    [int]$SettleSeconds = 15
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$cargo = Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'
+if (-not (Test-Path $cargo)) { $cargo = 'cargo' }
+
+& $cargo build --release -p rusty-browser --manifest-path (Join-Path $root 'Cargo.toml') | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "release build failed" }
+$exe = Join-Path $root 'target\release\rusty-browser.exe'
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+public static class Launcher {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int cb; public string lpReserved, lpDesktop, lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2; public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION { public IntPtr hProcess, hThread; public int dwProcessId, dwThreadId; }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(string app, string cmd, IntPtr pa, IntPtr ta, bool inherit,
+        uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    public static Process StartMinimizedNoActivate(string exe) {
+        var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), dwFlags = 1, wShowWindow = 7 };
+        PROCESS_INFORMATION pi;
+        if (!CreateProcessW(exe, null, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref si, out pi))
+            throw new System.ComponentModel.Win32Exception();
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return Process.GetProcessById(pi.dwProcessId);
+    }
+}
+"@
+
+$profileRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("rusty-mem-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $profileRoot | Out-Null
+$previous = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = $profileRoot
+try {
+    # SW_SHOWMINNOACTIVE: minimized and never activated, so the check does not take focus.
+    $process = [Launcher]::StartMinimizedNoActivate($exe)
+} finally {
+    $env:LOCALAPPDATA = $previous
+}
+try {
+    Start-Sleep -Seconds $SettleSeconds
+    $process.Refresh()
+    if ($process.HasExited) { throw "rusty-browser exited early with code $($process.ExitCode)" }
+    $mb = [math]::Round($process.PrivateMemorySize64 / 1MB, 1)
+    Write-Output "rusty-browser.exe private bytes: $mb MB (budget $BudgetMB MB)"
+} finally {
+    if (-not $process.HasExited) { Stop-Process -Id $process.Id -Confirm:$false }
+    Start-Sleep -Seconds 2
+    Remove-Item -Recurse -Force $profileRoot -ErrorAction SilentlyContinue
+}
+if ($mb -gt $BudgetMB) { exit 1 }
+exit 0

@@ -1,1 +1,15 @@
 //! Platform-independent browser controller and rules.
+//!
+//! Everything that decides what the user sees lives here, behind the [`ports`] traits, so it can
+//! be tested without a window or a web engine.
+
+pub mod browser;
+pub mod omnibox;
+pub mod ports;
+pub mod tabs;
+
+#[cfg(test)]
+mod fakes;
+
+pub use browser::{Action, AppEvent, Browser, EngineEvent, NEW_TAB_URL};
+pub use ports::{Engine, Ports, Shell, TabView, ViewId, ViewKind};

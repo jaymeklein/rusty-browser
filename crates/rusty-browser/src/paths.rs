@@ -1,0 +1,59 @@
+//! Where Rusty Browser keeps its files.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The on-disk layout under `%LOCALAPPDATA%\RustyBrowser`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paths {
+    pub root: PathBuf,
+    /// The WebView2 user data folder. It is never deleted or cleared by the browser (SESS-01).
+    pub profile: PathBuf,
+}
+
+impl Paths {
+    /// The layout under a given local application data folder.
+    pub fn under(local_app_data: &Path) -> Self {
+        let root = local_app_data.join("RustyBrowser");
+        Self {
+            profile: root.join("Profile"),
+            root,
+        }
+    }
+
+    /// The layout under the user's `%LOCALAPPDATA%`.
+    pub fn discover() -> anyhow::Result<Self> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| anyhow::anyhow!("LOCALAPPDATA is not set"))?;
+        Ok(Self::under(Path::new(&base)))
+    }
+
+    /// Create every folder of the layout that does not exist yet.
+    pub fn ensure(&self) -> io::Result<()> {
+        std::fs::create_dir_all(&self.profile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sess_01_keeps_browsing_data_in_rustybrowser_profile_under_local_app_data() {
+        let base = Path::new(r"C:\Users\someone\AppData\Local");
+        let paths = Paths::under(base);
+        assert_eq!(paths.profile, base.join("RustyBrowser").join("Profile"));
+    }
+
+    #[test]
+    fn sess_01_ensure_creates_the_profile_folder_and_keeps_existing_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        paths.ensure().expect("ensure");
+        let cookie = paths.profile.join("EBWebView").join("Cookies");
+        std::fs::create_dir_all(cookie.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&cookie, b"session").expect("write");
+        paths.ensure().expect("ensure twice");
+        assert_eq!(std::fs::read(&cookie).expect("read"), b"session");
+    }
+}

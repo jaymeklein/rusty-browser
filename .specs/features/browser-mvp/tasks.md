@@ -10,7 +10,7 @@ Before S1, one scaffolding commit holds the specs, `scripts/cargo.sh`, `scripts/
 
 ## Slices
 
-- [ ] **S1** Walking skeleton: the native window opens with one tab in the shared engine, and the address bar navigates it - TAB-01, NAV-01..05, MEM-01, MEM-02, SESS-01
+- [x] **S1** Walking skeleton: the native window opens with one tab in the shared engine, and the address bar navigates it - TAB-01, NAV-01..05, MEM-01, MEM-02, SESS-01
   Where: `browser-core/{browser,ports,tabs,omnibox}.rs`; `rusty-browser/{lib,main,paths}.rs`, `win/`, `engine/` (environment, tab view), `build.rs` + app manifest; `tests/engine.rs` harness; `scripts/measure-shell-memory.ps1`
 - [ ] **S2** Tabs and navigation: new, close, select, titles, popups-as-tabs, back/forward/reload/stop, address-bar focus and URL sync - TAB-02..07, NAV-06..09
   Where: `browser.rs`, `tabs.rs`; `win/` tab control, buttons, accelerators, AcceleratorKeyPressed; `engine/` navigation events (design R2)
