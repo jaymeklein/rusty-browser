@@ -53,7 +53,7 @@ mod windows_only {
                 flt_05,
             ),
             (
-                "FLT-01 FLT-03 the settings page shows each list and sends an added URL",
+                "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 the settings page shows each list and sends its changes",
                 flt_01,
             ),
             (
@@ -472,8 +472,8 @@ mod windows_only {
             browser_core::adblock::ListStatus {
                 url: format!("https://lists.example/{title}.txt"),
                 title: title.to_owned(),
-                enabled: true,
-                default: false,
+                enabled: title != "Off",
+                default: title == "Default",
                 rules,
                 updated_at,
                 error: error.map(str::to_owned),
@@ -481,8 +481,10 @@ mod windows_only {
         };
         let reply = ipc::Reply::FilterLists {
             rows: vec![
+                row("Default", Some(5), 1_700_000_000_000, None),
                 row("Hosts", Some(1234), 1_700_000_000_000, None),
                 row("Broken", None, 0, Some("Download failed: HTTP 404")),
+                row("Off", Some(1), 1_700_000_000_000, None),
             ],
             engine_mb: "9.5".into(),
             error: None,
@@ -491,12 +493,28 @@ mod windows_only {
         engine.eval(view, &ipc::reply_script(&reply));
         engine.eval(
             view,
-            "window.ipc.postMessage([engine.textContent, ...[...lists.children].map(li => [...li.children].map(c => c.textContent.replace(/Updated .*/, 'Updated <time>')).join(' / '))].join('|'))",
+            "window.ipc.postMessage([engine.textContent, ...[...lists.children].map(li => [...li.children].map(c => c.type === 'checkbox' ? (c.checked ? '[x]' : '[ ]') : c.textContent.replace(/Updated .*/, 'Updated <time>')).join(' / '))].join('|'))",
         );
         let (_, shown) = wait_ipc(&rx, view, "the shown lists")?;
         expect(
             shown,
-            "Filter engine: 9.5 MB (updating…)|Hosts / https://lists.example/Hosts.txt / 1,234 rules · Updated <time>|Broken / https://lists.example/Broken.txt / Not downloaded yet / Download failed: HTTP 404",
+            "Filter engine: 9.5 MB (updating…)\
+             |[x] / Default / https://lists.example/Default.txt / 5 rules · Updated <time>\
+             |[x] / Hosts / https://lists.example/Hosts.txt / 1,234 rules · Updated <time> / Remove\
+             |[x] / Broken / https://lists.example/Broken.txt / Not downloaded yet / Download failed: HTTP 404 / Remove\
+             |[ ] / Off / https://lists.example/Off.txt / 1 rules · Updated <time> / Remove",
+        )?;
+        engine.eval(view, "lists.children[0].querySelector('input').click()");
+        let (_, sent) = wait_ipc(&rx, view, "the switch command")?;
+        expect(
+            sent,
+            r#"{"cmd":"setFilterListEnabled","url":"https://lists.example/Default.txt","enabled":false}"#,
+        )?;
+        engine.eval(view, "lists.children[1].querySelector('button').click()");
+        let (_, sent) = wait_ipc(&rx, view, "the remove command")?;
+        expect(
+            sent,
+            r#"{"cmd":"removeFilterList","url":"https://lists.example/Hosts.txt"}"#,
         )?;
         engine.eval(
             view,

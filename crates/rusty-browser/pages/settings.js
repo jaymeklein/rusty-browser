@@ -39,6 +39,17 @@
         rusty.el('span', { className: 'time', textContent: details }),
       ];
       if (row.error) parts.push(rusty.el('span', { className: 'error', textContent: row.error }));
+      const toggle = rusty.el('input', { type: 'checkbox', checked: row.enabled, title: row.enabled ? 'Switch off' : 'Switch on' });
+      toggle.setAttribute('aria-label', `${row.title} enabled`);
+      toggle.addEventListener('change', () => {
+        rusty.send({ cmd: 'setFilterListEnabled', url: row.url, enabled: toggle.checked });
+      });
+      parts.unshift(toggle);
+      if (!row.default) {
+        const remove = rusty.el('button', { type: 'button', textContent: 'Remove' });
+        remove.addEventListener('click', () => rusty.send({ cmd: 'removeFilterList', url: row.url }));
+        parts.push(remove);
+      }
       return rusty.el('li', { className: row.enabled ? '' : 'off' }, parts);
     }));
   });

@@ -30,6 +30,10 @@ pub enum Command {
     ListFilters,
     /// Add a filter list by the URL the user typed (FLT-03).
     AddFilterList { url: String },
+    /// Switch a filter list on or off (FLT-06).
+    SetFilterListEnabled { url: String, enabled: bool },
+    /// Remove a filter list the user added (FLT-07).
+    RemoveFilterList { url: String },
     /// Install from a store link or ID (EXT-02, EXT-03).
     InstallExtension { input: String },
     /// List installed extensions (EXTM-01, EXTM-02).

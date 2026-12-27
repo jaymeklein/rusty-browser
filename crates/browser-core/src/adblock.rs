@@ -336,6 +336,19 @@ pub fn refresh(
 ) -> Result<Report, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut state: ListsState = store::load_json(&dir.join(STATE_FILE), 0).value;
+    // A removed list loses its cached copy and ETag (FLT-07); a switched-off one keeps them
+    // (FLT-06).
+    let removed: Vec<String> = state
+        .lists
+        .keys()
+        .filter(|u| !lists.iter().any(|l| &l.url == *u))
+        .cloned()
+        .collect();
+    for url in removed {
+        if let Some(cache) = state.lists.remove(&url) {
+            let _ = std::fs::remove_file(dir.join(cache.file));
+        }
+    }
     let enabled = enabled_urls(lists);
     let missing = |state: &ListsState, url: &str| {
         state
@@ -867,6 +880,100 @@ mod tests {
         assert!(quiet.asked.borrow().is_empty());
         assert_eq!(report.engine, None);
         assert_eq!(statuses(dir.path(), &set), report.rows);
+    }
+
+    #[test]
+    fn flt_06_a_switched_off_list_stops_applying_keeps_its_copy_and_is_not_fetched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = Lists::new(vec![
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("||t.example^\n", "p1")),
+        ]);
+        refresh(dir.path(), &first, 1, &two(), Fetch::Due, false).expect("first");
+        let mut off = two();
+        off[1].enabled = false;
+        let only = Lists::new(vec![(DEFAULTS[0].0, Ok(Fetched::NotModified))]);
+        let report = refresh(dir.path(), &only, 8 * DAY, &off, Fetch::All, false).expect("off");
+        let asked: Vec<String> = only
+            .asked
+            .borrow()
+            .iter()
+            .map(|(u, _, _)| u.clone())
+            .collect();
+        assert_eq!(
+            asked,
+            vec![DEFAULTS[0].0.to_owned()],
+            "not fetched while off"
+        );
+        let mut blocker = AdBlocker::default();
+        blocker
+            .load(&report.engine.expect("rebuilt"))
+            .expect("load");
+        assert!(!blocker.should_block("https://t.example/x", Source::Document(PAGE), "script"));
+        assert!(blocker.should_block("https://ads.example/x", Source::Document(PAGE), "script"));
+        assert!(
+            dir.path().join(list_file(DEFAULTS[1].0)).exists(),
+            "copy kept"
+        );
+        assert_eq!(report.rows[1].rules, Some(1));
+        // Back on: the kept copy serves without a download.
+        let none = Lists::new(vec![]);
+        let report = refresh(
+            dir.path(),
+            &none,
+            8 * DAY,
+            &two(),
+            Fetch::MissingOnly,
+            false,
+        )
+        .expect("on");
+        assert!(none.asked.borrow().is_empty());
+        blocker
+            .load(&report.engine.expect("rebuilt"))
+            .expect("load");
+        assert!(blocker.should_block("https://t.example/x", Source::Document(PAGE), "script"));
+    }
+
+    #[test]
+    fn flt_07_a_removed_list_loses_its_copy_and_etag_and_the_engine_is_rebuilt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut set = two();
+        set.push(FilterList {
+            url: "https://lists.example/a.txt".into(),
+            enabled: true,
+        });
+        let lists = Lists::new(vec![
+            (DEFAULTS[0].0, body("||ads.example^\n", "e1")),
+            (DEFAULTS[1].0, body("||t.example^\n", "p1")),
+            ("https://lists.example/a.txt", body("gone.example\n", "a1")),
+        ]);
+        refresh(dir.path(), &lists, 1, &set, Fetch::Due, false).expect("first");
+        let file = dir.path().join(list_file("https://lists.example/a.txt"));
+        assert!(file.exists());
+        let report = refresh(
+            dir.path(),
+            &Lists::new(vec![]),
+            2,
+            &two(),
+            Fetch::MissingOnly,
+            false,
+        )
+        .expect("removed");
+        assert!(!file.exists(), "copy deleted");
+        let state: ListsState =
+            serde_json::from_slice(&std::fs::read(dir.path().join(STATE_FILE)).expect("state"))
+                .expect("json");
+        assert!(
+            !state.lists.contains_key("https://lists.example/a.txt"),
+            "ETag dropped"
+        );
+        let mut blocker = AdBlocker::default();
+        blocker
+            .load(&report.engine.expect("rebuilt"))
+            .expect("load");
+        assert!(!blocker.should_block("https://gone.example/x", Source::Document(PAGE), "script"));
+        assert!(blocker.should_block("https://ads.example/x", Source::Document(PAGE), "script"));
+        assert_eq!(report.rows.len(), 2);
     }
 
     #[test]

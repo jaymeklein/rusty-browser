@@ -648,13 +648,24 @@ impl Browser {
             Command::ListFilters => self.filters_reply(None),
             Command::AddFilterList { url } => match self.settings.add_list(&url) {
                 Ok(_) => {
-                    self.dirty.insert(StoreId::Settings);
-                    self.flush(out);
-                    self.filter_job(adblock::Fetch::MissingOnly, false, out);
+                    self.list_set_changed(out);
                     self.filters_reply(None)
                 }
                 Err(e) => self.filters_reply(Some(e)),
             },
+            Command::SetFilterListEnabled { url, enabled } => {
+                if self.settings.set_list_enabled(&url, enabled) {
+                    self.list_set_changed(out);
+                }
+                self.filters_reply(None)
+            }
+            Command::RemoveFilterList { url } => {
+                if self.settings.remove_list(&url) {
+                    self.filters.rows.retain(|r| r.url != url);
+                    self.list_set_changed(out);
+                }
+                self.filters_reply(None)
+            }
             Command::InstallExtension { input } => {
                 self.install(&input, out);
                 return;
@@ -755,6 +766,13 @@ impl Browser {
 
     fn send_filters(&self, error: Option<&str>, out: &mut Ports<'_>) {
         self.to_pages(Page::Settings, &self.filters_reply(error), out);
+    }
+
+    /// Save the changed list set and rebuild the engine for it (FLT-06, FLT-07, FLT-12).
+    fn list_set_changed(&mut self, out: &mut Ports<'_>) {
+        self.dirty.insert(StoreId::Settings);
+        self.flush(out);
+        self.filter_job(adblock::Fetch::MissingOnly, false, out);
     }
 
     /// Start a filter-list job, or queue it behind the running one (FLT-04).
@@ -2301,5 +2319,124 @@ mod tests {
         );
         b.handle(AppEvent::Job(filter_report(&[], vec![])), &mut rig.ports());
         assert_eq!(rig.jobs.filter_lists.len(), 2, "nothing more is queued");
+    }
+
+    fn send(b: &mut Browser, rig: &mut Rig, command: serde_json::Value) -> serde_json::Value {
+        let view = ipc(b, rig, INTERNAL_SETTINGS, &command.to_string());
+        last_reply(rig, view)
+    }
+
+    #[test]
+    fn flt_02_default_lists_are_marked_so_the_page_shows_no_remove() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        let reply = send(
+            &mut b,
+            &mut rig,
+            serde_json::json!({"cmd": "addFilterList", "url": HOSTS_LIST}),
+        );
+        let defaults: Vec<bool> = reply["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["default"].as_bool().expect("bool"))
+            .collect();
+        assert_eq!(defaults, [true, true, true, true, true, true, false]);
+        let jobs = rig.jobs.filter_lists.len();
+        let reply = send(
+            &mut b,
+            &mut rig,
+            serde_json::json!({"cmd": "removeFilterList", "url": crate::filters::DEFAULTS[0].0}),
+        );
+        assert_eq!(
+            reply["rows"].as_array().expect("rows").len(),
+            7,
+            "a default stays"
+        );
+        assert_eq!(rig.jobs.filter_lists.len(), jobs, "nothing to rebuild");
+    }
+
+    #[test]
+    fn flt_06_switching_a_list_off_saves_and_rebuilds_without_it() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        let url = crate::filters::DEFAULTS[2].0;
+        let reply = send(
+            &mut b,
+            &mut rig,
+            serde_json::json!({"cmd": "setFilterListEnabled", "url": url, "enabled": false}),
+        );
+        assert_eq!(reply["rows"][2]["enabled"], false);
+        assert_eq!(
+            rig.jobs.filter_lists,
+            vec![(crate::adblock::Fetch::MissingOnly, false)]
+        );
+        let job_set = &rig.jobs.filter_sets[0];
+        assert!(
+            !job_set
+                .iter()
+                .find(|l| l.url == url)
+                .expect("kept in the set")
+                .enabled
+        );
+        let saved = rig.storage.json(StoreId::Settings.file());
+        assert_eq!(saved["filter_lists"][2]["enabled"], false);
+    }
+
+    #[test]
+    fn flt_07_removing_an_added_list_drops_it_and_rebuilds() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        send(
+            &mut b,
+            &mut rig,
+            serde_json::json!({"cmd": "addFilterList", "url": HOSTS_LIST}),
+        );
+        b.handle(AppEvent::Job(filter_report(&[], vec![])), &mut rig.ports());
+        let reply = send(
+            &mut b,
+            &mut rig,
+            serde_json::json!({"cmd": "removeFilterList", "url": HOSTS_LIST}),
+        );
+        assert!(
+            reply["rows"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .all(|r| r["url"] != HOSTS_LIST)
+        );
+        assert_eq!(
+            rig.jobs.filter_lists.len(),
+            2,
+            "a rebuild for the smaller set"
+        );
+        assert!(rig.jobs.filter_sets[1].iter().all(|l| l.url != HOSTS_LIST));
+        let saved = rig.storage.json(StoreId::Settings.file());
+        assert_eq!(saved["filter_lists"].as_array().expect("set").len(), 6);
+    }
+
+    #[test]
+    fn flt_12_a_failed_save_of_the_set_keeps_it_and_retries() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        rig.storage.fail = true;
+        send(
+            &mut b,
+            &mut rig,
+            serde_json::json!({"cmd": "addFilterList", "url": HOSTS_LIST}),
+        );
+        assert_eq!(rig.shell.status, "Settings could not be saved; retrying");
+        assert!(
+            b.settings()
+                .filter_lists()
+                .iter()
+                .any(|l| l.url == HOSTS_LIST),
+            "kept"
+        );
+        rig.storage.fail = false;
+        tick(&mut b, &mut rig);
+        let saved = rig.storage.json(StoreId::Settings.file());
+        assert_eq!(saved["filter_lists"][6]["url"], HOSTS_LIST);
+        assert_eq!(rig.shell.status, "");
     }
 }
