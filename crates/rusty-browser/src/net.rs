@@ -203,4 +203,65 @@ mod tests {
         );
         let _ = hold.join();
     }
+
+    /// The browser's own network requests go through `UreqDownloader` only, and it is used for
+    /// extension installs and filter lists only (PRIV-01).
+    #[test]
+    fn priv_01_only_the_downloader_makes_network_requests() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let read = |p: &str| std::fs::read_to_string(src.join(p)).expect("source");
+        let mut users = Vec::new();
+        for entry in walk(&src) {
+            let text = std::fs::read_to_string(&entry).expect("source");
+            let name = entry
+                .strip_prefix(&src)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            for needle in ["ureq::", "TcpStream", "UdpSocket", "UreqDownloader::"] {
+                if name != "net.rs" && text.contains(needle) {
+                    users.push(format!("{name}: {needle}"));
+                }
+            }
+        }
+        assert_eq!(
+            users,
+            vec!["app.rs: UreqDownloader::"],
+            "unexpected network use"
+        );
+        let app = read("app.rs");
+        assert_eq!(
+            app.matches("UreqDownloader::").count(),
+            1,
+            "one downloader, given to the jobs"
+        );
+        let jobs = read("jobs.rs");
+        assert_eq!(
+            jobs.matches("downloader.as_ref()").count(),
+            2,
+            "installs and filter lists only"
+        );
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../browser-core/src");
+        for entry in walk(&core) {
+            let text = std::fs::read_to_string(&entry).expect("source");
+            assert!(
+                !text.contains("ureq") && !text.contains("TcpStream::connect"),
+                "{}",
+                entry.display()
+            );
+        }
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(walk(&path));
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+        files
+    }
 }

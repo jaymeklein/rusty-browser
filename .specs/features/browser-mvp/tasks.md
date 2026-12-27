@@ -28,7 +28,7 @@ Before S1, one scaffolding commit holds the specs, `scripts/cargo.sh`, `scripts/
   Where: `pages/extensions.html`; `engine/` popup window and its init script (design R12)
 - [x] **S9** Native ad blocking with adblock-rust: request blocking, cosmetic CSS, weekly lists, cached engine, per-site shield - ADB-01..10, PRIV-01
   Where: `adblock.rs`; `engine/` WebResourceRequested (all source kinds), environment arguments (design R3); filter-list job; `win/` shield button
-- [ ] **S10** Signed-in sessions survive restart, and logging - SESS-02, OBS-01
+- [x] **S10** Signed-in sessions survive restart, and logging - SESS-02, OBS-01
   Where: `tests/engine.rs` cookie scenario across two engine starts on one profile; `rusty-browser/log.rs`
 
 ## Checks

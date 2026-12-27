@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 15] = [
+        let scenarios: [Scenario; 16] = [
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -91,6 +91,10 @@ mod windows_only {
             (
                 "EXTM-03 EXTP-02 EXTP-03 a switched-off extension stays off after a restart; its popup sizes to content and closes on deactivation",
                 extm_03,
+            ),
+            (
+                "SESS-02 a persistent cookie is sent again after the browser restarts",
+                sess_02,
             ),
             (
                 "ADB-01 ADB-02 blocked requests fail as network errors without reaching the server, and the hide stylesheet hides",
@@ -964,9 +968,7 @@ mod windows_only {
 
     /// A local server that answers `/` with `page` and every other path with a small script,
     /// counting the requests for each path.
-    fn serve_counting(
-        page: &'static str,
-    ) -> Result<(String, Hits), String> {
+    fn serve_counting(page: &'static str) -> Result<(String, Hits), String> {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -1092,5 +1094,73 @@ mod windows_only {
         } else {
             Err(format!("{with}% is not above {without}%"))
         }
+    }
+
+    /// A local site: `/login` sets a cookie for an hour; every page's title is the Cookie header
+    /// it was sent.
+    fn serve_cookies() -> Result<String, String> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let cookie = request
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Cookie: ")
+                            .or_else(|| l.strip_prefix("cookie: "))
+                    })
+                    .unwrap_or("none")
+                    .to_owned();
+                let set = if path == "/login" {
+                    "Set-Cookie: session=signed-in; Max-Age=3600; Path=/\r\n"
+                } else {
+                    ""
+                };
+                let html = format!("<!doctype html><title>cookie={cookie}</title>");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{set}Content-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
+                );
+            }
+        });
+        Ok(format!("http://localhost:{port}"))
+    }
+
+    fn sess_02() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let base = serve_cookies()?;
+        {
+            let (mut engine, rx) = engine_with_events(dir.path())?;
+            let view = ViewId(1);
+            engine.create(view, ViewKind::Tab, &format!("{base}/login"));
+            wait_for(&rx, view, "signed in", |e| {
+                *e == EngineEvent::TitleChanged("cookie=none".into())
+            })?;
+            engine.navigate(view, &format!("{base}/inbox"));
+            wait_for(&rx, view, "cookie sent before the restart", |e| {
+                *e == EngineEvent::TitleChanged("cookie=session=signed-in".into())
+            })?;
+            engine.destroy(view);
+            // Dropping the engine shuts the browser down, as closing the window does.
+        }
+        // Give the old browser process time to exit and write its profile.
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            pump_once();
+        }
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &format!("{base}/inbox"));
+        wait_for(&rx, view, "cookie sent after the restart", |e| {
+            *e == EngineEvent::TitleChanged("cookie=session=signed-in".into())
+        })?;
+        Ok(())
     }
 }

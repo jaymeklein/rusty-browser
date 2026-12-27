@@ -585,7 +585,9 @@ impl Browser {
             let origin = url::Url::parse(source)
                 .map(|u| u.origin().ascii_serialization())
                 .unwrap_or_else(|_| source.to_owned());
-            tracing::warn!("ignored a privileged command from {origin}");
+            // Page addresses are logged at debug level only (OBS-01).
+            tracing::warn!("ignored a privileged command from a web page");
+            tracing::debug!("the refused command came from {origin}");
             return;
         }
         let command = match serde_json::from_str::<Command>(body) {

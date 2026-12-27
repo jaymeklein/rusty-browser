@@ -175,6 +175,7 @@ fn app_engine_blocker(engine: &mut WebEngine, browser: &Browser) {
 fn run_window() -> anyhow::Result<()> {
     let paths = Paths::discover()?;
     paths.ensure()?;
+    crate::log::init(&paths.logs);
     let stores = load_stores(&paths);
     let (tx, rx) = mpsc::channel();
     let controls = win::create_main_window(tx.clone())?;

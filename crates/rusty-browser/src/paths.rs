@@ -15,6 +15,8 @@ pub struct Paths {
     pub extensions: PathBuf,
     /// Filter lists and the cached ad-block engine (ADB-03, ADB-05).
     pub adblock: PathBuf,
+    /// `rusty.log` (OBS-01).
+    pub logs: PathBuf,
 }
 
 impl Paths {
@@ -26,6 +28,7 @@ impl Paths {
             data: root.join("data"),
             extensions: root.join("Extensions"),
             adblock: root.join("adblock"),
+            logs: root.join("logs"),
             root,
         }
     }
@@ -42,6 +45,7 @@ impl Paths {
         std::fs::create_dir_all(&self.profile)?;
         std::fs::create_dir_all(&self.extensions)?;
         std::fs::create_dir_all(&self.adblock)?;
+        std::fs::create_dir_all(&self.logs)?;
         std::fs::create_dir_all(&self.data)
     }
 }

@@ -814,4 +814,42 @@ mod controller_tests {
                 .should_block("https://ads.example/x.js", page, "script")
         );
     }
+
+    #[test]
+    fn priv_01_browsing_starts_no_download_other_than_lists_and_user_installs() {
+        let (mut browser, mut rig, view) = started();
+        for url in [
+            "https://news.example/a",
+            "https://chromewebstore.google.com/detail/x/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            visit(&mut browser, &mut rig, view, url);
+        }
+        for action in [
+            Action::NewTab,
+            Action::ToggleBookmark,
+            Action::OpenExtensionsMenu,
+            Action::ToggleShield,
+            Action::Reload,
+        ] {
+            browser.handle(AppEvent::Action(action), &mut rig.ports());
+        }
+        browser.handle(
+            AppEvent::Action(Action::OpenPage(crate::internal::Page::Extensions)),
+            &mut rig.ports(),
+        );
+        browser.handle(AppEvent::Tick, &mut rig.ports());
+        assert!(
+            rig.jobs.installs.is_empty(),
+            "no install without the user asking"
+        );
+        assert!(
+            rig.jobs.filter_lists.is_empty(),
+            "lists are fetched only by start_adblock"
+        );
+        // The two the user and the start-up ask for.
+        browser.start_adblock(None, true, &mut rig.ports());
+        browser.install("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &mut rig.ports());
+        assert_eq!(rig.jobs.filter_lists.len(), 1);
+        assert_eq!(rig.jobs.installs.len(), 1);
+    }
 }
