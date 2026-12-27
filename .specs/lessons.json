@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "promote_threshold": 2,
+  "window_days": 45,
+  "quarantine_threshold": 2,
+  "next_id": 2,
+  "lessons": [
+    {
+      "id": "L-001",
+      "key": "ac_gap::when an adapter must undo an engine side step to make room remove before add the failure path s restore must redo that engine step too not only the disk step and the fake must model the removal so a test sees it",
+      "text": "When an adapter must undo an engine-side step to make room (remove before add), the failure path's restore must redo that engine step too, not only the disk step - and the fake must model the removal so a test sees it.",
+      "signal": "ac_gap",
+      "scope": "engine adapters",
+      "status": "candidate",
+      "features": [
+        "browser-mvp"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "EXT-12 / verification.md finding 1 (engine adapters)"
+      ],
+      "created": "2026-12-27T17:36:55Z",
+      "last_seen": "2026-12-27T17:36:55Z"
+    }
+  ]
+}
