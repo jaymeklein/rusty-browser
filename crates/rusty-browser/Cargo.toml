@@ -1,0 +1,55 @@
+[package]
+name = "rusty-browser"
+description = "A low-memory web browser for Windows built on WebView2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "rusty_browser"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rusty-browser"
+path = "src/main.rs"
+
+[[test]]
+name = "engine"
+path = "tests/engine.rs"
+harness = false
+
+[dependencies]
+anyhow = "1.0.105"
+browser-core = { path = "../browser-core" }
+crx = { path = "../crx" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+ureq = "3.6.1"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
+wry = "0.58.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
