@@ -1,6 +1,6 @@
 # browser-mvp proofs
 
-**HEAD**: 229873b
+**HEAD**: 74fb51e
 **Tree**: clean
 **Shell**: C:/Program Files/Git\bin\bash.exe -o pipefail
 **Result**: 89 pass, 0 fail
@@ -104,7 +104,7 @@
 ```
 test unpack::tests::EXT-09 entries_escaping_the_folder_are_refused_and_nothing_is_left ... ok
 
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
 
    Doc-tests browser_core
 
@@ -122,7 +122,6 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 `Run app` - exit 0
 
 ```
-test HIST-04 HIST-06 the history page renders the rows and the message the browser sends ... ok
 test MEM-08 MEM-09 the settings page shows the times, sends edits and shows the error ... ok
 test BOOK-04 BOOK-05 the bookmarks page lists, deletes and shows its empty message ... ok
 test EXTM-01 EXTM-02 the extensions page lists rows, shows its empty message and sends switch and remove ... ok
@@ -130,6 +129,7 @@ test EXTM-03 EXTP-02 EXTP-03 a switched-off extension stays off after a restart;
 test SESS-02 a persistent cookie is sent again after the browser restarts ... ok
 test ADB-01 ADB-02 blocked requests fail as network errors without reaching the server, and the hide stylesheet hides ... ok
 test EXT-08 EXT-11 EXT-12 EXT-14 a verified package loads with its store ID, runs in open tabs, updates in place, and a broken folder is refused ... ok
+test EXT-12 EXT-14 a refused update puts the previous version back in the engine, still disabled ... ok
 
 test result: ok. 0 failed
    Doc-tests rusty_browser
@@ -142,18 +142,20 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` - exit 0
 
 ```
-rusty-browser.exe private bytes: 11.5 MB (budget 30 MB)
-    Finished `release` profile [optimized] target(s) in 0.21s
+rusty-browser.exe private bytes: 11.3 MB (budget 30 MB)
+   Compiling browser-core v0.1.0 (D:\Projects\rusty-browser\crates\browser-core)
+   Compiling rusty-browser v0.1.0 (D:\Projects\rusty-browser\crates\rusty-browser)
+    Finished `release` profile [optimized] target(s) in 46.64s
 ```
 
 `bash scripts/cargo.sh test -p rusty-browser --test engine -- --online` - exit 0
 
 ```
-test EXTM-01 EXTM-02 the extensions page lists rows, shows its empty message and sends switch and remove ... ok
 test EXTM-03 EXTP-02 EXTP-03 a switched-off extension stays off after a restart; its popup sizes to content and closes on deactivation ... ok
 test SESS-02 a persistent cookie is sent again after the browser restarts ... ok
 test ADB-01 ADB-02 blocked requests fail as network errors without reaching the server, and the hide stylesheet hides ... ok
 test EXT-08 EXT-11 EXT-12 EXT-14 a verified package loads with its store ID, runs in open tabs, updates in place, and a broken folder is refused ... ok
+test EXT-12 EXT-14 a refused update puts the previous version back in the engine, still disabled ... ok
     Complete: 12
     Complete: 68
     without the blocker 12%, with EasyList + EasyPrivacy 68%
@@ -162,6 +164,6 @@ test ADB-01 ADB-02 ADB-03 superadblocktest.com scores higher with EasyList and E
 test EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID ... ok
 
 test result: ok. 0 failed
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.26s
      Running tests\engine.rs (target\debug\build\rusty-browser/b28eb367a5c331b0\out\engine-b28eb367a5c331b0.exe)
 ```
