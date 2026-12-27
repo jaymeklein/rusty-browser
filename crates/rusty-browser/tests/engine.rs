@@ -138,11 +138,21 @@ mod windows_only {
                 "EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID",
                 c2_online,
             ),
+            (
+                "FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked",
+                flt_online,
+            ),
         ];
         let wants_online = std::env::args().any(|a| a == "--online");
         let extra = if wants_online { online } else { &[] };
         let mut failed = 0;
+        // `--only=<text>` runs just the scenarios whose name contains the text.
+        let only: Option<String> =
+            std::env::args().find_map(|a| a.strip_prefix("--only=").map(str::to_owned));
         for &(name, scenario) in scenarios.iter().chain(extra) {
+            if only.as_deref().is_some_and(|o| !name.contains(o)) {
+                continue;
+            }
             match scenario() {
                 Ok(()) => println!("test {name} ... ok"),
                 Err(why) => {
@@ -1588,6 +1598,129 @@ mod windows_only {
             }
         }
         Err("the test page never finished".into())
+    }
+
+    /// Wait `secs` while pumping messages, then return the page's visible text.
+    fn page_text(
+        engine: &mut WebEngine,
+        rx: &Receiver<Msg>,
+        view: ViewId,
+        secs: u64,
+    ) -> Result<String, String> {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            pump_once();
+        }
+        engine.eval(view, "window.ipc.postMessage(document.body.innerText)");
+        Ok(wait_ipc(rx, view, "the page text")?.1)
+    }
+
+    fn flt_online() -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let downloader = rusty_browser::net::UreqDownloader::default();
+        let lists = dir.path().join("adblock");
+        let set = browser_core::settings::Settings::default().filter_lists();
+        let built = browser_core::adblock::refresh_all(
+            &lists,
+            &downloader,
+            1,
+            &set,
+            browser_core::adblock::Fetch::All,
+            false,
+            &Default::default(),
+        )?;
+        let (Some(bytes), Some(resources), Some(generation)) =
+            (built.engine, built.resources, built.companion)
+        else {
+            return Err("the refresh built no engine, resources or companion".into());
+        };
+        let mut blocker = browser_core::adblock::AdBlocker::default();
+        blocker.set_resources(&resources)?;
+        blocker.load(&bytes)?;
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment =
+            engine::create_environment(&dir.path().join("Profile")).map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        engine.set_bounds(win::content_rect(&controls));
+        engine.set_blocker(Rc::new(RefCell::new(blocker)));
+        let mut profile = Profile::new(engine.shared_profile(), sink);
+        let view = ViewId(1);
+        engine.create(
+            view,
+            ViewKind::Tab,
+            "https://testyourbrowser.com/ad-blocker-test",
+        );
+        wait_for(&rx, view, "first load", |e| {
+            matches!(e, EngineEvent::LoadFinished { .. })
+        })?;
+        profile.add(&browser_core::companion::id(), &generation);
+        match wait_job(&rx, "the companion", |j| {
+            matches!(j, JobResult::Added { .. })
+        })? {
+            JobResult::Added { result: Ok(()), .. } => {}
+            other => return Err(format!("companion add: {other:?}")),
+        }
+        engine.reload(view);
+        wait_for(&rx, view, "testyourbrowser", |e| {
+            matches!(e, EngineEvent::LoadFinished { .. })
+        })?;
+        // testyourbrowser.com: each signal's row is its name, a description, then the result.
+        let tyb = page_text(&mut engine, &rx, view, 20)?;
+        let result = |text: &str, row: &str| -> String {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            lines
+                .iter()
+                .position(|l| *l == row)
+                .and_then(|i| lines.get(i + 2))
+                .map_or_else(|| "missing".to_owned(), |l| (*l).to_owned())
+        };
+        let signals = format!(
+            "{}|{}",
+            result(&tyb, "Page element filtering"),
+            result(&tyb, "Advertising network request")
+        );
+        println!("    testyourbrowser.com: element filtering and ad network request {signals}");
+        expect(signals, "Blocked|Blocked")?;
+        // adblockbench.com: run its tests, then read the cosmetic results.
+        engine.navigate(view, "https://adblockbench.com/");
+        wait_for(&rx, view, "adblockbench", |e| {
+            matches!(e, EngineEvent::LoadFinished { .. })
+        })?;
+        page_text(&mut engine, &rx, view, 5)?;
+        engine.eval(view, "[...document.querySelectorAll('button, a')].find((b) => b.textContent.trim() === 'Run the test').click()");
+        let abb = page_text(&mut engine, &rx, view, 60)?;
+        let cosmetic: Vec<&str> = abb
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("Cosmetic: "))
+            .collect();
+        let score = abb
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("Test complete."))
+            .unwrap_or("no score");
+        println!("    adblockbench.com: {score} Cosmetic results: {cosmetic:?}");
+        if cosmetic.is_empty() {
+            return Err("adblockbench.com showed no cosmetic results".into());
+        }
+        expect(
+            cosmetic
+                .iter()
+                .filter(|c| **c != "Cosmetic: Blocked")
+                .count()
+                .to_string(),
+            "0",
+        )
     }
 
     fn adb_online() -> Outcome {
