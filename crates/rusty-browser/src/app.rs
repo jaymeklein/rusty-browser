@@ -237,7 +237,9 @@ fn run_window() -> anyhow::Result<()> {
     };
     {
         let (browser, mut ports) = app.ports();
-        browser.start(&mut ports);
+        // Addresses on the command line open as tabs, as in other browsers.
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        browser.start_with(&args, &mut ports);
         // The cached engine is loaded now; downloads and rebuilds run in the background
         // (ADB-03, ADB-04, ADB-05).
         let now = SystemClock.unix_ms();

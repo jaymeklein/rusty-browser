@@ -298,8 +298,21 @@ impl Browser {
 
     /// Open the window's first tab (TAB-01).
     pub fn start(&mut self, out: &mut Ports<'_>) {
-        self.open_tab(None, NEW_TAB_URL, out);
-        out.shell.focus_address(true);
+        self.start_with(&[], out);
+    }
+
+    /// Start with one tab per command-line argument, each read as address-bar text, the last
+    /// one active; with none (or none that resolves), the new-tab page.
+    pub fn start_with(&mut self, args: &[String], out: &mut Ports<'_>) {
+        let urls: Vec<String> = args.iter().filter_map(|a| omnibox::resolve(a)).collect();
+        if urls.is_empty() {
+            self.open_tab(None, NEW_TAB_URL, out);
+            out.shell.focus_address(true);
+        }
+        for url in &urls {
+            let after = (!self.tabs.is_empty()).then(|| self.tabs.active_index());
+            self.open_tab(after, url, out);
+        }
         out.profile.list();
     }
 
@@ -1996,6 +2009,37 @@ mod tests {
         assert!(b.history().get("https://down.example/").is_none());
         assert!(b.history().get(INTERNAL_HISTORY).is_none());
         assert!(b.history().is_empty());
+    }
+
+    #[test]
+    fn cli_01_addresses_on_the_command_line_open_one_tab_each_the_last_active() {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        let args = ["example.com", "  ", "rust lang"].map(str::to_owned);
+        b.start_with(&args, &mut rig.ports());
+        assert_eq!(rig.shell.tabs.len(), 2, "a blank argument opens nothing");
+        let loads: Vec<_> = rig
+            .engine
+            .views
+            .values()
+            .map(|v| v.loads.first().cloned().unwrap_or_default())
+            .collect();
+        assert!(
+            loads.contains(&"https://example.com".to_owned()),
+            "{loads:?}"
+        );
+        assert!(
+            loads
+                .iter()
+                .any(|u| u.starts_with("https://duckduckgo.com/?q=rust"))
+        );
+        assert!(
+            rig.shell
+                .address
+                .starts_with("https://duckduckgo.com/?q=rust")
+        );
+        let (_, rig) = started();
+        assert_eq!(rig.shell.tabs.len(), 1, "no arguments: the new-tab page");
     }
 
     #[test]
