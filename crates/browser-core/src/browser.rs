@@ -2470,7 +2470,10 @@ mod tests {
             (true.into(), false.into())
         );
         let saved = rig.storage.json(StoreId::Settings.file());
-        assert_eq!(saved["filter_lists"].as_array().expect("saved").len(), 7);
+        assert_eq!(
+            saved["filter_lists"].as_array().expect("saved").len(),
+            crate::filters::DEFAULTS.len() + 1
+        );
         assert_eq!(
             rig.jobs.filter_lists,
             vec![(crate::adblock::Fetch::MissingOnly, false)],
@@ -2554,7 +2557,9 @@ mod tests {
             .iter()
             .map(|r| r["default"].as_bool().expect("bool"))
             .collect();
-        assert_eq!(defaults, [true, true, true, true, true, true, false]);
+        let mut expected = vec![true; crate::filters::DEFAULTS.len()];
+        expected.push(false);
+        assert_eq!(defaults, expected);
         let jobs = rig.jobs.filter_lists.len();
         let reply = send(
             &mut b,
@@ -2563,7 +2568,7 @@ mod tests {
         );
         assert_eq!(
             reply["rows"].as_array().expect("rows").len(),
-            7,
+            crate::filters::DEFAULTS.len() + 1,
             "a default stays"
         );
         assert_eq!(rig.jobs.filter_lists.len(), jobs, "nothing to rebuild");
@@ -2625,7 +2630,10 @@ mod tests {
         );
         assert!(rig.jobs.filter_sets[1].iter().all(|l| l.url != HOSTS_LIST));
         let saved = rig.storage.json(StoreId::Settings.file());
-        assert_eq!(saved["filter_lists"].as_array().expect("set").len(), 6);
+        assert_eq!(
+            saved["filter_lists"].as_array().expect("set").len(),
+            crate::filters::DEFAULTS.len()
+        );
     }
 
     #[test]
@@ -2649,7 +2657,10 @@ mod tests {
         rig.storage.fail = false;
         tick(&mut b, &mut rig);
         let saved = rig.storage.json(StoreId::Settings.file());
-        assert_eq!(saved["filter_lists"][6]["url"], HOSTS_LIST);
+        assert_eq!(
+            saved["filter_lists"][crate::filters::DEFAULTS.len()]["url"],
+            HOSTS_LIST
+        );
         assert_eq!(rig.shell.status, "");
     }
 
@@ -2730,7 +2741,11 @@ mod tests {
         assert_eq!(rig.shell.status, warning);
         let reply = send(&mut b, &mut rig, serde_json::json!({"cmd": "listFilters"}));
         assert_eq!(reply["warning"], warning);
-        assert_eq!(b.settings().filter_lists().len(), 7, "every list is kept");
+        assert_eq!(
+            b.settings().filter_lists().len(),
+            crate::filters::DEFAULTS.len() + 1,
+            "every list is kept"
+        );
         assert!(b.settings().filter_lists().iter().all(|l| l.enabled));
         // Back under budget after the next rebuild: the warning goes.
         rig.shell.private_bytes = 20 * 1024 * 1024;

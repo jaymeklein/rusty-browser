@@ -250,7 +250,7 @@ mod tests {
         }
         assert_eq!(
             users,
-            vec!["app.rs: UreqDownloader::"],
+            vec!["app.rs: UreqDownloader::", "helper.rs: UreqDownloader::"],
             "unexpected network use"
         );
         let app = read("app.rs");
@@ -262,8 +262,16 @@ mod tests {
         let jobs = read("jobs.rs");
         assert_eq!(
             jobs.matches("downloader.as_ref()").count(),
+            1,
+            "installs only; filter lists run in the helper"
+        );
+        // The ad-block helper process makes one downloader, the same one, for the refresh only.
+        let helper = read("helper.rs");
+        assert_eq!(helper.matches("UreqDownloader::default()").count(), 1);
+        assert_eq!(
+            helper.matches("downloader").count(),
             2,
-            "installs and filter lists only"
+            "taken once, used once"
         );
         let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../browser-core/src");
         for entry in walk(&core) {

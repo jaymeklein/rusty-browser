@@ -10,15 +10,19 @@ pub struct FilterList {
 }
 
 /// The lists every install starts with; they can be switched off, never removed (FLT-02).
-pub const DEFAULTS: [(&str, &str); 6] = [
+pub const DEFAULTS: [(&str, &str); 7] = [
     ("https://easylist.to/easylist/easylist.txt", "EasyList"),
     (
         "https://easylist.to/easylist/easyprivacy.txt",
         "EasyPrivacy",
     ),
     (
-        "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt",
-        "HaGeZi Multi PRO",
+        "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt",
+        "HaGeZi Multi ULTIMATE",
+    ),
+    (
+        "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
+        "EasyList Cookie List",
     ),
     (
         "https://ublockorigin.github.io/uAssets/filters/filters.txt",
@@ -33,6 +37,13 @@ pub const DEFAULTS: [(&str, &str); 6] = [
         "uBlock filters - Unbreak",
     ),
 ];
+
+/// Former defaults and the default that replaced each: a set saved before the change has the
+/// old one swapped for the new in place, keeping its on/off state (FLT-22).
+pub const RETIRED: [(&str, &str); 1] = [(
+    "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt",
+    "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt",
+)];
 
 pub fn is_default(url: &str) -> bool {
     DEFAULTS.iter().any(|(u, _)| *u == url)

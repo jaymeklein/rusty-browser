@@ -10,7 +10,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 
 ## Goals
 
-- [ ] With the six default lists and the uBlock Origin resources loaded, the shell process stays at or below 30 MB private bytes with one blank tab (browser-mvp's first Goal, now with the larger default set).
+- [ ] With the seven default lists and the uBlock Origin resources loaded, the shell process stays at or below 30 MB private bytes with one blank tab (browser-mvp's first Goal, now with the larger default set).
 - [ ] A Pi-hole hosts file, a plain domain list and an adblock-syntax list each block their domains and subdomains, and nothing else, once added by URL.
 - [ ] On testyourbrowser.com's ad-blocker test, "Page element filtering" and "Advertising network request" both report Blocked; on adblockbench.com the cosmetic signal reports no leaked bait ads.
 - [ ] Five loaded tabs with generic hiding, stand-ins and scriptlets on use no more memory (whole process tree) than the same five tabs without them, plus 2%.
@@ -42,6 +42,8 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 
 | Behavior relied on | Verified by | Evidence |
 | --- | --- | --- |
+| `https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt` serves an adblock-syntax list of double-pipe domain rules with an ETag | sandbox | 2026-12-27: HTTP 200, 6,920,790 bytes, `ETag: W/"699a56-52964d800b939b5d"`, `[Adblock Plus]` header, title "HaGeZi's Multi ULTIMATE" |
+| `https://secure.fanboy.co.nz/fanboy-cookiemonster.txt` serves an adblock-syntax list (network and hiding rules, no `+js` rules) with an ETag | sandbox | 2026-12-27: HTTP 200, 914,852 bytes, `ETag: W/"6b30efc4-4c01d"`, `[Adblock Plus 2.0]` header, title "Easylist Cookie List", 0 `+js(` lines |
 | `https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt` serves an adblock-syntax list of double-pipe domain rules (`@@`-free, one `domain^` rule per line) with an ETag | sandbox | 2026-12-27: HTTP 200, 5,531,245 bytes, `ETag: W/"54666d-6c71cff069e77194"`, `[Adblock Plus]` header, `! Title: HaGeZi's Multi PRO - extended protection (recommended)`, `! Number of entries: 239274` |
 | adblock-rust 0.14 `FilterFormat::Hosts` reads hosts lines (`0.0.0.0`, `127.0.0.1`, `::`, tabs, trailing `#` comments) and bare-domain lines as host rules (the same as an adblock double-pipe `host^` rule), skips `localhost`, and rejects `*.domain` | doc + sandbox | `adblock-0.14.0/src/lists.rs` `FilterFormat` docs ("some sources provide a more raw format, where each line consists of just a hostname. This option will also accept that format"); 2026-12-27 probe: `0.0.0.0 ads.hosts.example # trailing` blocked `ads.hosts.example` and `sub.ads.hosts.example`; `127.0.0.1 localhost` blocked nothing; `*.wild.example` blocked nothing |
 | A bare domain read in `FilterFormat::Standard` matches that text anywhere in a URL, so a domain list must not be read as Standard | sandbox | 2026-12-27 probe: `ads.domain.example` in Standard blocked `https://news.example/ads.domain.example` |
@@ -85,6 +87,8 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 - Q39 The generated extension in the extension lists: "Hidden (Recommended)" - criterion FLT-21, Assumptions
 - Q40 Plan review R7 and R9 (the uBO downloads in N1/FLT-14; the memory goal's six lists): "Apply both, re-approve" - Goals, N1, criterion FLT-14
 - Q41 Check C3, measured +23 to 27 MB (about +10%) for five tabs with the companion, against a +2% target: "Accept +10% (Recommended)" - criteria FLT-17, FLT-18: their memory cost, check C3 in tasks.md (target at most +12%)
+- Q42 Request (2026-12-27): "This link has 50+ reachable ads: https://superadblocktest.com/" - criteria FLT-02, FLT-22
+- Q43 How far default blocking goes (64 of 482 test hosts reachable with the six defaults): "HaGeZi Ultimate + Cookie list (Recommended)" - criteria FLT-02 (Ultimate replaces Pro, the Cookie List added), FLT-22, Goals (seven default lists)
 
 ## User Stories
 
@@ -97,7 +101,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 **Acceptance Criteria**:
 
 1. **FLT-01** WHEN `rusty://settings` opens THEN the system SHALL show a "Filter lists" section with one row per list: its title (the list's `! Title:` line, else its URL's host), URL, rule count, last successful update ("Never" before the first) and an on/off switch, plus the filter engine's size as "Filter engine: N MB".
-2. **FLT-02** WHEN no list set has been saved THEN the system SHALL use the six default lists EasyList (`https://easylist.to/easylist/easylist.txt`), EasyPrivacy (`https://easylist.to/easylist/easyprivacy.txt`), HaGeZi Multi PRO (`https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt`), uBlock filters (`https://ublockorigin.github.io/uAssets/filters/filters.txt`), uBlock filters - Quick fixes (`https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt`) and uBlock filters - Unbreak (`https://ublockorigin.github.io/uAssets/filters/unbreak.txt`), all on, and SHALL show no Remove button on a default list.
+2. **FLT-02** WHEN no list set has been saved THEN the system SHALL use the seven default lists EasyList (`https://easylist.to/easylist/easylist.txt`), EasyPrivacy (`https://easylist.to/easylist/easyprivacy.txt`), HaGeZi Multi ULTIMATE (`https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt`), EasyList Cookie List (`https://secure.fanboy.co.nz/fanboy-cookiemonster.txt`), uBlock filters (`https://ublockorigin.github.io/uAssets/filters/filters.txt`), uBlock filters - Quick fixes (`https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt`) and uBlock filters - Unbreak (`https://ublockorigin.github.io/uAssets/filters/unbreak.txt`), all on, and SHALL show no Remove button on a default list.
 3. **FLT-03** WHEN the user enters a URL in "Add list URL" and chooses Add THEN the system SHALL add it as an enabled list, download it at once, rebuild the engine, and show its row with its rule count; an address that is not `http://` or `https://` SHALL be refused with "Enter an http:// or https:// address", and a URL already in the set with "That list is already added".
 4. **FLT-04** WHEN a list is added, switched or removed THEN the system SHALL rebuild the engine in the background from the cached copies of the enabled lists, downloading only a list that has no cached copy, and SHALL keep blocking with the previous engine until the new one loads.
 5. **FLT-05** WHEN a list's rule lines (lines that are not blank and do not start with `!` or `#`) are at least 90% hostnames, each with an optional leading `0.0.0.0`, `127.0.0.1`, `::` or `::1` THEN the system SHALL read it as a hosts list, treating `*.domain` as `domain`, so each entry blocks that host and its subdomains and nothing else; any other list SHALL be read as adblock syntax.
@@ -149,6 +153,7 @@ The user then asked that "the adblocking must not be detected", pointing at two 
 1. **FLT-12** WHEN the list set changes THEN the system SHALL save it with the atomic write and failed-save handling of browser-mvp DATA-01 and DATA-04, and a restart SHALL restore every list with its on/off state.
 2. **FLT-13** WHEN a hiding selector contains `{`, `}`, `;`, `@`, `url(`, `image-set(`, `\` or a quote THEN the system SHALL leave it out of every stylesheet; and a scriptlet rule from a list that is not a default list SHALL run nothing.
 3. **FLT-14** WHEN the browser downloads a list or the uBlock Origin copy THEN the system SHALL request only that list's URL or the FLT-15 release files, without cookies, and SHALL make no other request of its own for ad blocking.
+4. **FLT-22** WHEN a list set saved before HaGeZi Multi ULTIMATE became a default holds HaGeZi Multi PRO (`https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt`) THEN the system SHALL put HaGeZi Multi ULTIMATE in its place with the same on/off state, and SHALL keep a PRO list in a set that already holds ULTIMATE.
 
 **Independent Test**: Add a list with `##body{background:url(https://evil.example/)}` and `##.ad`: see `.ad` hidden and no request to `evil.example`; kill the browser right after adding a list and restart: the list is still there.
 

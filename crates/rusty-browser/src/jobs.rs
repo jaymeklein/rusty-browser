@@ -9,6 +9,12 @@ use browser_core::{AppEvent, JobResult, Jobs};
 use crx::ExtensionId;
 
 use crate::events::EventSink;
+use crate::helper;
+
+/// This executable, which runs the ad-block helper when started with `helper::ARG`.
+fn helper_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("could not find the browser executable: {e}"))
+}
 
 /// Starts one worker thread per install; results come back through the queue.
 pub struct WorkerJobs {
@@ -72,7 +78,6 @@ impl Jobs for WorkerJobs {
         paused: std::collections::BTreeSet<String>,
     ) {
         let sink = self.sink.clone();
-        let downloader = Arc::clone(&self.downloader);
         let dir = self.adblock_dir.clone();
         let spawned = std::thread::Builder::new()
             .name("filter-lists".into())
@@ -80,15 +85,16 @@ impl Jobs for WorkerJobs {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
-                let result = adblock::refresh_all(
-                    &dir,
-                    downloader.as_ref(),
-                    now,
-                    &lists,
+                // The build runs in a helper process, so its heap never stays in the shell.
+                let request = helper::Request::Refresh {
+                    dir,
+                    now_ms: now,
+                    lists,
                     fetch,
                     rebuild,
-                    &paused,
-                );
+                    paused,
+                };
+                let result = helper_exe().and_then(|exe| helper::refresh(&exe, &request));
                 sink.core(AppEvent::Job(JobResult::FilterEngine(result)));
             });
         if let Err(e) = spawned {
@@ -106,7 +112,8 @@ impl Jobs for WorkerJobs {
         let spawned = std::thread::Builder::new()
             .name("companion".into())
             .spawn(move || {
-                let result = adblock::generate_companion(&dir, &lists, None, &paused);
+                let request = helper::Request::Companion { dir, lists, paused };
+                let result = helper_exe().and_then(|exe| helper::companion(&exe, &request));
                 sink.core(AppEvent::Job(JobResult::Companion(result)));
             });
         if let Err(e) = spawned {

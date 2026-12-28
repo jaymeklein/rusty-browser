@@ -24,10 +24,12 @@ Testing follows STATE.md `## Testing`. Engine scenarios that need the real store
   Where: `browser-core/companion.rs` (keys, one entry per key, entity globs, files), companion key in `adblock/companion.key`; build-and-swap and `Companion` routing in `browser.rs`; `DEFAULT_LISTS` permission in `filters.rs`; removal of `inject_script`; `tests/engine.rs` scriptlet, frame and trace scenarios
 - [x] **S7** Generic hiding with exceptions, and the shield pausing all of it - FLT-18, FLT-20
   Where: `companion.rs` generic chunks, `$generichide` and `#@#` exclusions; `toggle_shield` regenerate-then-reload; `Jobs::companion(paused)`
+- [x] **S8** Stricter defaults (Q43): HaGeZi Multi ULTIMATE in place of PRO, the EasyList Cookie List added, saved sets moved over once; engine and companion builds run in a helper process so the shell keeps none of their heap (C1) - FLT-02, FLT-22
+  Where: `filters.rs` `DEFAULTS`, `RETIRED`; `settings.rs` `filter_lists`; `rusty-browser/src/helper.rs`, `jobs.rs`, `main.rs`; `tests/helper.rs`
 
 ## Checks
 
-**C1** - With the six default lists and the uBlock Origin resources loaded, the shell process stays at or below 30 MB private bytes with one blank tab (Goals)
+**C1** - With the seven default lists and the uBlock Origin resources loaded, the shell process stays at or below 30 MB private bytes with one blank tab (Goals)
 Proof: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1
 
 **C2** - Against the real lists and test sites: testyourbrowser.com reports "Page element filtering" and "Advertising network request" Blocked, adblockbench.com's cosmetic signal leaks no bait ad, and superadblocktest.com scores higher than with no blocker (Goals, FLT-16, FLT-17, FLT-18)

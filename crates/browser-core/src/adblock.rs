@@ -80,7 +80,7 @@ pub fn list_file(url: &str) -> String {
 }
 
 /// What to download in a refresh (FLT-04, FLT-10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Fetch {
     /// Only enabled lists with no cached copy.
     MissingOnly,
@@ -91,7 +91,7 @@ pub enum Fetch {
 }
 
 /// One list as the settings page shows it (FLT-01).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListStatus {
     pub url: String,

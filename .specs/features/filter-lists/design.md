@@ -44,7 +44,8 @@ graph TD
 | `AdBlocker::cosmetic_css` | `adblock.rs` | Add the selector filter (FLT-13) |
 | Settings page and IPC | `pages/settings.{html,js}`, `ipc.rs`, `browser.rs` | New section; new commands and one reply |
 | `to_extension_pages` | `browser.rs` | Generalize to `to_pages(Page, reply)` so worker results reach open settings pages |
-| `WorkerJobs::filter_lists` | `rusty-browser/src/jobs.rs` | Pass the set and mode through |
+| `WorkerJobs::filter_lists` | `rusty-browser/src/jobs.rs` | Pass the set and mode through; run the refresh, and `WorkerJobs::companion` its generation, in a helper process (`helper.rs`) |
+| Ad-block helper | `rusty-browser/src/helper.rs` | The browser executable started with `--adblock-helper` reads one job as JSON on stdin, runs `refresh_all` or `generate_companion`, saves to disk as before, answers on stdout without the engine or resource bytes and exits. Measured 2026-12-27 with the seven defaults: a shell that built in-process held 46.7 MB after the build (heap the allocator keeps), one with the helper 24.4 MB; the shell reads `engine.dat` and `resources.json` back from disk |
 
 ### Integration Points
 

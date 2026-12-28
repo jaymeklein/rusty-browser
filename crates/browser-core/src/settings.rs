@@ -47,9 +47,17 @@ impl Settings {
         self
     }
 
-    /// The list set: the saved one with every default present, or the defaults (FLT-02).
+    /// The list set: the saved one with every default present, or the defaults (FLT-02). A set
+    /// saved before a default was replaced holds its replacement instead (FLT-22).
     pub fn filter_lists(&self) -> Vec<FilterList> {
         let mut set = self.filter_lists.clone().unwrap_or_default();
+        for (old, new) in filters::RETIRED {
+            if !set.iter().any(|l| l.url == new) {
+                if let Some(list) = set.iter_mut().find(|l| l.url == old) {
+                    list.url = new.to_owned();
+                }
+            }
+        }
         for (i, (url, _)) in filters::DEFAULTS.iter().enumerate() {
             if !set.iter().any(|l| l.url == *url) {
                 set.insert(
@@ -199,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn flt_02_with_no_saved_set_the_six_defaults_are_on_and_cannot_be_removed() {
+    fn flt_02_with_no_saved_set_the_seven_defaults_are_on_and_cannot_be_removed() {
         let mut s = Settings::default();
         let set = s.filter_lists();
         let urls: Vec<&str> = set.iter().map(|l| l.url.as_str()).collect();
@@ -208,7 +216,8 @@ mod tests {
             vec![
                 "https://easylist.to/easylist/easylist.txt",
                 "https://easylist.to/easylist/easyprivacy.txt",
-                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt",
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt",
+                "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt",
                 "https://ublockorigin.github.io/uAssets/filters/filters.txt",
                 "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
                 "https://ublockorigin.github.io/uAssets/filters/unbreak.txt",
@@ -221,7 +230,8 @@ mod tests {
             [
                 "EasyList",
                 "EasyPrivacy",
-                "HaGeZi Multi PRO",
+                "HaGeZi Multi ULTIMATE",
+                "EasyList Cookie List",
                 "uBlock filters",
                 "uBlock filters - Quick fixes",
                 "uBlock filters - Unbreak"
@@ -241,12 +251,50 @@ mod tests {
         assert!(s.set_list_enabled("https://lists.example/a.txt", false));
         assert!(!s.set_list_enabled("https://lists.example/none.txt", true));
         let set = s.filter_lists();
-        assert_eq!(set.len(), 7);
-        assert!(!set[1].enabled && !set[6].enabled && set[0].enabled);
+        let mine = filters::DEFAULTS.len();
+        assert_eq!(set.len(), mine + 1);
+        assert!(!set[1].enabled && !set[mine].enabled && set[0].enabled);
         assert!(s.remove_list("https://lists.example/a.txt"));
         assert!(!s.remove_list("https://lists.example/a.txt"));
-        assert_eq!(s.filter_lists().len(), 6);
+        assert_eq!(s.filter_lists().len(), mine);
         assert!(!s.filter_lists()[1].enabled, "the switch stays");
+    }
+
+    #[test]
+    fn flt_22_a_set_saved_with_hagezi_pro_gets_ultimate_in_its_place_once() {
+        let pro = filters::RETIRED[0].0;
+        let ultimate = filters::RETIRED[0].1;
+        let saved = |lists: &[(&str, bool)]| Settings {
+            filter_lists: Some(
+                lists
+                    .iter()
+                    .map(|(url, enabled)| FilterList {
+                        url: (*url).to_owned(),
+                        enabled: *enabled,
+                    })
+                    .collect(),
+            ),
+            ..Settings::default()
+        };
+        // A set from before the change: Pro switched off and a list of the user's.
+        let old = saved(&[
+            (filters::DEFAULTS[0].0, true),
+            (filters::DEFAULTS[1].0, true),
+            (pro, false),
+            ("https://lists.example/mine.txt", true),
+        ]);
+        let set = old.filter_lists();
+        let urls: Vec<&str> = set.iter().map(|l| l.url.as_str()).collect();
+        assert!(!urls.contains(&pro), "{urls:?}");
+        assert_eq!(set[2].url, ultimate);
+        assert!(!set[2].enabled, "keeps Pro's off state");
+        assert!(urls.contains(&"https://secure.fanboy.co.nz/fanboy-cookiemonster.txt"));
+        assert!(urls.contains(&"https://lists.example/mine.txt"));
+        assert_eq!(urls.len(), 8);
+        // Once Ultimate is in the set, Pro added by the user stays as their own list.
+        let later = saved(&[(ultimate, true), (pro, true)]);
+        let urls: Vec<String> = later.filter_lists().into_iter().map(|l| l.url).collect();
+        assert!(urls.contains(&pro.to_owned()) && urls.contains(&ultimate.to_owned()));
     }
 
     #[test]
