@@ -1,6 +1,6 @@
 # filter-lists proofs
 
-**HEAD**: b99033a
+**HEAD**: f36bd68
 **Tree**: clean
 **Shell**: C:/Program Files/Git\bin\bash.exe -o pipefail
 **Result**: 29 pass, 0 fail
@@ -82,7 +82,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` - exit 0
 
 ```
-rusty-browser.exe private bytes: 28 MB (budget 30 MB)
+rusty-browser.exe private bytes: 27.8 MB (budget 30 MB)
     Finished `release` profile [optimized] target(s) in 0.25s
 ```
 
@@ -95,13 +95,13 @@ rusty-browser.exe private bytes: 28 MB (budget 30 MB)
 test ADB-01 ADB-02 ADB-03 superadblocktest.com scores higher with EasyList and EasyPrivacy than without ... ok
     installed uBlock Origin Lite 2026.1223.54; popup popup.html is 273x223
 test EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID ... ok
-    youtube.com without the blocker: /watch?v=dQw4w9WgXcQ fields=[adPlacements playerAds] ad-showing=false | click /watch?v=Hy8kmNEo1i8&list=RDHy8kmNEo1i8&start_radio=1&pp=oAcB | /watch?v=Hy8kmNEo1i8&list=RDHy8kmNEo1i8&start_radio=1 fields=[playerAds adSlots] ad-showing=true
+    youtube.com without the blocker: /watch?v=dQw4w9WgXcQ fields=[adPlacements playerAds] ad-showing=false | click /watch?v=nMAcZp5Tpjw&list=RDnMAcZp5Tpjw&start_radio=1&pp=oAcB | /watch?v=nMAcZp5Tpjw&list=RDnMAcZp5Tpjw&start_radio=1 fields=[adPlacements playerAds] ad-showing=false
     testyourbrowser.com: element filtering and ad network request Blocked|Blocked
     adblockbench.com: Test complete. Score 83 out of 100. Cosmetic results: ["Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked"]
-    youtube.com with the blocker: /watch?v=dQw4w9WgXcQ fields=[] ad-showing=false | click /watch?v=6apd_jKFAck | /watch?v=6apd_jKFAck fields=[] ad-showing=false
+    youtube.com with the blocker: /watch?v=dQw4w9WgXcQ fields=[] ad-showing=false | click /watch?v=yPYZpwSpKmA&list=RDyPYZpwSpKmA&start_radio=1&pp=oAcB | /watch?v=yPYZpwSpKmA&list=RDyPYZpwSpKmA&start_radio=1 fields=[] ad-showing=false
 test FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked, and YouTube plays no ad on a loaded or clicked video ... ok
 
 test result: ok. 0 failed
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.40s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.26s
      Running tests\engine.rs (target\debug\build\rusty-browser/160ff91acbe71c29\out\engine-160ff91acbe71c29.exe)
 ```
