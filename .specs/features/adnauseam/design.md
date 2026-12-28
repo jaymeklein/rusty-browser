@@ -18,7 +18,7 @@ graph LR
     P --> A[ProfileOps::add]
     A --> D[JobResult::Added -> profile.list]
     D --> S[Listed: AdNauseam enabled?]
-    S -->|yes, and 5 s since start or add| OFF[Blocker standby, companion out of the profile, shield Deferred]
+    S -->|yes, and 5 s since start or add| OFF[Blocker standby, companion out of the profile, shield greyed with tip]
     S -->|no or missing| ON[Blocker on, companion enabled, shield as before]
 ```
 

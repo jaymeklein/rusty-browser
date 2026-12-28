@@ -100,7 +100,8 @@ pub fn release_zip(root: &str, version: &str, key: bool) -> Vec<u8> {
         "name": "Release Test",
         "version": version,
         "background": { "page": "background.html", "persistent": true },
-        "browser_action": { "default_popup": "menu.html" }
+        "browser_action": { "default_popup": "menu.html" },
+        "permissions": ["storage"]
     });
     if key {
         manifest["key"] = base64::engine::general_purpose::STANDARD

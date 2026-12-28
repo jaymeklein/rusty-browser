@@ -39,7 +39,11 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 23] = [
+        let scenarios: [Scenario; 24] = [
+            (
+                "ADN-07 ADN-05 an upgrade added in place loads the new version and keeps the extension's stored data",
+                adn_07,
+            ),
             (
                 "ADN-01 ADN-02 a pinned MV2 release zip, checksum-checked, loads with its key's ID and opens its popup page",
                 adn_01,
@@ -109,7 +113,7 @@ mod windows_only {
                 book_04,
             ),
             (
-                "EXTM-01 EXTM-02 the extensions page lists rows, shows its empty message and sends switch and remove",
+                "EXTM-01 EXTM-02 ADN-04 the extensions page lists rows, AdNauseam without Remove, shows its empty message and sends switch and remove",
                 extm_01,
             ),
             (
@@ -1093,6 +1097,69 @@ mod windows_only {
         install_pinned(pin, &Offline(zip), "Release Test")
     }
 
+    fn release_pin(zip: &[u8], version: &'static str) -> browser_core::adnauseam::Pin {
+        use sha2::Digest as _;
+        let sha: String = sha2::Sha256::digest(zip)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        browser_core::adnauseam::Pin {
+            id: Box::leak(crx::testing::developer_id().to_string().into_boxed_str()),
+            version,
+            url: "https://example.test/ext.zip",
+            sha256: Box::leak(sha.into_boxed_str()),
+            root: "ext.chromium",
+        }
+    }
+
+    fn adn_07() -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let extensions = dir.path().join("Extensions");
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        let mut profile = Profile::new(engine.shared_profile(), sink);
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, "about:blank");
+        let id = crx::testing::developer_id();
+        let menu = format!("chrome-extension://{id}/menu.html");
+        for (version, script, title) in [
+            (
+                "3.29.5",
+                "chrome.storage.local.set({probe: 42}, () => { document.title = 'saved'; })",
+                "saved",
+            ),
+            (
+                "3.29.6",
+                "chrome.storage.local.get('probe', r => { document.title = chrome.runtime.getManifest().version + ' ' + r.probe; })",
+                "3.29.6 42",
+            ),
+        ] {
+            let zip = crx::testing::release_zip("ext.chromium", version, true);
+            let pin = release_pin(&zip, version);
+            let unpacked = pin.prepare(&Offline(zip), &extensions)?;
+            profile.add(&id, &unpacked.dir);
+            match wait_job(&rx, "add", |j| matches!(j, JobResult::Added { .. }))? {
+                JobResult::Added { result: Ok(()), .. } => crx::unpack::finish(&unpacked),
+                other => return Err(format!("add {version}: {other:?}")),
+            }
+            engine.navigate(view, &menu);
+            wait_for(&rx, view, "the menu page", |e| {
+                *e == EngineEvent::TitleChanged("Release Test".into())
+            })?;
+            engine.eval(view, script);
+            wait_for(&rx, view, title, |e| {
+                *e == EngineEvent::TitleChanged(title.into())
+            })?;
+        }
+        Ok(())
+    }
+
     fn adn_online() -> Outcome {
         let downloader = rusty_browser::net::UreqDownloader::default();
         install_pinned(browser_core::adnauseam::PIN, &downloader, "AdNauseam")
@@ -1124,10 +1191,15 @@ mod windows_only {
             name: name.into(),
             version: "1.0".into(),
             enabled,
+            removable: name != "AdNauseam",
         };
         let a = "a".repeat(32);
         let b = "b".repeat(32);
-        let rows = vec![row(&a, "Alpha", true), row(&b, "Beta", false)];
+        let rows = vec![
+            row(&a, "Alpha", true),
+            row(&b, "Beta", false),
+            row(browser_core::adnauseam::PIN.id, "AdNauseam", true),
+        ];
         engine.eval(
             view,
             &ipc::reply_script(&ipc::Reply::Extensions {
@@ -1135,9 +1207,13 @@ mod windows_only {
                 message: None,
             }),
         );
-        engine.eval(view, "window.ipc.postMessage([...document.querySelectorAll('#rows li')].map(li => li.querySelector('.name').textContent + ':' + li.querySelector('input').checked + ':' + li.querySelector('.url').textContent.length).join(',') + '|' + message.hidden)");
+        engine.eval(view, "window.ipc.postMessage([...document.querySelectorAll('#rows li')].map(li => li.querySelector('.name').textContent + ':' + li.querySelector('input').checked + ':' + li.querySelector('.url').textContent.length + ':' + li.querySelectorAll('button').length).join(',') + '|' + message.hidden)");
         let (_, shown) = wait_ipc(&rx, view, "the rows")?;
-        expect(shown, "Alpha:true:32,Beta:false:32|true")?;
+        // ADN-04: AdNauseam has its switch and no Remove.
+        expect(
+            shown,
+            "Alpha:true:32:1,Beta:false:32:1,AdNauseam:true:32:0|true",
+        )?;
         engine.eval(view, "document.querySelector('#rows li input').click()");
         let (_, sent) = wait_ipc(&rx, view, "the switch command")?;
         expect(

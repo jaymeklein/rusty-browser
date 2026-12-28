@@ -86,14 +86,20 @@ impl Profile {
 }
 
 impl ProfileOps for Profile {
-    /// Add the folder. An extension already in the profile is removed first so the new files
-    /// load; the controller restores its enabled state (EXT-12).
+    /// Add the folder. An extension already in the profile from another folder (a companion
+    /// generation) is removed first so the new files load. One whose folder is its own ID
+    /// folder (`Extensions\<id>`, replaced in place) is added over without `Remove`, which
+    /// keeps its settings and data (ADN-07); the controller restores its enabled state (EXT-12).
     fn add(&mut self, id: &ExtensionId, dir: &Path) {
         let this = self.clone();
         let id = id.clone();
         let dir = dir.to_path_buf();
+        let in_place = dir.file_name().is_some_and(|n| n == id.as_str());
         self.with_list(move |list| {
-            let existing = list.into_iter().find(|e| e.info.id == id.as_str());
+            let existing = list
+                .into_iter()
+                .find(|e| e.info.id == id.as_str())
+                .filter(|_| !in_place);
             let add = move || this.add_now(id, &dir);
             match existing {
                 Some(existing) => {

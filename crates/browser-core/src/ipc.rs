@@ -53,6 +53,8 @@ pub struct ExtensionRow {
     pub name: String,
     pub version: String,
     pub enabled: bool,
+    /// False for AdNauseam, which can be switched off but not removed (ADN-04).
+    pub removable: bool,
 }
 
 /// The only message a popup view may send: its content size (EXTP-02).

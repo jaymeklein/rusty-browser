@@ -582,6 +582,7 @@ impl Browser {
             .installed()
             .into_iter()
             .map(|l| ipc::ExtensionRow {
+                removable: l.id != self.adnauseam().id,
                 id: l.id,
                 name: l.name,
                 version: l.version,
@@ -609,6 +610,8 @@ impl Browser {
         };
         match change {
             Some(enabled) => out.profile.set_enabled(id, enabled),
+            // AdNauseam is switched off, never removed (ADN-04).
+            None if id == self.adnauseam().id => self.send_extensions(out),
             None => {
                 if out.shell.confirm(&format!("Remove {}?", listed.name)) {
                     out.profile.remove(id);
@@ -2344,6 +2347,116 @@ mod tests {
         assert_eq!(rig.shell.shield, Some(true));
         assert_eq!(rig.shell.shield_tip, None);
         assert_eq!(note(&b), None);
+    }
+
+    struct ServeZip(Vec<u8>);
+
+    impl crate::install::Downloader for ServeZip {
+        fn fetch(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: u64,
+        ) -> Result<crate::install::Fetched, crate::install::NetError> {
+            Ok(crate::install::Fetched::Body {
+                bytes: self.0.clone(),
+                etag: None,
+            })
+        }
+    }
+
+    fn release_pin(zip: &[u8], version: &'static str) -> crate::adnauseam::Pin {
+        use sha2::Digest as _;
+        let sha: String = sha2::Sha256::digest(zip)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        crate::adnauseam::Pin {
+            id: Box::leak(crx::testing::developer_id().to_string().into_boxed_str()),
+            version,
+            url: "https://example.test/ext.zip",
+            sha256: Box::leak(sha.into_boxed_str()),
+            root: "ext.chromium",
+        }
+    }
+
+    #[test]
+    fn adn_04_adn_05_adn_07_a_disabled_adnauseam_stays_off_through_an_upgrade_and_is_never_removed()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = crx::testing::release_zip("ext.chromium", "3.29.5", true);
+        let new = crx::testing::release_zip("ext.chromium", "3.29.6", true);
+        release_pin(&old, "3.29.5")
+            .prepare(&ServeZip(old.clone()), dir.path())
+            .expect("old installed");
+        let pin = release_pin(&new, "3.29.6");
+        let id = pin.extension_id();
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.set_extensions_dir(dir.path().to_path_buf());
+        b.set_adnauseam_pin(pin);
+        b.start(&mut rig.ports());
+        let disabled = vec![crate::extensions::ProfileExtension {
+            id: id.to_string(),
+            name: "AdNauseam".into(),
+            enabled: false,
+        }];
+        b.handle(
+            AppEvent::Job(JobResult::Listed(disabled.clone())),
+            &mut rig.ports(),
+        );
+        assert_eq!(rig.jobs.pinned, vec![pin], "3.29.5 is replaced by the pin");
+        let unpacked = pin.prepare(&ServeZip(new), dir.path()).expect("new");
+        b.handle(
+            AppEvent::Job(JobResult::Prepared {
+                id: id.clone(),
+                result: Ok(Box::new(unpacked)),
+            }),
+            &mut rig.ports(),
+        );
+        assert!(
+            rig.profile
+                .calls
+                .iter()
+                .any(|c| c.starts_with(&format!("add {id} ")))
+        );
+        b.handle(
+            AppEvent::Job(JobResult::Added {
+                id: id.clone(),
+                result: Ok(()),
+            }),
+            &mut rig.ports(),
+        );
+        assert!(
+            rig.profile.calls.contains(&format!("enable {id} false")),
+            "kept off: {:?}",
+            rig.profile.calls
+        );
+        assert!(
+            !rig.profile
+                .calls
+                .iter()
+                .any(|c| c == &format!("enable {id} true"))
+        );
+        // ADN-04: Remove does nothing; the page offers none.
+        b.handle(AppEvent::Job(JobResult::Listed(disabled)), &mut rig.ports());
+        rig.shell.confirm_answer = true;
+        b.manage(id.as_str(), None, &mut rig.ports());
+        assert!(rig.shell.confirms.is_empty(), "not even asked");
+        assert!(
+            !rig.profile
+                .calls
+                .iter()
+                .any(|c| c.starts_with("remove ") && c.ends_with(id.as_str()))
+        );
+        match b.extensions_reply() {
+            Reply::Extensions { rows, .. } => {
+                assert_eq!(rows.len(), 1);
+                assert!(!rows[0].removable);
+                assert_eq!(rows[0].version, "3.29.6");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

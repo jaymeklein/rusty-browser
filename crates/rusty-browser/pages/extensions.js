@@ -19,15 +19,19 @@
       toggle.addEventListener('change', () => {
         rusty.send({ cmd: 'setExtensionEnabled', id: row.id, enabled: toggle.checked });
       });
-      const remove = rusty.el('button', { type: 'button', textContent: 'Remove' });
-      remove.addEventListener('click', () => rusty.send({ cmd: 'removeExtension', id: row.id }));
-      return rusty.el('li', { className: row.enabled ? '' : 'off' }, [
+      const cells = [
         toggle,
         rusty.el('span', { className: 'name', textContent: row.name }),
         rusty.el('span', { className: 'time', textContent: row.version }),
         rusty.el('span', { className: 'url', textContent: row.id }),
-        remove,
-      ]);
+      ];
+      // AdNauseam is switched off, never removed (ADN-04).
+      if (row.removable) {
+        const remove = rusty.el('button', { type: 'button', textContent: 'Remove' });
+        remove.addEventListener('click', () => rusty.send({ cmd: 'removeExtension', id: row.id }));
+        cells.push(remove);
+      }
+      return rusty.el('li', { className: row.enabled ? '' : 'off' }, cells);
     }));
   });
 
