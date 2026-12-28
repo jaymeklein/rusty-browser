@@ -69,7 +69,7 @@ mod windows_only {
                 flt_18,
             ),
             (
-                "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 FLT-10 FLT-11 the settings page shows each list and sends its changes",
+                "FLT-01 FLT-03 FLT-02 FLT-06 FLT-07 FLT-10 FLT-11 ADN-06 the settings page shows each list, the AdNauseam note, and sends its changes",
                 flt_01,
             ),
             (
@@ -523,16 +523,18 @@ mod windows_only {
                     .into(),
             ),
             updating: true,
+            adnauseam: Some(browser_core::adnauseam::SETTINGS_NOTE.into()),
         };
         engine.eval(view, &ipc::reply_script(&reply));
         engine.eval(
             view,
-            "window.ipc.postMessage([engine.textContent, warning.textContent, ...[...lists.children].map(li => [...li.children].map(c => c.type === 'checkbox' ? (c.checked ? '[x]' : '[ ]') : c.textContent.replace(/Updated .*/, 'Updated <time>')).join(' / '))].join('|'))",
+            "window.ipc.postMessage([adnauseam.textContent, engine.textContent, warning.textContent, ...[...lists.children].map(li => [...li.children].map(c => c.type === 'checkbox' ? (c.checked ? '[x]' : '[ ]') : c.textContent.replace(/Updated .*/, 'Updated <time>')).join(' / '))].join('|'))",
         );
         let (_, shown) = wait_ipc(&rx, view, "the shown lists")?;
         expect(
             shown,
-            "Filter engine: 9.5 MB (updating…)\
+            "AdNauseam is blocking ads; these lists apply while it is switched off.\
+             |Filter engine: 9.5 MB (updating…)\
              |Filter lists use 9.5 MB; the browser now uses 31.2 MB, over its 30 MB budget\
              |[x] / Default / https://lists.example/Default.txt / 5 rules · Updated <time>\
              |[x] / Hosts / https://lists.example/Hosts.txt / 1,234 rules · Updated <time> / Remove\
@@ -569,16 +571,17 @@ mod windows_only {
             error: Some("That list is already added".into()),
             warning: None,
             updating: false,
+            adnauseam: None,
         };
         engine.eval(view, &ipc::reply_script(&refused));
         engine.eval(
             view,
-            "window.ipc.postMessage(added.textContent + '|' + url.value)",
+            "window.ipc.postMessage(added.textContent + '|' + url.value + '|' + adnauseam.textContent)",
         );
         let (_, shown) = wait_ipc(&rx, view, "the refusal")?;
         expect(
             shown,
-            "That list is already added|https://lists.example/new.txt",
+            "That list is already added|https://lists.example/new.txt|",
         )?;
         engine.eval(view, "update.click()");
         let (_, sent) = wait_ipc(&rx, view, "the update command")?;

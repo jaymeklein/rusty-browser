@@ -31,6 +31,10 @@ pub struct FakeShell {
     pub menu_at: Option<MenuAt>,
     /// The shield: blocking, paused, or `None` when disabled.
     pub shield: Option<bool>,
+    /// The shield's tooltip (ADN-06).
+    pub shield_tip: Option<String>,
+    /// Every one-shot wake asked for, in milliseconds.
+    pub wakes: Vec<u32>,
     /// The questions asked, and the answer the user gives to the next one.
     pub confirms: Vec<String>,
     pub confirm_answer: bool,
@@ -76,6 +80,12 @@ impl Shell for FakeShell {
     }
     fn set_shield(&mut self, blocking: Option<bool>) {
         self.shield = blocking;
+    }
+    fn set_shield_tip(&mut self, tip: Option<&str>) {
+        self.shield_tip = tip.map(str::to_owned);
+    }
+    fn wake_in(&mut self, ms: u32) {
+        self.wakes.push(ms);
     }
     fn confirm(&mut self, text: &str) -> bool {
         self.confirms.push(text.to_owned());

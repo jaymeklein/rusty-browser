@@ -137,6 +137,8 @@ pub enum Reply {
         warning: Option<String>,
         /// A refresh is running (FLT-04).
         updating: bool,
+        /// Shown above the section while AdNauseam blocks instead (ADN-06).
+        adnauseam: Option<String>,
     },
     /// An install message for the extensions page (EXT-03, EXT-10, EXT-11, EXT-13, EXT-14).
     Notice { text: String },

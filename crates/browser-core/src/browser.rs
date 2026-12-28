@@ -177,6 +177,12 @@ pub enum AppEvent {
 pub struct Browser {
     /// The AdNauseam release to install; `None` is `adnauseam::PIN` (tests pin a local one).
     adnauseam_pin: Option<crate::adnauseam::Pin>,
+    /// The latest profile listing shows AdNauseam installed and enabled (ADN-03).
+    adnauseam_active: bool,
+    /// Both blockers run until this time, after a start or an AdNauseam install (Q7).
+    handover_at: i64,
+    /// Rusty's blocker stands by for AdNauseam (ADN-03).
+    standby: bool,
     tabs: TabStrip,
     next_id: u64,
     address_focused: bool,
@@ -265,6 +271,46 @@ impl Browser {
         self.adnauseam_pin.unwrap_or(crate::adnauseam::PIN)
     }
 
+    /// Keep both blockers on for `HANDOVER_MS`, then look again (Q7, ADN-03).
+    fn hand_over_later(&mut self, out: &mut Ports<'_>) {
+        let ms = crate::adnauseam::HANDOVER_MS;
+        self.handover_at = out.clock.unix_ms() + i64::from(ms);
+        out.shell.wake_in(ms);
+    }
+
+    /// Stand Rusty's blocker and its companion down while AdNauseam blocks, and bring them
+    /// back when it stops (ADN-03, ADN-06).
+    fn update_standby(&mut self, out: &mut Ports<'_>) {
+        let standby = self.adnauseam_active && out.clock.unix_ms() >= self.handover_at;
+        if standby == self.standby {
+            return;
+        }
+        self.standby = standby;
+        self.blocker.borrow_mut().set_standby(standby);
+        let companion = crate::companion::id();
+        if standby {
+            out.profile.remove(companion.as_str());
+        } else if let Some(dir) = &self.companion.current {
+            out.profile.add(&companion, dir);
+        }
+        self.show_star(out);
+        self.send_filters(None, out);
+    }
+
+    /// Load a new companion generation, or, while standing by, only keep it for later.
+    fn route_companion(&mut self, dir: std::path::PathBuf, out: &mut Ports<'_>) {
+        if !self.standby {
+            self.companion.pending = Some(dir.clone());
+            out.profile.add(&crate::companion::id(), &dir);
+            return;
+        }
+        if let Some(old) = self.companion.current.replace(dir.clone()) {
+            if old != dir {
+                let _ = std::fs::remove_dir_all(old);
+            }
+        }
+    }
+
     /// Install AdNauseam when its pinned release is missing (ADN-01, ADN-07).
     fn ensure_adnauseam(&mut self, out: &mut Ports<'_>) {
         let pin = self.adnauseam();
@@ -332,6 +378,7 @@ impl Browser {
             let after = (!self.tabs.is_empty()).then(|| self.tabs.active_index());
             self.open_tab(after, url, out);
         }
+        self.hand_over_later(out);
         out.profile.list();
     }
 
@@ -369,6 +416,9 @@ impl Browser {
                 return;
             }
             JobResult::Added { id, result } => {
+                if adnauseam && result.is_ok() {
+                    self.hand_over_later(out);
+                }
                 let next = self.extensions.added(&id, result);
                 out.profile.list();
                 next
@@ -388,6 +438,14 @@ impl Browser {
                 if first {
                     self.ensure_adnauseam(out);
                 }
+                let pin = self.adnauseam();
+                self.adnauseam_active = self.extensions.dir().join(pin.id).is_dir()
+                    && self
+                        .extensions
+                        .profile()
+                        .iter()
+                        .any(|e| e.id == pin.id && e.enabled);
+                self.update_standby(out);
                 self.send_extensions(out);
                 return;
             }
@@ -398,9 +456,8 @@ impl Browser {
                         if let Some(json) = &report.resources {
                             self.use_resources(json);
                         }
-                        if let Some(dir) = &report.companion {
-                            self.companion.pending = Some(dir.clone());
-                            out.profile.add(&crate::companion::id(), dir);
+                        if let Some(dir) = report.companion.clone() {
+                            self.route_companion(dir, out);
                         }
                         if let Some(bytes) = report.engine {
                             match self.blocker.borrow_mut().load(&bytes) {
@@ -439,14 +496,16 @@ impl Browser {
             JobResult::Companion(result) => {
                 self.filters.running = false;
                 match result {
-                    Ok(dir) => {
-                        self.companion.pending = Some(dir.clone());
-                        out.profile.add(&crate::companion::id(), &dir);
-                    }
+                    Ok(dir) => self.route_companion(dir, out),
                     Err(e) => tracing::warn!("page protection: {e}"),
                 }
                 self.next_filter_job(out);
                 self.reload_when_protected(out);
+                return;
+            }
+            JobResult::Removed { id, .. } if id == crate::companion::id().as_str() => {
+                // Taken out for AdNauseam (ADN-03): its folder stays for when it comes back.
+                out.profile.list();
                 return;
             }
             JobResult::Removed { id, result } => {
@@ -650,6 +709,7 @@ impl Browser {
             AppEvent::Action(action) => self.act(action, out),
             AppEvent::Engine(view, event) => self.engine_event(view, event, out),
             AppEvent::Tick => {
+                self.update_standby(out);
                 self.tick(out);
                 self.check_lists_due(out);
                 self.flush(out);
@@ -928,6 +988,9 @@ impl Browser {
             error: error.map(str::to_owned),
             warning: self.filters.warning.clone(),
             updating: self.filters.running,
+            adnauseam: self
+                .standby
+                .then(|| crate::adnauseam::SETTINGS_NOTE.to_owned()),
         }
     }
 
@@ -1076,6 +1139,12 @@ impl Browser {
             .is_some_and(|t| self.bookmarks.contains(&t.url));
         out.shell.set_star(bookmarked);
         // The shield follows the active page too (ADB-08, ADB-09).
+        if self.standby {
+            out.shell.set_shield(None);
+            out.shell.set_shield_tip(Some(crate::adnauseam::SHIELD_TIP));
+            return;
+        }
+        out.shell.set_shield_tip(None);
         let host = self.tabs.active().and_then(|t| adblock::host_of(&t.url));
         out.shell
             .set_shield(host.map(|h| !self.settings.paused_hosts.contains(&h)));
@@ -1162,6 +1231,9 @@ impl Browser {
     /// Pause or resume blocking on the active page's host, then reload it (ADB-08, ADB-09,
     /// ADB-10).
     fn toggle_shield(&mut self, out: &mut Ports<'_>) {
+        if self.standby {
+            return;
+        }
         let Some(host) = self.tabs.active().and_then(|t| adblock::host_of(&t.url)) else {
             return;
         };
@@ -2122,6 +2194,156 @@ mod tests {
         let (mut b, mut rig) = with_extensions(dir.path());
         listed(&mut b, &mut rig);
         assert_eq!(rig.jobs.pinned.len(), 1, "tried again");
+    }
+
+    fn adnauseam_listed(b: &mut Browser, rig: &mut Rig, enabled: bool) {
+        let list = vec![crate::extensions::ProfileExtension {
+            id: crate::adnauseam::PIN.id.to_owned(),
+            name: "AdNauseam".into(),
+            enabled,
+        }];
+        b.handle(AppEvent::Job(JobResult::Listed(list)), &mut rig.ports());
+    }
+
+    fn blocks_ad(b: &Browser) -> bool {
+        b.blocker().borrow().should_block(
+            "https://ads.example/x.js",
+            crate::adblock::Source::Document("https://news.example/"),
+            "script",
+        )
+    }
+
+    fn note(b: &Browser) -> Option<String> {
+        match b.filters_reply(None) {
+            Reply::FilterLists { adnauseam, .. } => adnauseam,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn standby_rig() -> (tempfile::TempDir, Browser, Rig) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        adnauseam_folder(dir.path(), crate::adnauseam::PIN.version);
+        let (mut b, rig) = with_extensions(dir.path());
+        *b.blocker().borrow_mut() = AdBlocker::from_rules("||ads.example^");
+        b.set_companion(Some(dir.path().join("companion-1")));
+        (dir, b, rig)
+    }
+
+    #[test]
+    fn adn_03_adnauseam_takes_over_5_s_after_start_and_hands_back_when_disabled() {
+        let (_dir, mut b, mut rig) = standby_rig();
+        let companion = crate::companion::id();
+        assert_eq!(
+            rig.shell.wakes,
+            vec![5_000],
+            "a wake when the handover is due"
+        );
+        adnauseam_listed(&mut b, &mut rig, true);
+        assert!(blocks_ad(&b), "both block in the first 5 s (Q7)");
+        rig.clock.advance(Duration::from_millis(4_999));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert!(blocks_ad(&b));
+        rig.clock.advance(Duration::from_millis(1));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert!(!blocks_ad(&b), "AdNauseam alone blocks after 5 s");
+        assert!(rig.profile.calls.contains(&format!("remove {companion}")));
+        // Switched off in rusty://extensions: Rusty's blocker and its companion come back.
+        adnauseam_listed(&mut b, &mut rig, false);
+        assert!(blocks_ad(&b));
+        assert!(
+            rig.profile
+                .calls
+                .iter()
+                .any(|c| c.starts_with(&format!("add {companion} ")))
+        );
+        // Switched on again later: it takes over at once, the start's 5 s having passed.
+        adnauseam_listed(&mut b, &mut rig, true);
+        assert!(!blocks_ad(&b));
+    }
+
+    #[test]
+    fn adn_03_without_an_enabled_adnauseam_rusty_keeps_blocking() {
+        let (dir, mut b, mut rig) = standby_rig();
+        rig.clock.advance(Duration::from_secs(10));
+        adnauseam_listed(&mut b, &mut rig, false);
+        assert!(blocks_ad(&b), "disabled");
+        std::fs::remove_dir_all(dir.path().join(crate::adnauseam::PIN.id)).expect("rm");
+        adnauseam_listed(&mut b, &mut rig, true);
+        assert!(blocks_ad(&b), "listed but its folder is gone: not ours");
+        let companion = crate::companion::id();
+        assert!(!rig.profile.calls.contains(&format!("remove {companion}")));
+    }
+
+    #[test]
+    fn adn_03_a_fresh_install_gets_its_own_5_s_and_companion_updates_wait() {
+        let (dir, mut b, mut rig) = standby_rig();
+        rig.clock.advance(Duration::from_secs(60));
+        b.handle(
+            AppEvent::Job(JobResult::Added {
+                id: crate::adnauseam::PIN.extension_id(),
+                result: Ok(()),
+            }),
+            &mut rig.ports(),
+        );
+        assert_eq!(rig.shell.wakes, vec![5_000, 5_000]);
+        adnauseam_listed(&mut b, &mut rig, true);
+        assert!(blocks_ad(&b), "both block while the new install starts");
+        rig.clock.advance(Duration::from_secs(5));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert!(!blocks_ad(&b));
+        // A list refresh while AdNauseam blocks keeps the new generation off the profile.
+        let old = dir.path().join("companion-1");
+        std::fs::create_dir_all(&old).expect("old");
+        let new = dir.path().join("companion-2");
+        let companion = crate::companion::id();
+        let adds = |rig: &Rig| {
+            rig.profile
+                .calls
+                .iter()
+                .filter(|c| c.starts_with(&format!("add {companion} ")))
+                .count()
+        };
+        let before = adds(&rig);
+        b.handle(
+            AppEvent::Job(JobResult::Companion(Ok(new.clone()))),
+            &mut rig.ports(),
+        );
+        assert_eq!(adds(&rig), before, "not added while AdNauseam blocks");
+        assert!(!old.exists(), "the replaced generation is deleted");
+        adnauseam_listed(&mut b, &mut rig, false);
+        assert_eq!(
+            rig.profile.calls.last().map(String::as_str),
+            Some(format!("add {companion} {}", new.display()).as_str())
+        );
+    }
+
+    #[test]
+    fn adn_06_while_adnauseam_blocks_the_shield_is_greyed_with_a_tip_and_settings_say_so() {
+        let (_dir, mut b, mut rig) = standby_rig();
+        submit(&mut b, &mut rig, "https://news.example/");
+        assert_eq!(rig.shell.shield, Some(true));
+        assert_eq!(note(&b), None);
+        adnauseam_listed(&mut b, &mut rig, true);
+        rig.clock.advance(Duration::from_secs(5));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.shell.shield, None);
+        assert_eq!(
+            rig.shell.shield_tip.as_deref(),
+            Some("AdNauseam is blocking ads. Use its menu (🧩) to pause it on a site.")
+        );
+        assert_eq!(
+            note(&b).as_deref(),
+            Some("AdNauseam is blocking ads; these lists apply while it is switched off.")
+        );
+        act(&mut b, &mut rig, Action::ToggleShield);
+        assert!(
+            b.settings.paused_hosts.is_empty(),
+            "the shield does nothing"
+        );
+        adnauseam_listed(&mut b, &mut rig, false);
+        assert_eq!(rig.shell.shield, Some(true));
+        assert_eq!(rig.shell.shield_tip, None);
+        assert_eq!(note(&b), None);
     }
 
     #[test]

@@ -24,6 +24,7 @@
   const added = document.getElementById('added');
   const update = document.getElementById('update');
   const warning = document.getElementById('warning');
+  const adnauseam = document.getElementById('adnauseam');
   update.addEventListener('click', () => rusty.send({ cmd: 'updateFilterLists' }));
 
   const updated = (ms) => (ms ? `Updated ${new Date(ms).toLocaleString()}` : 'Not downloaded yet');
@@ -32,6 +33,7 @@
     engine.textContent = `Filter engine: ${reply.engineMb} MB${reply.updating ? ' (updating…)' : ''}`;
     update.disabled = reply.updating;
     warning.textContent = reply.warning || '';
+    adnauseam.textContent = reply.adnauseam || '';
     added.className = reply.error ? 'error' : '';
     added.textContent = reply.error || '';
     if (!reply.error && add.dataset.sent) url.value = '';

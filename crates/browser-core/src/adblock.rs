@@ -180,6 +180,8 @@ pub enum Source<'a> {
 pub struct AdBlocker {
     engine: Option<::adblock::Engine>,
     paused: BTreeSet<String>,
+    /// AdNauseam blocks instead: nothing is blocked or answered with a stand-in (ADN-03).
+    standby: bool,
     /// Scriptlets and stand-ins, applied to every engine loaded (FLT-15, FLT-16).
     resources: Vec<::adblock::resources::Resource>,
 }
@@ -229,6 +231,7 @@ impl AdBlocker {
         Self {
             engine: Some(build_with(&[(rules.to_owned(), Format::Adblock, true)])),
             paused: BTreeSet::new(),
+            standby: false,
             resources: Vec::new(),
         }
     }
@@ -238,6 +241,7 @@ impl AdBlocker {
         Self {
             engine: Some(build(lists)),
             paused: BTreeSet::new(),
+            standby: false,
             resources: Vec::new(),
         }
     }
@@ -270,6 +274,11 @@ impl AdBlocker {
         Ok(())
     }
 
+    /// Stand by while AdNauseam blocks; the engine stays loaded for when it stops (ADN-03).
+    pub fn set_standby(&mut self, standby: bool) {
+        self.standby = standby;
+    }
+
     pub fn set_paused(&mut self, hosts: &BTreeSet<String>) {
         self.paused = hosts.clone();
     }
@@ -291,6 +300,9 @@ impl AdBlocker {
         let Some(engine) = &self.engine else {
             return Verdict::Allow;
         };
+        if self.standby {
+            return Verdict::Allow;
+        }
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Verdict::Allow;
         }

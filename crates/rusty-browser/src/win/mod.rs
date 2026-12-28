@@ -18,7 +18,8 @@ use windows::Win32::UI::Controls::{
     EM_SETSEL, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
     InitCommonControlsEx, NMHDR, SB_SETTEXTW, STATUSCLASSNAMEW, TCHITTESTINFO, TCIF_TEXT, TCITEMW,
     TCM_DELETEALLITEMS, TCM_GETCURSEL, TCM_HITTEST, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE,
-    TCS_FOCUSNEVER, WC_TABCONTROLW,
+    TCS_FOCUSNEVER, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW,
+    TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WC_TABCONTROLW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -29,14 +30,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, GetClientRect,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDYES, IsChild,
-    IsWindowVisible, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_GRAYED, MF_STRING,
-    MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    IsWindowVisible, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_GRAYED,
+    MF_STRING, MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
     SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY,
     WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
     WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
@@ -85,6 +86,10 @@ const SHIELD_OFF: &str = "⊘";
 
 /// The 15-second tick that drives the memory policy and later the history flush.
 const TICK_TIMER: usize = 1;
+/// A one-shot timer for `Shell::wake_in` (ADN-03).
+const WAKE_TIMER: usize = 2;
+/// The shield's tooltip tool, a rectangle of the main window (ADN-06).
+const SHIELD_TIP_TOOL: usize = 1;
 const TICK_MS: u32 = 15_000;
 
 /// Tab right-click menu (MEM-10).
@@ -110,6 +115,9 @@ pub struct Controls {
     extensions: HWND,
     /// Pauses or resumes ad blocking on this site (ADB-08, ADB-09).
     shield: HWND,
+    /// The shield's tooltip. A disabled button gets no mouse messages, so the tool is the
+    /// shield's rectangle on the main window (ADN-06).
+    shield_tip: HWND,
     /// Opens the menu of internal pages.
     pages: HWND,
     close_tab: HWND,
@@ -358,6 +366,28 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             ID_STATUS,
         )?;
         let _ = ShowWindow(status, SW_HIDE);
+        let shield_tip = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            TOOLTIPS_CLASSW,
+            None,
+            WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(main),
+            None,
+            Some(instance),
+            None,
+        )?;
+        let mut empty = [0u16];
+        let tool = shield_tool(main, RECT::default(), PWSTR(empty.as_mut_ptr()));
+        SendMessageW(
+            shield_tip,
+            TTM_ADDTOOLW,
+            None,
+            Some(LPARAM(&raw const tool as isize)),
+        );
         let controls = Controls {
             main,
             tabs,
@@ -369,6 +399,7 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             star,
             extensions,
             shield,
+            shield_tip,
             pages,
             close_tab,
             status,
@@ -413,6 +444,20 @@ fn scale(hwnd: HWND, logical: i32) -> i32 {
     logical * dpi as i32 / 96
 }
 
+/// The shield's tooltip tool on `main`, without the v6-only last field, so it also works where
+/// common controls 5 load (a test executable without the manifest).
+fn shield_tool(main: HWND, rect: RECT, text: PWSTR) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: (size_of::<TTTOOLINFOW>() - size_of::<*mut core::ffi::c_void>()) as u32,
+        uFlags: TTF_SUBCLASS,
+        hwnd: main,
+        uId: SHIELD_TIP_TOOL,
+        rect,
+        lpszText: text,
+        ..Default::default()
+    }
+}
+
 fn layout(c: Controls) {
     let mut client = RECT::default();
     // SAFETY: valid out-pointer; all handles are live children of `main`.
@@ -440,6 +485,19 @@ fn layout(c: Controls) {
         let _ = MoveWindow(c.star, star_x, row_y, button, row_h, true);
         let shield_x = star_x + button + margin;
         let _ = MoveWindow(c.shield, shield_x, row_y, button, row_h, true);
+        let rect = RECT {
+            left: shield_x,
+            top: row_y,
+            right: shield_x + button,
+            bottom: row_y + row_h,
+        };
+        let tool = shield_tool(c.main, rect, PWSTR::null());
+        SendMessageW(
+            c.shield_tip,
+            TTM_NEWTOOLRECTW,
+            None,
+            Some(LPARAM(&raw const tool as isize)),
+        );
         let extensions_x = shield_x + button + margin;
         let _ = MoveWindow(c.extensions, extensions_x, row_y, button, row_h, true);
         let pages_x = extensions_x + button + margin;
@@ -574,6 +632,14 @@ unsafe extern "system" fn main_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TICK_TIMER => {
+            queue(Msg::Core(AppEvent::Tick));
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == WAKE_TIMER => {
+            // SAFETY: stopping our own one-shot timer on our own window.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), WAKE_TIMER);
+            }
             queue(Msg::Core(AppEvent::Tick));
             LRESULT(0)
         }
@@ -825,6 +891,31 @@ impl Shell for Win32Shell {
         unsafe {
             let _ = SetWindowTextW(self.controls.shield, &HSTRING::from(glyph));
             let _ = EnableWindow(self.controls.shield, blocking.is_some());
+        }
+    }
+
+    fn set_shield_tip(&mut self, tip: Option<&str>) {
+        let mut text: Vec<u16> = tip.unwrap_or("").encode_utf16().chain([0]).collect();
+        let tool = shield_tool(
+            self.controls.main,
+            RECT::default(),
+            PWSTR(text.as_mut_ptr()),
+        );
+        // SAFETY: the tool struct and its text buffer outlive this synchronous call.
+        unsafe {
+            SendMessageW(
+                self.controls.shield_tip,
+                TTM_UPDATETIPTEXTW,
+                None,
+                Some(LPARAM(&raw const tool as isize)),
+            );
+        }
+    }
+
+    fn wake_in(&mut self, ms: u32) {
+        // SAFETY: (re)arming a timer on our own live window.
+        unsafe {
+            SetTimer(Some(self.controls.main), WAKE_TIMER, ms, None);
         }
     }
 

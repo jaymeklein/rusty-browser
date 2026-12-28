@@ -43,7 +43,7 @@ graph LR
 | WebView2 profile | `AddBrowserExtension` on `Extensions\dkoaabhijcomjinndlgbmfnmnjnmdeeb` (MV2 accepted, spike) |
 | `rusty://extensions` | `ExtensionRow` gains `removable`; the page omits Remove when false |
 | `rusty://settings` | The filters reply gains `adnauseam: bool`; the page shows the ADN-06 note above Filter lists |
-| Shell | `set_shield` takes a `Shield` state with a `Deferred` case: disabled button plus a tooltip |
+| Shell | `set_shield(None)` plus `set_shield_tip`: a disabled button with a tooltip |
 
 ## Components
 
@@ -66,7 +66,7 @@ graph LR
 - Companion jobs while standby: a finished generation becomes `companion.current` and is not added to the profile, so no regeneration runs Rusty's hiding or scriptlets next to AdNauseam; it is added when standby ends. The first-listing re-add of a missing companion is skipped while standby A generation finished while standby replaces `companion.current` at once, and the old generation's folder is deleted, as `companion_added` does after a successful add. `JobResult::Removed` for the companion only relists: it neither deletes a folder nor clears the status bar.
 - `manage(ID, None)` (Remove) does nothing but refresh the page: AdNauseam is never removed (ADN-04).
 - `extensions_reply`: `removable = id != adnauseam::ID`.
-- `show_star`: while standby, `Shield::Deferred`; `toggle_shield` returns at once while standby.
+- `show_star`: while standby, `set_shield(None)` and `set_shield_tip(SHIELD_TIP)`; `toggle_shield` returns at once while standby.
 
 ### Blocker (adblock.rs)
 
@@ -78,7 +78,7 @@ graph LR
 
 ### Shell (ports.rs, win/mod.rs)
 
-`set_shield(Shield)` with `Shield::{Blocking, Paused, Off, Deferred}` replacing `Option<bool>`. `Deferred` disables the button and shows `adnauseam::SHIELD_TIP` as a tooltip. A disabled child gets no mouse messages, so the tooltip is a rect tool on the main window (`TTF_SUBCLASS`), its rect kept on the shield's rect by `layout`; in every other state the tool's text is empty and nothing shows.
+`set_shield(None)` already shows the shield disabled; `set_shield_tip(Option<&str>)` sets its tooltip, and `wake_in(ms)` arms a one-shot `WM_TIMER` that posts `AppEvent::Tick`. A disabled child gets no mouse messages, so the tooltip is a rect tool on the main window (`TTF_SUBCLASS`), its rect kept on the shield's rect by `layout`; with no tip its text is empty and nothing shows.
 
 ### Pages
 

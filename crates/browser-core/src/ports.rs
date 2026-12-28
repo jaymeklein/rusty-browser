@@ -66,6 +66,10 @@ pub trait Shell {
     /// Show the shield on (blocking), off (paused for this host), or disabled for pages that
     /// are not on the web (ADB-08, ADB-09).
     fn set_shield(&mut self, blocking: Option<bool>);
+    /// Show `tip` when the pointer rests on the shield, or nothing (ADN-06).
+    fn set_shield_tip(&mut self, tip: Option<&str>);
+    /// Deliver one `AppEvent::Tick` after `ms` milliseconds, besides the regular ticks (ADN-03).
+    fn wake_in(&mut self, ms: u32);
     /// Ask a yes/no question in a modal dialog; true when the user confirms (EXTM-04).
     fn confirm(&mut self, text: &str) -> bool;
     /// Show `text` in the status bar; an empty text clears it (DATA-02, DATA-04).

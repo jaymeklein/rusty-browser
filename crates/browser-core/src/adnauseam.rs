@@ -66,6 +66,17 @@ impl Pin {
     }
 }
 
+/// How long both blockers run after a start or an AdNauseam install, while AdNauseam gets
+/// ready (spec Q7; it took 1.5-2.0 s in the spike).
+pub const HANDOVER_MS: u32 = 5_000;
+
+/// The shield's tooltip while AdNauseam blocks (ADN-06).
+pub const SHIELD_TIP: &str = "AdNauseam is blocking ads. Use its menu (🧩) to pause it on a site.";
+
+/// Shown above the settings page's filter lists while AdNauseam blocks (ADN-06).
+pub const SETTINGS_NOTE: &str =
+    "AdNauseam is blocking ads; these lists apply while it is switched off.";
+
 /// The status-bar message for a failed install (ADN-02).
 pub fn failed(reason: &str) -> String {
     format!("AdNauseam could not be installed: {reason}. Trying again at the next start.")
