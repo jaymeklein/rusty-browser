@@ -1,8 +1,8 @@
 # AdNauseam by Default Design
 
 **Spec**: `.specs/features/adnauseam/spec.md`
-**Status**: Draft
-**Reviewed**: dispatched
+**Status**: Approved
+**Reviewed**: review.md
 
 ---
 
@@ -18,7 +18,7 @@ graph LR
     P --> A[ProfileOps::add]
     A --> D[JobResult::Added -> profile.list]
     D --> S[Listed: AdNauseam enabled?]
-    S -->|yes| OFF[Blocker standby, companion disabled, shield Deferred]
+    S -->|yes, and 5 s since start or add| OFF[Blocker standby, companion out of the profile, shield Deferred]
     S -->|no or missing| ON[Blocker on, companion enabled, shield as before]
 ```
 
@@ -28,7 +28,8 @@ graph LR
 
 | Component | Location | How it is used |
 | --- | --- | --- |
-| `Extensions` install state | `browser-core/src/extensions.rs` | `begin`, `prepared`, `added` unchanged: they keep the enabled state over a replace (ADN-07) and restore the old folder when the engine refuses the new one |
+| `Extensions` install state | `browser-core/src/extensions.rs` | `begin`, `prepared`, `added` unchanged: they keep the enabled state over a replace (ADN-07) and restore the old folder when the engine refuses the new one, which leaves the installed AdNauseam as it was (ADN-02) |
+| `ProfileOps::add` | `rusty-browser/src/engine/profile.rs` | Changed: an extension already in the profile whose folder is the same path is added over without `Remove`, which keeps its storage (spec External behavior). Store updates use the same path, so they keep their data too |
 | Safe extraction | `crx/src/unpack.rs` `extract`, `swap_in`, `recover` | Reused by a new `unpack_zip_folder` |
 | `Downloader::get` with a byte cap | `browser-core/src/install.rs`, `rusty-browser/src/net.rs` | The 256 MiB cap (`MAX_CRX_BYTES`); ureq follows GitHub's 302 |
 | `ExtensionId::from_public_key` | `crx/src/id.rs` | Checks the manifest `key` gives the pinned ID |
@@ -60,8 +61,9 @@ graph LR
 ### Controller (browser.rs)
 
 - First `JobResult::Listed`: after the existing completion of interrupted installs, when `adnauseam::needs_install` and `!extensions.is_installing(ID)`, `extensions.begin(ID)` and `out.jobs.install_adnauseam()`. No status message while it runs (it is not the user's install); a `Next::Done(error)` for AdNauseam shows `adnauseam::failed(error)` instead of the store wording.
-- Every `JobResult::Listed`: `active = profile has ID enabled && Extensions\ID is a folder`. When `active` changes (or on the first listing): `blocker.set_standby(active)`; `profile.set_enabled(companion, !active)` when the companion is in the profile; `show_star` (shield); `send_filters` (settings note).
-- `companion_added`: when `standby`, follow the add with `set_enabled(companion, false)`, so a regeneration while AdNauseam is on stays off.
+- Handover (Q7): `handover_at = start + 5 s`, reset to `now + 5 s` on a successful `JobResult::Added` for ID. `start_with` asks the shell for a one-shot wake at `handover_at` (`Shell::wake_in(ms)`, a second `WM_TIMER` that posts `AppEvent::Tick`).
+- `standby = active && now >= handover_at`, where `active = profile has ID enabled && Extensions\ID is a folder` from the latest `JobResult::Listed`. It is recomputed on every `Listed` and every `Tick`. When it changes: `blocker.set_standby(standby)`; on entering standby, `profile.remove(companion)`; on leaving it, `profile.add(companion, companion.current)`; then `show_star` (shield) and `send_filters` (settings note).
+- Companion jobs while standby: a finished generation becomes `companion.current` and is not added to the profile, so no regeneration runs Rusty's hiding or scriptlets next to AdNauseam; it is added when standby ends. The first-listing re-add of a missing companion is skipped while standby A generation finished while standby replaces `companion.current` at once, and the old generation's folder is deleted, as `companion_added` does after a successful add. `JobResult::Removed` for the companion only relists: it neither deletes a folder nor clears the status bar.
 - `manage(ID, None)` (Remove) does nothing but refresh the page: AdNauseam is never removed (ADN-04).
 - `extensions_reply`: `removable = id != adnauseam::ID`.
 - `show_star`: while standby, `Shield::Deferred`; `toggle_shield` returns at once while standby.
@@ -87,7 +89,7 @@ graph LR
 | # | Mechanism |
 | --- | --- |
 | N1 | `adnauseam::prepare` returns an `Unpacked` only after the downloaded bytes' SHA-256 equals the pinned constant and the manifest `key` derives the pinned ID; the URL is a constant. Nothing reaches `swap_in` otherwise (ADN-02). |
-| N2 | One boolean, recomputed from each profile listing, drives both sides: `standby = active` and companion enabled `= !active`. A failed or missing install leaves `active` false, so Rusty's blocker stays on (ADN-03). |
+| N2 | One boolean, `standby = active && now >= handover_at`, recomputed on each listing and tick, drives both sides: the blocker's standby and whether the companion is in the profile. A failed or missing install leaves `active` false, so Rusty's blocker stays on; both block only before `handover_at`, the 5 s Q7 allows and the spike's 1.5-2.0 s readiness fits in (ADN-03). |
 | N3 | The only new call into `Downloader` is `adnauseam::prepare` with the constant `URL`; browser-mvp's PRIV-01 source guard is extended to count it. AdNauseam's own requests are made by the extension inside WebView2, not by Rusty's code. |
 
 ## Risks
@@ -95,5 +97,5 @@ graph LR
 | Risk | Handling |
 | --- | --- |
 | Microsoft removes Manifest V2 from WebView2 | `AddBrowserExtension` then fails: `Next::Done(refused)` shows the ADN-02 message and Rusty's blocker stays on (N2). Retried at each start |
-| The engine lists AdNauseam enabled before its background page is ready | Rusty's blocker is off for those first seconds of a fresh install; acceptable, it happens once |
-| A replace loses AdNauseam's own settings | `swap_in` keeps the ID, so WebView2's storage for it remains; checked by the replace test |
+| AdNauseam takes longer than 5 s to be ready on a slow machine | Pages loaded in the remainder are not blocked; measured 1.5-2.0 s here. The 5 s is Q7's answer |
+| `swap_in` renames the live folder before the re-add | The re-add follows at once from the controller; the same order store updates already use |
