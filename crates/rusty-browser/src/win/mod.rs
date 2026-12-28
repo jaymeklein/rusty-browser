@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::mpsc::Sender;
 
 use browser_core::keys::{self, Key};
-use browser_core::{Action, AppEvent, MenuItem, Shell, TabView};
+use browser_core::{Action, AppEvent, MenuAt, MenuItem, Shell, TabView};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, ClientToScreen, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HFONT,
@@ -65,6 +65,7 @@ const ID_ADDRESS: u16 = 106;
 const ID_STATUS: u16 = 107;
 const ID_EXTENSIONS: u16 = 109;
 const ID_SHIELD: u16 = 110;
+const ID_PAGES: u16 = 111;
 
 /// Edit-control notification codes (HIWORD of WM_COMMAND's wparam).
 const EN_SETFOCUS: u16 = 0x0100;
@@ -76,6 +77,8 @@ const STAR_EMPTY: &str = "☆";
 const STAR_FILLED: &str = "★";
 /// The Extensions toolbar button (EXTP-01).
 const EXTENSIONS_GLYPH: &str = "🧩";
+/// Opens the menu of internal pages: history, bookmarks, extensions, settings.
+const PAGES_GLYPH: &str = "☰";
 /// The shield: blocking on this site, or paused (ADB-08, ADB-09).
 const SHIELD_ON: &str = "🛡";
 const SHIELD_OFF: &str = "⊘";
@@ -107,6 +110,8 @@ pub struct Controls {
     extensions: HWND,
     /// Pauses or resumes ad blocking on this site (ADB-08, ADB-09).
     shield: HWND,
+    /// Opens the menu of internal pages.
+    pages: HWND,
     close_tab: HWND,
     /// Shows DATA-02 and DATA-04 messages; hidden while there is none.
     status: HWND,
@@ -114,9 +119,10 @@ pub struct Controls {
 }
 
 impl Controls {
-    fn children(&self) -> [HWND; 11] {
+    fn children(&self) -> [HWND; 12] {
         [
             self.status,
+            self.pages,
             self.star,
             self.shield,
             self.extensions,
@@ -321,6 +327,15 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             plain,
             ID_SHIELD,
         )?;
+        let pages = child(
+            instance,
+            main,
+            w!("BUTTON"),
+            PAGES_GLYPH,
+            button,
+            plain,
+            ID_PAGES,
+        )?;
         let edit_style = WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         let address = child(
             instance,
@@ -354,6 +369,7 @@ pub fn create_main_window(tx: Sender<Msg>) -> anyhow::Result<Controls> {
             star,
             extensions,
             shield,
+            pages,
             close_tab,
             status,
             font: HFONT::default(),
@@ -418,7 +434,7 @@ fn layout(c: Controls) {
             let _ = MoveWindow(hwnd, x, row_y, button, row_h, true);
         }
         let address_x = margin + 3 * (button + margin);
-        let address_w = (width - address_x - 4 * margin - 3 * button).max(0);
+        let address_w = (width - address_x - 5 * margin - 4 * button).max(0);
         let _ = MoveWindow(c.address, address_x, row_y, address_w, row_h, true);
         let star_x = address_x + address_w + margin;
         let _ = MoveWindow(c.star, star_x, row_y, button, row_h, true);
@@ -426,6 +442,8 @@ fn layout(c: Controls) {
         let _ = MoveWindow(c.shield, shield_x, row_y, button, row_h, true);
         let extensions_x = shield_x + button + margin;
         let _ = MoveWindow(c.extensions, extensions_x, row_y, button, row_h, true);
+        let pages_x = extensions_x + button + margin;
+        let _ = MoveWindow(c.pages, pages_x, row_y, button, row_h, true);
         // The status bar sizes and places itself on WM_SIZE.
         SendMessageW(c.status, WM_SIZE, None, None);
     }
@@ -488,6 +506,7 @@ fn on_command(id: u16, code: u16) {
         (ID_STAR, _) => Action::ToggleBookmark,
         (ID_EXTENSIONS, _) => Action::OpenExtensionsMenu,
         (ID_SHIELD, _) => Action::ToggleShield,
+        (ID_PAGES, _) => Action::OpenPagesMenu,
         (ID_ADDRESS, EN_SETFOCUS) => Action::AddressFocused,
         (ID_ADDRESS, EN_KILLFOCUS) => Action::AddressBlurred,
         (ID_ADDRESS, EN_CHANGE) if !WRITING_ADDRESS.get() => Action::AddressEdited,
@@ -821,8 +840,11 @@ impl Shell for Win32Shell {
         }
     }
 
-    fn show_menu(&mut self, items: &[MenuItem]) -> Option<usize> {
-        let button = self.controls.extensions;
+    fn show_menu(&mut self, at: MenuAt, items: &[MenuItem]) -> Option<usize> {
+        let button = match at {
+            MenuAt::Extensions => self.controls.extensions,
+            MenuAt::Pages => self.controls.pages,
+        };
         let mut rect = RECT::default();
         // SAFETY: the menu is created, shown modally and destroyed here; the strings outlive the
         // calls. Messages that arrive meanwhile are queued, not handled, so the controller is not

@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::ports::{
-    Clock, Engine, Jobs, MenuItem, Ports, ProfileOps, Shell, Storage, TabView, ViewId, ViewKind,
+    Clock, Engine, Jobs, MenuAt, MenuItem, Ports, ProfileOps, Shell, Storage, TabView, ViewId,
+    ViewKind,
 };
 
 #[derive(Debug, Default)]
@@ -26,6 +27,8 @@ pub struct FakeShell {
     pub star: bool,
     /// The items of the last menu shown.
     pub menu: Vec<MenuItem>,
+    /// The button the last menu opened under.
+    pub menu_at: Option<MenuAt>,
     /// The shield: blocking, paused, or `None` when disabled.
     pub shield: Option<bool>,
     /// The questions asked, and the answer the user gives to the next one.
@@ -64,8 +67,9 @@ impl Shell for FakeShell {
     fn set_status(&mut self, text: &str) {
         self.status = text.to_owned();
     }
-    fn show_menu(&mut self, items: &[MenuItem]) -> Option<usize> {
+    fn show_menu(&mut self, at: MenuAt, items: &[MenuItem]) -> Option<usize> {
         self.menu = items.to_vec();
+        self.menu_at = Some(at);
         let pick = self.menu_pick.take()?;
         // A disabled entry cannot be chosen, as in a native menu.
         items.iter().position(|i| i.text == pick && i.enabled)

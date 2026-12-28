@@ -27,5 +27,6 @@ mod fakes;
 
 pub use browser::{Action, AppEvent, Browser, EngineEvent, JobResult, NEW_TAB_URL};
 pub use ports::{
-    Clock, Engine, Jobs, MenuItem, Ports, ProfileOps, Shell, Storage, TabView, ViewId, ViewKind,
+    Clock, Engine, Jobs, MenuAt, MenuItem, Ports, ProfileOps, Shell, Storage, TabView, ViewId,
+    ViewKind,
 };

@@ -14,7 +14,7 @@ use crate::internal::{self, Page};
 use crate::ipc::{self, BookmarkRow, Command, HistoryRow, Reply};
 use crate::memory::{MemAction, MemoryPolicy};
 use crate::omnibox;
-use crate::ports::{MenuItem, Ports, ViewId, ViewKind};
+use crate::ports::{MenuAt, MenuItem, Ports, ViewId, ViewKind};
 use crate::settings::Settings;
 use crate::store;
 use crate::tabs::{Closed, Tab, TabId, TabStrip, ViewState};
@@ -90,6 +90,8 @@ pub enum Action {
     OpenExtensionsMenu,
     /// The shield button: pause or resume ad blocking on this host (ADB-08, ADB-09).
     ToggleShield,
+    /// The ☰ toolbar button: a menu of the internal pages, so no `rusty://` link is typed.
+    OpenPagesMenu,
 }
 
 /// A worker or engine-profile operation finished.
@@ -122,6 +124,13 @@ pub enum JobResult {
 pub const MENU_INSTALL: &str = "Install from Chrome Web Store…";
 pub const MENU_MANAGE: &str = "Manage extensions";
 pub const MENU_ADD_THIS: &str = "Add to Rusty Browser";
+/// The ☰ menu: each internal page with the text it is listed under, in this order.
+pub const PAGES_MENU: [(Page, &str); 4] = [
+    (Page::History, "History\tCtrl+H"),
+    (Page::Bookmarks, "Bookmarks"),
+    (Page::Extensions, "Extensions"),
+    (Page::Settings, "Settings"),
+];
 
 /// Something a web view reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,7 +549,7 @@ impl Browser {
         if store_id.is_some() {
             items.push(MenuItem::new(MENU_ADD_THIS));
         }
-        let Some(choice) = out.shell.show_menu(&items) else {
+        let Some(choice) = out.shell.show_menu(MenuAt::Extensions, &items) else {
             return;
         };
         if let Some(extension) = enabled.get(choice) {
@@ -563,6 +572,17 @@ impl Browser {
     }
 
     /// Show an internal page: select a tab that already shows it, or open one.
+    fn pages_menu(&mut self, out: &mut Ports<'_>) {
+        let items: Vec<MenuItem> = PAGES_MENU.iter().map(|(_, t)| MenuItem::new(t)).collect();
+        if let Some(&(page, _)) = out
+            .shell
+            .show_menu(MenuAt::Pages, &items)
+            .and_then(|i| PAGES_MENU.get(i))
+        {
+            self.open_page(page, out);
+        }
+    }
+
     fn open_page(&mut self, page: Page, out: &mut Ports<'_>) {
         let open = self
             .tabs
@@ -688,6 +708,7 @@ impl Browser {
             Action::ToggleBookmark => self.toggle_bookmark(out),
             Action::OpenExtensionsMenu => self.extensions_menu(out),
             Action::ToggleShield => self.toggle_shield(out),
+            Action::OpenPagesMenu => self.pages_menu(out),
             Action::OpenPage(page) => {
                 self.open_tab(Some(self.tabs.active_index()), &page.serve_url(), out);
             }
@@ -1975,6 +1996,41 @@ mod tests {
         assert!(b.history().get("https://down.example/").is_none());
         assert!(b.history().get(INTERNAL_HISTORY).is_none());
         assert!(b.history().is_empty());
+    }
+
+    #[test]
+    fn menu_01_the_pages_button_lists_every_internal_page_and_opens_the_one_chosen() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPagesMenu);
+        assert_eq!(rig.shell.menu_at, Some(MenuAt::Pages));
+        let shown: Vec<_> = rig.shell.menu.iter().map(|i| i.text.clone()).collect();
+        assert_eq!(
+            shown,
+            vec!["History\tCtrl+H", "Bookmarks", "Extensions", "Settings"]
+        );
+        assert_eq!(rig.shell.tabs.len(), 1, "closing the menu opens nothing");
+        let pages: Vec<_> = PAGES_MENU.iter().map(|(p, _)| *p).collect();
+        assert_eq!(
+            pages.len(),
+            Page::ALL.len(),
+            "every internal page is listed"
+        );
+        for (n, (page, text)) in PAGES_MENU.iter().enumerate() {
+            rig.shell.menu_pick = Some((*text).to_owned());
+            act(&mut b, &mut rig, Action::OpenPagesMenu);
+            assert_eq!(rig.shell.address, page.display_url());
+            assert_eq!(rig.shell.tabs.len(), n + 2, "{text} opens in a new tab");
+        }
+        rig.shell.menu_pick = Some("Bookmarks".to_owned());
+        act(&mut b, &mut rig, Action::OpenPagesMenu);
+        assert_eq!(rig.shell.address, "rusty://bookmarks");
+        assert_eq!(
+            rig.shell.tabs.len(),
+            5,
+            "an open page is selected, not opened twice"
+        );
+        act(&mut b, &mut rig, Action::OpenExtensionsMenu);
+        assert_eq!(rig.shell.menu_at, Some(MenuAt::Extensions));
     }
 
     #[test]

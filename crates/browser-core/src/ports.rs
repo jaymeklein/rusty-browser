@@ -30,6 +30,15 @@ impl MenuItem {
     }
 }
 
+/// The toolbar button a menu opens under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAt {
+    /// The Extensions button (EXTP-01).
+    Extensions,
+    /// The ☰ button listing the internal pages.
+    Pages,
+}
+
 /// What the native tab strip shows for one tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabView {
@@ -52,8 +61,8 @@ pub trait Shell {
     fn close_window(&mut self);
     /// Show the star filled when the active page is bookmarked (BOOK-01, BOOK-02).
     fn set_star(&mut self, bookmarked: bool);
-    /// Show a menu under the Extensions button and return the chosen item's index (EXTP-01).
-    fn show_menu(&mut self, items: &[MenuItem]) -> Option<usize>;
+    /// Show a menu under the button `at` and return the chosen item's index (EXTP-01).
+    fn show_menu(&mut self, at: MenuAt, items: &[MenuItem]) -> Option<usize>;
     /// Show the shield on (blocking), off (paused for this host), or disabled for pages that
     /// are not on the web (ADB-08, ADB-09).
     fn set_shield(&mut self, blocking: Option<bool>);
