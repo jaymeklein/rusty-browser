@@ -70,7 +70,9 @@ impl Key {
     fn url(&self) -> String {
         match self {
             Key::Host(h) => format!("https://{h}/"),
-            Key::Entity(n) => format!("https://{n}.com/"),
+            // A reserved TLD no list names (RFC 2606), so the answer holds only the `name.*`
+            // rules, never a real `name.com`'s own host rules (FLT-17).
+            Key::Entity(n) => format!("https://{n}.invalid/"),
         }
     }
 
@@ -735,7 +737,7 @@ mod tests {
             let script = match url {
                 "https://news.example/" => call("setFlag", "'a', '1'"),
                 "https://sub.news.example/" => call("setFlag", "'a', '2'") + &call("other", "'x'"),
-                "https://tube.com/" => call("setFlag", "'t', '1'"),
+                "https://tube.invalid/" => call("setFlag", "'t', '1'"),
                 "https://www.tube.example/" => call("setFlag", "'w', '1'"),
                 _ => String::new(),
             };

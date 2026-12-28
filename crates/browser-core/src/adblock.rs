@@ -1709,6 +1709,44 @@ mod tests {
     }
 
     #[test]
+    fn flt_17_flt_18_an_entity_key_carries_only_its_own_rules_not_its_com_hosts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let copy =
+            crate::ubo::fetch_copy(dir.path(), &crate::ubo::tests::Cdn::new("1.78.2"), "1.78.2")
+                .expect("copy");
+        let json = serde_json::to_vec(&crate::ubo::convert(&copy)).expect("json");
+        let rules = "example.com##+js(set-constant, onlyCom, true)\nexample.*##+js(set-constant, everyTld, true)\nexample.*##.entity-ad\nexample.com##.com-only\n";
+        let mut blocker = AdBlocker::from_default_rules(rules);
+        blocker.set_resources(&json).expect("resources");
+        let keys = crate::companion::keys([rules]);
+        let generic = crate::companion::generic([rules]);
+        let code = |url: &str| blocker.host_code(url);
+        let library = |name: &str| blocker.scriptlet_library(name);
+        let files = crate::companion::files(
+            &crate::companion::Input {
+                keys: &keys,
+                code: &code,
+                paused: &BTreeSet::new(),
+                generic: &generic,
+                library: &library,
+            },
+            1,
+        );
+        let js = String::from_utf8_lossy(&files["s/setConstant.js"]).into_owned();
+        assert!(js.contains(r#""example.*":[["everyTld", "true"]]"#), "{js}");
+        assert!(
+            js.contains(r#""example.com":[["everyTld", "true"],["onlyCom", "true"]]"#)
+                || js.contains(r#""example.com":[["onlyCom", "true"],["everyTld", "true"]]"#),
+            "{js}"
+        );
+        let data: serde_json::Value = serde_json::from_slice(&files["data.json"]).expect("data");
+        assert_eq!(
+            data["keys"]["example.*"]["s"],
+            serde_json::json!([".entity-ad"])
+        );
+    }
+
+    #[test]
     fn flt_13_flt_17_a_default_lists_trusted_scriptlet_runs_and_a_user_lists_does_not() {
         let dir = tempfile::tempdir().expect("tempdir");
         let copy =
