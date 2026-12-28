@@ -1,6 +1,6 @@
 # browser-mvp proofs
 
-**HEAD**: 74fb51e
+**HEAD**: 7079a1b
 **Tree**: clean
 **Shell**: C:/Program Files/Git\bin\bash.exe -o pipefail
 **Result**: 89 pass, 0 fail
@@ -104,7 +104,7 @@
 ```
 test unpack::tests::EXT-09 entries_escaping_the_folder_are_refused_and_nothing_is_left ... ok
 
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
 
    Doc-tests browser_core
 
@@ -127,7 +127,7 @@ test BOOK-04 BOOK-05 the bookmarks page lists, deletes and shows its empty messa
 test EXTM-01 EXTM-02 the extensions page lists rows, shows its empty message and sends switch and remove ... ok
 test EXTM-03 EXTP-02 EXTP-03 a switched-off extension stays off after a restart; its popup sizes to content and closes on deactivation ... ok
 test SESS-02 a persistent cookie is sent again after the browser restarts ... ok
-test ADB-01 ADB-02 blocked requests fail as network errors without reaching the server, and the hide stylesheet hides ... ok
+test ADB-01 blocked requests fail as network errors without reaching the server ... ok
 test EXT-08 EXT-11 EXT-12 EXT-14 a verified package loads with its store ID, runs in open tabs, updates in place, and a broken folder is refused ... ok
 test EXT-12 EXT-14 a refused update puts the previous version back in the engine, still disabled ... ok
 
@@ -142,28 +142,39 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` - exit 0
 
 ```
-rusty-browser.exe private bytes: 11.3 MB (budget 30 MB)
+   Compiling crypto-primes v0.7.2
+   Compiling idna_adapter v1.2.2
+   Compiling ecdsa v0.17.1
+   Compiling idna v1.1.0
+   Compiling primeorder v0.14.0
+   Compiling rsa v0.10.0
+   Compiling url v2.5.9
+   Compiling p256 v0.14.0
+   Compiling adblock v0.14.0
+   Compiling crx v0.1.0 (D:\Projects\rusty-browser\crates\crx)
    Compiling browser-core v0.1.0 (D:\Projects\rusty-browser\crates\browser-core)
-   Compiling rusty-browser v0.1.0 (D:\Projects\rusty-browser\crates\rusty-browser)
-    Finished `release` profile [optimized] target(s) in 46.64s
+   Compiling rustls-webpki v0.103.17
+   Compiling ureq v3.6.1
+   Compiling webview2-com v0.39.1
+    Finished `release` profile [optimized] target(s) in 1m 43s
 ```
 
 `bash scripts/cargo.sh test -p rusty-browser --test engine -- --online` - exit 0
 
 ```
-test EXTM-03 EXTP-02 EXTP-03 a switched-off extension stays off after a restart; its popup sizes to content and closes on deactivation ... ok
-test SESS-02 a persistent cookie is sent again after the browser restarts ... ok
-test ADB-01 ADB-02 blocked requests fail as network errors without reaching the server, and the hide stylesheet hides ... ok
-test EXT-08 EXT-11 EXT-12 EXT-14 a verified package loads with its store ID, runs in open tabs, updates in place, and a broken folder is refused ... ok
-test EXT-12 EXT-14 a refused update puts the previous version back in the engine, still disabled ... ok
-    Complete: 12
-    Complete: 68
-    without the blocker 12%, with EasyList + EasyPrivacy 68%
+    uBlock Origin 1.78.2: 205 scriptlets and stand-ins
+    Complete: 85
+    without the blocker 12%, with the default lists 85%
 test ADB-01 ADB-02 ADB-03 superadblocktest.com scores higher with EasyList and EasyPrivacy than without ... ok
     installed uBlock Origin Lite 2026.1223.54; popup popup.html is 273x223
 test EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID ... ok
+    youtube.com without the blocker: /watch?v=dQw4w9WgXcQ fields=[adPlacements playerAds] ad-showing=false | click /watch?v=djV11Xbc914&list=RDdjV11Xbc914&start_radio=1&pp=oAcB | /watch?v=djV11Xbc914&list=RDdjV11Xbc914&start_radio=1 fields=[playerAds adSlots] ad-showing=true
+    testyourbrowser.com: element filtering and ad network request Blocked|Blocked
+    adblockbench.com: Test complete. Score 83 out of 100. Cosmetic results: ["Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked"]
+    youtube.com with the blocker: /watch?v=dQw4w9WgXcQ fields=[adPlacements] ad-showing=false | click /watch?v=yPYZpwSpKmA&list=RDyPYZpwSpKmA&start_radio=1&pp=oAcB | /watch?v=yPYZpwSpKmA&list=RDyPYZpwSpKmA&start_radio=1 fields=[] ad-showing=false
+test FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked, and YouTube plays no ad on a loaded or clicked video ... ok
 
 test result: ok. 0 failed
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.26s
-     Running tests\engine.rs (target\debug\build\rusty-browser/b28eb367a5c331b0\out\engine-b28eb367a5c331b0.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.51s
+     Running tests\engine.rs (target\debug\build\rusty-browser/160ff91acbe71c29\out\engine-160ff91acbe71c29.exe)
 ```
