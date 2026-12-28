@@ -31,5 +31,5 @@ Proof: walk
 ## Handoff
 
 **Settled mid-build:** push each slice commit to GitHub - user (browser-mvp): "Start commiting to github: https://github.com/jaymeklein/rusty-browser"; keep build output small - user: "remember to clear the build files, the folder has more than 6gb alreadt"; mute test audio - user: "please mute yours test videos?"
-**Dispatched:** none
-**Walked:** none
+**Dispatched:** Verifier at 069e529, diff b6ee8cd..069e529, 2026-12-28
+**Walked:** 2026-12-28 at 069e529, release build, C3: six pages of `scripts/compare-with-brave.ps1`, both minimized with warmed profiles, three runs each, process-tree private bytes over the last 10 of 90 s. Built-in blocker (the 0946e7a build) 777.8 / 709.2 / 701.4 MB, CPU 11.7 / 10.0 / 10.5 s loading; AdNauseam enabled 1,008.3 / 966.8 / 968.2 MB, CPU 15.9 / 15.5 / 14.7 s loading. Median +259 MB (+37%) with AdNauseam.
