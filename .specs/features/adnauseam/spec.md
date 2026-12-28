@@ -1,6 +1,6 @@
 # AdNauseam by Default Specification
 
-**Approved**: pending
+**Approved**: 2026-12-28 - user: "Approve the spec"
 
 ## Problem Statement
 
