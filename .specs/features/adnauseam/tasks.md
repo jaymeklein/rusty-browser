@@ -1,6 +1,6 @@
 # AdNauseam by Default Tasks
 
-**Approved**: pending
+**Approved**: 2026-12-28 - user: "Approve the tasks"
 **Slice gate**: `bash scripts/test-ids.sh --workspace`
 **Run core**: `bash scripts/test-ids.sh -p crx -p browser-core`
 **Run app**: `bash scripts/test-ids.sh -p rusty-browser`
@@ -10,7 +10,7 @@ Testing follows STATE.md `## Testing`. Engine scenarios load a local copy of the
 
 ## Slices
 
-- [ ] **S1** Walking skeleton: on a start without AdNauseam, the pinned zip is downloaded, checked, unpacked and added enabled; a failure leaves everything as it was and says so - ADN-01, ADN-02
+- [x] **S1** Walking skeleton: on a start without AdNauseam, the pinned zip is downloaded, checked, unpacked and added enabled; a failure leaves everything as it was and says so - ADN-01, ADN-02
   Where: `browser-core/adnauseam.rs` (pin, `prepare`, `needs_install`, messages); `crx/unpack.rs` `unpack_zip_folder`; `Jobs::install_adnauseam` in `ports.rs`, `fakes.rs`, `rusty-browser/jobs.rs`; first-`Listed` trigger and failure message in `browser.rs`; `net.rs` PRIV-01 guard counts the new call; `tests/engine.rs` real-WebView2 install from a local server
 - [ ] **S2** One blocker at a time: standby after the 5 s handover, the companion out of the profile while standby, back when AdNauseam is off; shield deferred with its tooltip; settings note - ADN-03, ADN-06
   Where: `adblock.rs` `set_standby`; `browser.rs` handover, standby recompute on `Listed` and `Tick`, companion routing while standby, `Removed` for the companion; `Shell::wake_in` and `Shield` in `ports.rs`, `fakes.rs`, `win/mod.rs` (one-shot timer, tooltip rect tool); `ipc.rs` filters reply `adnauseam`; `pages/settings.js`

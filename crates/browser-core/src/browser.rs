@@ -175,6 +175,8 @@ pub enum AppEvent {
 /// The state machine behind one browser window.
 #[derive(Debug, Default)]
 pub struct Browser {
+    /// The AdNauseam release to install; `None` is `adnauseam::PIN` (tests pin a local one).
+    adnauseam_pin: Option<crate::adnauseam::Pin>,
     tabs: TabStrip,
     next_id: u64,
     address_focused: bool,
@@ -252,6 +254,23 @@ const LIST_CHECK_EVERY_MS: i64 = 60 * 60 * 1000;
 impl Browser {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Install another release than `adnauseam::PIN` (tests).
+    pub fn set_adnauseam_pin(&mut self, pin: crate::adnauseam::Pin) {
+        self.adnauseam_pin = Some(pin);
+    }
+
+    fn adnauseam(&self) -> crate::adnauseam::Pin {
+        self.adnauseam_pin.unwrap_or(crate::adnauseam::PIN)
+    }
+
+    /// Install AdNauseam when its pinned release is missing (ADN-01, ADN-07).
+    fn ensure_adnauseam(&mut self, out: &mut Ports<'_>) {
+        let pin = self.adnauseam();
+        if pin.needs_install(self.extensions.dir()) && self.extensions.begin(&pin.extension_id()) {
+            out.jobs.install_pinned(pin);
+        }
     }
 
     pub fn tabs(&self) -> &TabStrip {
@@ -339,6 +358,10 @@ impl Browser {
     }
 
     fn job(&mut self, result: JobResult, out: &mut Ports<'_>) {
+        // AdNauseam's failures name it and say when it is tried again (ADN-02).
+        let pinned = self.adnauseam().id;
+        let adnauseam = matches!(&result,
+            JobResult::Prepared { id, .. } | JobResult::Added { id, .. } if id.as_str() == pinned);
         let next = match result {
             JobResult::Prepared { id, result } => self.extensions.prepared(&id, result),
             JobResult::Added { id, result } if id == crate::companion::id() => {
@@ -361,6 +384,9 @@ impl Browser {
                 }
                 for (id, dir) in self.extensions.listed(list) {
                     out.profile.add(&id, &dir);
+                }
+                if first {
+                    self.ensure_adnauseam(out);
                 }
                 self.send_extensions(out);
                 return;
@@ -431,6 +457,17 @@ impl Browser {
                 out.profile.list();
                 return;
             }
+        };
+        let next = match next {
+            Next::Done(message) if adnauseam && !message.is_empty() => {
+                Next::Done(crate::adnauseam::failed(&message))
+            }
+            Next::Restore { id, dir, message } if adnauseam => Next::Restore {
+                id,
+                dir,
+                message: crate::adnauseam::failed(&message),
+            },
+            other => other,
         };
         match next {
             Next::Add(id, dir) => out.profile.add(&id, &dir),
@@ -2009,6 +2046,82 @@ mod tests {
         assert!(b.history().get("https://down.example/").is_none());
         assert!(b.history().get(INTERNAL_HISTORY).is_none());
         assert!(b.history().is_empty());
+    }
+
+    fn with_extensions(dir: &std::path::Path) -> (Browser, Rig) {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.set_extensions_dir(dir.to_path_buf());
+        b.start(&mut rig.ports());
+        (b, rig)
+    }
+
+    fn listed(b: &mut Browser, rig: &mut Rig) {
+        b.handle(
+            AppEvent::Job(JobResult::Listed(Vec::new())),
+            &mut rig.ports(),
+        );
+    }
+
+    fn adnauseam_folder(dir: &std::path::Path, version: &str) {
+        let folder = dir.join(crate::adnauseam::PIN.id);
+        std::fs::create_dir_all(&folder).expect("folder");
+        let manifest =
+            format!(r#"{{"manifest_version":2,"name":"AdNauseam","version":"{version}"}}"#);
+        std::fs::write(folder.join("manifest.json"), manifest).expect("manifest");
+    }
+
+    #[test]
+    fn adn_01_the_first_listing_without_adnauseam_starts_its_pinned_install_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut b, mut rig) = with_extensions(dir.path());
+        assert!(
+            rig.jobs.pinned.is_empty(),
+            "nothing before the profile is listed"
+        );
+        listed(&mut b, &mut rig);
+        assert_eq!(rig.jobs.pinned, vec![crate::adnauseam::PIN]);
+        listed(&mut b, &mut rig);
+        assert_eq!(rig.jobs.pinned.len(), 1, "later listings start nothing");
+    }
+
+    #[test]
+    fn adn_01_adn_07_the_pinned_version_installed_is_kept_another_is_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        adnauseam_folder(dir.path(), "3.29.6");
+        let (mut b, mut rig) = with_extensions(dir.path());
+        listed(&mut b, &mut rig);
+        assert!(
+            rig.jobs.pinned.is_empty(),
+            "the pinned release is installed"
+        );
+        adnauseam_folder(dir.path(), "3.29.5");
+        let (mut b, mut rig) = with_extensions(dir.path());
+        listed(&mut b, &mut rig);
+        assert_eq!(rig.jobs.pinned, vec![crate::adnauseam::PIN]);
+    }
+
+    #[test]
+    fn adn_02_a_failed_install_says_so_adds_nothing_and_retries_at_the_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut b, mut rig) = with_extensions(dir.path());
+        listed(&mut b, &mut rig);
+        let calls = rig.profile.calls.len();
+        b.handle(
+            AppEvent::Job(JobResult::Prepared {
+                id: crate::adnauseam::PIN.extension_id(),
+                result: Err("Download failed: HTTP 404".into()),
+            }),
+            &mut rig.ports(),
+        );
+        assert_eq!(
+            rig.shell.status,
+            "AdNauseam could not be installed: Download failed: HTTP 404. Trying again at the next start."
+        );
+        assert_eq!(rig.profile.calls.len(), calls, "nothing added");
+        let (mut b, mut rig) = with_extensions(dir.path());
+        listed(&mut b, &mut rig);
+        assert_eq!(rig.jobs.pinned.len(), 1, "tried again");
     }
 
     #[test]

@@ -62,6 +62,48 @@ pub fn unpack_with_limit(
     }
 }
 
+/// Unpack a release zip whose extension sits in its top folder `root` (AdNauseam's GitHub
+/// releases, ADN-01) to `extensions_dir/<id>`. The manifest must carry a `key` whose ID is `id`;
+/// it is not rewritten. The same extraction checks and staging as [`unpack`] apply (ADN-02).
+pub fn unpack_zip_folder(
+    archive: &[u8],
+    root: &str,
+    id: &ExtensionId,
+    extensions_dir: &Path,
+) -> Result<Unpacked, CrxError> {
+    fs::create_dir_all(extensions_dir)?;
+    let staging = extensions_dir.join(format!("{STAGING_PREFIX}{id}-{}", unique()));
+    let result = extract(archive, &staging, MAX_UNPACKED_BYTES)
+        .and_then(|()| keyed_folder(&staging.join(root), id))
+        .and_then(|info| swap_in(&staging.join(root), extensions_dir, id).map(|r| (info, r)));
+    let _ = fs::remove_dir_all(&staging);
+    let (info, (dir, previous)) = result?;
+    Ok(Unpacked {
+        id: id.clone(),
+        dir,
+        info,
+        previous,
+    })
+}
+
+/// The folder's manifest info, when its `key` gives `id`; `_metadata` removed.
+fn keyed_folder(dir: &Path, id: &ExtensionId) -> Result<ManifestInfo, CrxError> {
+    let manifest = manifest::read_json(&dir.join("manifest.json")).ok_or(CrxError::Manifest)?;
+    let key = manifest
+        .get("key")
+        .and_then(Value::as_str)
+        .and_then(|k| base64::engine::general_purpose::STANDARD.decode(k).ok())
+        .ok_or(CrxError::IdMismatch)?;
+    if &ExtensionId::from_public_key(&key) != id {
+        return Err(CrxError::IdMismatch);
+    }
+    let metadata = dir.join("_metadata");
+    if metadata.exists() {
+        fs::remove_dir_all(&metadata)?;
+    }
+    manifest::read(dir)
+}
+
 fn unique() -> String {
     format!(
         "{}-{}",
@@ -230,6 +272,50 @@ mod tests {
     use super::*;
     use crate::testing::{Entry, Package, developer_id};
     use crate::{crx3, testing::Signer};
+
+    #[test]
+    fn adn_01_a_release_zip_folder_unpacks_to_its_id_keeping_its_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip = crate::testing::release_zip("ext.chromium", "3.29.6", true);
+        let id = developer_id();
+        let unpacked = unpack_zip_folder(&zip, "ext.chromium", &id, dir.path()).expect("unpack");
+        assert_eq!(unpacked.dir, dir.path().join(id.as_str()));
+        assert_eq!(unpacked.info.version, "3.29.6");
+        assert_eq!(unpacked.info.popup.as_deref(), Some("menu.html"));
+        assert!(!unpacked.dir.join("_metadata").exists());
+        assert!(unpacked.dir.join("background.html").is_file());
+        assert_eq!(names(dir.path()), vec![id.to_string()], "no staging left");
+        let manifest = manifest::read_json(&unpacked.dir.join("manifest.json")).expect("json");
+        assert!(manifest.get("key").is_some());
+    }
+
+    #[test]
+    fn adn_02_a_release_zip_with_another_or_no_key_or_unsafe_paths_installs_nothing() {
+        let id = developer_id();
+        let other = ExtensionId::parse("abcdefghijklmnopabcdefghijklmnop").expect("id");
+        let keyed = crate::testing::release_zip("ext.chromium", "1.0", true);
+        let unkeyed = crate::testing::release_zip("ext.chromium", "1.0", false);
+        let escaping = Package::new()
+            .entries(vec![Entry::File("../evil.txt".into(), b"x".to_vec())])
+            .archive();
+        for (zip, root, want, error) in [
+            (&keyed, "ext.chromium", &other, CrxError::IdMismatch),
+            (&unkeyed, "ext.chromium", &id, CrxError::IdMismatch),
+            (&keyed, "elsewhere", &id, CrxError::Manifest),
+            (&escaping, "ext.chromium", &id, CrxError::UnsafeArchive),
+            (
+                &b"not a zip".to_vec(),
+                "ext.chromium",
+                &id,
+                CrxError::UnsafeArchive,
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let got = unpack_zip_folder(zip, root, want, dir.path()).expect_err("refused");
+            assert_eq!(got, error);
+            assert!(names(dir.path()).is_empty(), "{:?}", names(dir.path()));
+        }
+    }
 
     fn verified(bytes: &[u8]) -> VerifiedCrx<'_> {
         crx3::verify(crx3::parse(bytes).expect("parse"), &developer_id()).expect("verify")

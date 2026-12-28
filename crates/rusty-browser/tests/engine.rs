@@ -39,7 +39,11 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 22] = [
+        let scenarios: [Scenario; 23] = [
+            (
+                "ADN-01 ADN-02 a pinned MV2 release zip, checksum-checked, loads with its key's ID and opens its popup page",
+                adn_01,
+            ),
             (
                 "MEM-01 tab views share one environment and one browser process",
                 mem_01,
@@ -130,6 +134,10 @@ mod windows_only {
             ),
         ];
         let online: &[Scenario] = &[
+            (
+                "ADN-01 C2 adnauseam: the real pinned release downloads from GitHub, matches its checksum and runs",
+                adn_online,
+            ),
             (
                 "ADB-01 ADB-02 ADB-03 superadblocktest.com scores higher with EasyList and EasyPrivacy than without",
                 adb_online,
@@ -1011,6 +1019,80 @@ mod windows_only {
             pump_once();
         }
         Err("the popup never reported its size".into())
+    }
+
+    /// Install `pin` through `downloader` into a fresh profile, see it listed enabled, and open
+    /// its popup page in a tab until its title is `title` (ADN-01).
+    fn install_pinned(
+        pin: browser_core::adnauseam::Pin,
+        downloader: &dyn browser_core::install::Downloader,
+        title: &str,
+    ) -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        let mut profile = Profile::new(engine.shared_profile(), sink);
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, "about:blank");
+        let unpacked = pin.prepare(downloader, &dir.path().join("Extensions"))?;
+        let id = pin.extension_id();
+        profile.add(&id, &unpacked.dir);
+        match wait_job(&rx, "add", |j| matches!(j, JobResult::Added { .. }))? {
+            JobResult::Added { result: Ok(()), .. } => {}
+            other => return Err(format!("add: {other:?}")),
+        }
+        profile.list();
+        match wait_job(&rx, "list", |j| matches!(j, JobResult::Listed(_)))? {
+            JobResult::Listed(list) if list.iter().any(|e| e.id == id.as_str() && e.enabled) => {}
+            other => return Err(format!("listed: {other:?}")),
+        }
+        let popup = unpacked.info.popup.clone().ok_or("no popup page")?;
+        engine.navigate(view, &format!("chrome-extension://{id}/{popup}"));
+        wait_for(&rx, view, "popup page title", |e| {
+            *e == EngineEvent::TitleChanged(title.into())
+        })?;
+        println!(
+            "    installed {} {}",
+            unpacked.info.name, unpacked.info.version
+        );
+        Ok(())
+    }
+
+    fn adn_01() -> Outcome {
+        use sha2::Digest as _;
+        let zip = crx::testing::release_zip("ext.chromium", "3.29.6", true);
+        let sha: String = sha2::Sha256::digest(&zip)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let pin = browser_core::adnauseam::Pin {
+            id: Box::leak(crx::testing::developer_id().to_string().into_boxed_str()),
+            version: "3.29.6",
+            url: "https://example.test/ext.zip",
+            sha256: Box::leak(sha.into_boxed_str()),
+            root: "ext.chromium",
+        };
+        // ADN-02: a changed byte is refused before anything is unpacked.
+        let mut tampered = zip.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        match pin.prepare(&Offline(tampered), dir.path()) {
+            Err(e) if e.contains("checksum") => {}
+            other => return Err(format!("tampered zip: {other:?}")),
+        }
+        install_pinned(pin, &Offline(zip), "Release Test")
+    }
+
+    fn adn_online() -> Outcome {
+        let downloader = rusty_browser::net::UreqDownloader::default();
+        install_pinned(browser_core::adnauseam::PIN, &downloader, "AdNauseam")
     }
 
     fn extm_01() -> Outcome {

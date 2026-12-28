@@ -122,6 +122,9 @@ pub trait ProfileOps {
 pub trait Jobs {
     /// Download, verify and unpack `id`; completes with `JobResult::Prepared`.
     fn install(&mut self, id: &crx::ExtensionId);
+    /// Download the pinned release, check its checksum and unpack it; completes with
+    /// `JobResult::Prepared` (ADN-01, ADN-02).
+    fn install_pinned(&mut self, pin: crate::adnauseam::Pin);
     /// Refresh `lists` and the engine; completes with `JobResult::FilterEngine`. `fetch` says
     /// which lists are downloaded; `rebuild` rebuilds the engine from the stored text.
     fn filter_lists(

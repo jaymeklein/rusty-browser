@@ -70,6 +70,22 @@ impl Jobs for WorkerJobs {
         }
     }
 
+    fn install_pinned(&mut self, pin: browser_core::adnauseam::Pin) {
+        let sink = self.sink.clone();
+        let downloader = Arc::clone(&self.downloader);
+        let dir = self.extensions_dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("install-{}", pin.id))
+            .spawn(move || {
+                let result = pin.prepare(downloader.as_ref(), &dir).map(Box::new);
+                let id = pin.extension_id();
+                sink.core(AppEvent::Job(JobResult::Prepared { id, result }));
+            });
+        if let Err(e) = spawned {
+            tracing::error!("could not start the install thread: {e}");
+        }
+    }
+
     fn filter_lists(
         &mut self,
         lists: Vec<browser_core::filters::FilterList>,

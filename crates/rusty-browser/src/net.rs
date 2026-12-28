@@ -262,9 +262,16 @@ mod tests {
         let jobs = read("jobs.rs");
         assert_eq!(
             jobs.matches("downloader.as_ref()").count(),
-            1,
-            "installs only; filter lists run in the helper"
+            2,
+            "store installs and the pinned AdNauseam only; filter lists run in the helper"
         );
+        // The pinned install fetches one constant URL (adnauseam spec N3).
+        let pinned = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../browser-core/src/adnauseam.rs"),
+        )
+        .expect("source");
+        assert_eq!(pinned.matches(".get(self.url,").count(), 1);
         // The ad-block helper process makes one downloader, the same one, for the refresh only.
         let helper = read("helper.rs");
         assert_eq!(helper.matches("UreqDownloader::default()").count(), 1);

@@ -4,6 +4,7 @@
 //! be tested without a window or a web engine.
 
 pub mod adblock;
+pub mod adnauseam;
 pub mod bookmarks;
 pub mod browser;
 pub mod companion;

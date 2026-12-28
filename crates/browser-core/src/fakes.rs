@@ -108,6 +108,8 @@ impl ProfileOps for FakeProfile {
 #[derive(Debug, Default)]
 pub struct FakeJobs {
     pub installs: Vec<crx::ExtensionId>,
+    /// Pinned installs started (ADN-01).
+    pub pinned: Vec<crate::adnauseam::Pin>,
     /// Filter-list jobs started, as (fetch, rebuild).
     pub filter_lists: Vec<(crate::adblock::Fetch, bool)>,
     /// The list set of each filter-list job.
@@ -121,6 +123,9 @@ pub struct FakeJobs {
 impl Jobs for FakeJobs {
     fn install(&mut self, id: &crx::ExtensionId) {
         self.installs.push(id.clone());
+    }
+    fn install_pinned(&mut self, pin: crate::adnauseam::Pin) {
+        self.pinned.push(pin);
     }
     fn filter_lists(
         &mut self,

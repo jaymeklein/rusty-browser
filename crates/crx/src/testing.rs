@@ -91,6 +91,42 @@ pub fn developer_id() -> ExtensionId {
     ExtensionId::from_public_key(&Signer::developer().public_key())
 }
 
+/// A release zip as GitHub-hosted extensions ship it: one top folder `root` holding a small MV2
+/// extension at `version`, with the developer test key in its manifest when `key` is set.
+pub fn release_zip(root: &str, version: &str, key: bool) -> Vec<u8> {
+    use base64::Engine as _;
+    let mut manifest = serde_json::json!({
+        "manifest_version": 2,
+        "name": "Release Test",
+        "version": version,
+        "background": { "page": "background.html", "persistent": true },
+        "browser_action": { "default_popup": "menu.html" }
+    });
+    if key {
+        manifest["key"] = base64::engine::general_purpose::STANDARD
+            .encode(Signer::developer().public_key())
+            .into();
+    }
+    Package::new()
+        .entries(vec![
+            Entry::Dir(format!("{root}/")),
+            Entry::File(
+                format!("{root}/manifest.json"),
+                serde_json::to_vec_pretty(&manifest).expect("manifest"),
+            ),
+            Entry::File(
+                format!("{root}/background.html"),
+                b"<!doctype html><title>bg</title>".to_vec(),
+            ),
+            Entry::File(
+                format!("{root}/menu.html"),
+                b"<!doctype html><title>Release Test</title>".to_vec(),
+            ),
+            Entry::File(format!("{root}/_metadata/x.json"), b"[]".to_vec()),
+        ])
+        .archive()
+}
+
 /// An archive entry.
 #[derive(Debug, Clone)]
 pub enum Entry {
