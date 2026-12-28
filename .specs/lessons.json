@@ -3,7 +3,7 @@
   "promote_threshold": 2,
   "window_days": 45,
   "quarantine_threshold": 2,
-  "next_id": 2,
+  "next_id": 4,
   "lessons": [
     {
       "id": "L-001",
@@ -22,6 +22,42 @@
       ],
       "created": "2026-12-27T17:36:55Z",
       "last_seen": "2026-12-27T17:36:55Z"
+    },
+    {
+      "id": "L-002",
+      "key": "weak_test::test a lookup keyed by a representative input with rules for that exact input present so the answer is shown to hold only the rules for the class it stands for",
+      "text": "Test a lookup keyed by a representative input with rules for that exact input present, so the answer is shown to hold only the rules for the class it stands for",
+      "signal": "weak_test",
+      "scope": "adblock",
+      "status": "candidate",
+      "features": [
+        "filter-lists"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "crates/browser-core/src/companion.rs Key::url; verification.md finding 1 (adblock)"
+      ],
+      "created": "2026-12-28T00:33:58Z",
+      "last_seen": "2026-12-28T00:33:58Z"
+    },
+    {
+      "id": "L-003",
+      "key": "gate_fail::measure a memory budget only after startup background work has finished and return freed heap after large transient allocations",
+      "text": "Measure a memory budget only after startup background work has finished, and return freed heap after large transient allocations",
+      "signal": "gate_fail",
+      "scope": "memory",
+      "status": "candidate",
+      "features": [
+        "filter-lists"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "proofs.md C1 at 712a717 and 7ed4d2b; scripts/measure-shell-memory.ps1 (memory)"
+      ],
+      "created": "2026-12-28T00:33:58Z",
+      "last_seen": "2026-12-28T00:33:58Z"
     }
   ]
 }
