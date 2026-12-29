@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 32] = [
+        let scenarios: [Scenario; 33] = [
             (
                 "NOISE-10 NOISE-11 NOISE-12 NOISE-21 the Ad Vault page shows the totals, the queues waiting to be clicked and to revisit, the three maps and the ads, and sends Clear",
                 noise_10,
@@ -47,6 +47,10 @@ mod windows_only {
             (
                 "NOISE-13 NOISE-14 a revisit view is hidden and muted, has no tab, and its hidden ads are still collected",
                 noise_13,
+            ),
+            (
+                "NOISE-23 NOISE-24 the shield widget opens under the shield, asks for its data, shows the counters, domains, noise status and lists, and sends its switches and links",
+                noise_23,
             ),
             (
                 "NOISE-22 the engine reports a page's blocked requests by host, the old page's before the next one starts",
@@ -2429,6 +2433,118 @@ mod windows_only {
             return Err(format!("the server saw {asked:?}"));
         }
         Ok(())
+    }
+
+    fn noise_23() -> Outcome {
+        use rusty_browser::win::popup::{Anchor, button_rect};
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        engine.set_activate_popups(false);
+        let view = ViewId(5);
+        engine.create(view, ViewKind::Widget, &Page::Shield.serve_url());
+        let window = engine.popup_window(view).ok_or("no widget window")?;
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        // SAFETY: a valid out-pointer and our own live window.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut rect) }
+            .map_err(|e| e.to_string())?;
+        let shield = button_rect(Anchor::Shield);
+        expect(
+            format!("{} {}", rect.left, rect.top),
+            &format!("{} {}", shield.left, shield.bottom),
+        )?;
+        // It asks for its data and reports its size, as an internal page.
+        let mut asked = false;
+        let mut sized = false;
+        while !(asked && sized) {
+            let (source, body) = wait_ipc(&rx, view, "the widget's query and size")?;
+            expect(
+                source
+                    .starts_with(browser_core::internal::ORIGIN)
+                    .to_string(),
+                "true",
+            )?;
+            asked |= body == r#"{"cmd":"getShield"}"#;
+            sized |= body.contains("popupSize");
+        }
+        let reply = ipc::Reply::Shield {
+            site: "news.example".into(),
+            paused: false,
+            page: ipc::Counts {
+                blocked: 9,
+                clicked: 1,
+            },
+            today: ipc::Counts {
+                blocked: 40,
+                clicked: 3,
+            },
+            all: ipc::Counts {
+                blocked: 1200,
+                clicked: 77,
+            },
+            top: vec![
+                ipc::TopRow {
+                    host: "ads.example".into(),
+                    count: 3,
+                },
+                ipc::TopRow {
+                    host: "t.example".into(),
+                    count: 2,
+                },
+            ],
+            clicking: true,
+            waiting: 2,
+            next_click_at: Some(1_700_000_090_000),
+            sites_due: 1,
+            lists: vec![
+                ipc::ListRow {
+                    title: "EasyList".into(),
+                    updated_at: 1_700_000_000_000,
+                },
+                ipc::ListRow {
+                    title: "Mine".into(),
+                    updated_at: 0,
+                },
+            ],
+        };
+        engine.eval(view, &ipc::reply_script(&reply));
+        engine.eval(
+            view,
+            "const q = (id) => document.getElementById(id); window.ipc.postMessage([q('site').textContent, ...['page', 'today', 'all'].map(s => q(s + '-blocked').textContent + '/' + q(s + '-clicked').textContent), [...q('top').children].map(li => li.textContent).join(','), q('noise').textContent.replace(/next click [^·]+/, 'next click <time>'), q('pause').checked, q('click').checked, [...q('lists').children].map(li => li.children[0].textContent + (li.children[1].textContent === 'not downloaded yet' ? ' (none)' : '')).join(',')].join('|'))",
+        );
+        let shown = loop {
+            let (_, body) = wait_ipc(&rx, view, "the shown widget")?;
+            if !body.contains("popupSize") {
+                break body;
+            }
+        };
+        expect(
+            shown,
+            "news.example|9/1|40/3|1200/77|ads.example3,t.example2|Clicking on · 2 ads waiting · next click <time>· 1 site due for a revisit|false|true|EasyList,Mine (none)",
+        )?;
+        // The switches and links send their commands.
+        // Its size reports come and go as it redraws; commands are what is checked here.
+        let command = |what: &str| -> Result<String, String> {
+            loop {
+                let (_, body) = wait_ipc(&rx, view, what)?;
+                if !body.contains("popupSize") {
+                    return Ok(body);
+                }
+            }
+        };
+        engine.eval(view, "document.getElementById('pause').click()");
+        expect(command("pause")?, r#"{"cmd":"togglePause"}"#)?;
+        engine.eval(view, "document.getElementById('click').click()");
+        expect(
+            command("click ads")?,
+            r#"{"cmd":"setNoise","key":"click","value":"false"}"#,
+        )?;
+        engine.eval(view, "document.getElementById('open-vault').click()");
+        expect(
+            command("vault link")?,
+            r#"{"cmd":"openFromWidget","page":"vault"}"#,
+        )?;
+        engine.destroy(view);
+        expect(engine.popup_window(view).is_none().to_string(), "true")
     }
 
     fn noise_22() -> Outcome {

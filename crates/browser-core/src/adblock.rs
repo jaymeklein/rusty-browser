@@ -2087,7 +2087,7 @@ mod controller_tests {
                 &mut rig.ports(),
             );
         };
-        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        browser.pause_from_widget(&mut rig.ports());
         assert_eq!(rig.shell.shield, Some(false));
         assert!(!browser.blocker().borrow().should_block(
             "https://ads.example/x.js",
@@ -2116,7 +2116,7 @@ mod controller_tests {
             evals,
             "no hiding while paused"
         );
-        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        browser.pause_from_widget(&mut rig.ports());
         assert_eq!(rig.shell.shield, Some(true));
         assert!(browser.blocker().borrow().should_block(
             "https://ads.example/x.js",
@@ -2134,15 +2134,15 @@ mod controller_tests {
         browser.start_adblock(Some(engine_bytes()), false, &mut rig.ports());
         visit(&mut browser, &mut rig, view, "https://news.example/a");
         let loads = rig.engine.view(view).loads.len();
-        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        browser.pause_from_widget(&mut rig.ports());
         browser.handle(
             AppEvent::Job(JobResult::Companion(Err("disk full".into()))),
             &mut rig.ports(),
         );
         assert_eq!(rig.engine.view(view).loads.len(), loads + 1);
         // Two quick toggles: one reload, after the job that covers both.
-        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
-        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        browser.pause_from_widget(&mut rig.ports());
+        browser.pause_from_widget(&mut rig.ports());
         assert_eq!(
             rig.jobs.companions.len(),
             2,
@@ -2172,6 +2172,7 @@ mod controller_tests {
         let tabs = rig.engine.views.len();
         browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
         assert_eq!(rig.engine.views.len(), tabs);
+        assert_eq!(browser.widget(), None, "no widget opens off the web");
     }
 
     #[test]
@@ -2179,7 +2180,7 @@ mod controller_tests {
         let (mut browser, mut rig, view) = started();
         browser.start_adblock(Some(engine_bytes()), false, &mut rig.ports());
         visit(&mut browser, &mut rig, view, "https://news.example/a");
-        browser.handle(AppEvent::Action(Action::ToggleShield), &mut rig.ports());
+        browser.pause_from_widget(&mut rig.ports());
         let saved = rig.storage.json(crate::browser::StoreId::Settings.file());
         assert_eq!(saved["paused_hosts"], serde_json::json!(["news.example"]));
         // A restart: the settings file is loaded again.

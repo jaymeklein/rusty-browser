@@ -289,7 +289,10 @@ impl Engine for FakeEngine {
     }
     fn set_popup_size(&mut self, view: ViewId, width: u32, height: u32) {
         let v = self.get(view);
-        assert_eq!(v.kind, ViewKind::Popup, "only popups are sized to content");
+        assert!(
+            matches!(v.kind, ViewKind::Popup | ViewKind::Widget),
+            "only popups and the widget are sized to content"
+        );
         v.popup_size = Some((width, height));
     }
 }

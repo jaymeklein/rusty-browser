@@ -246,6 +246,8 @@ pub struct Browser {
     extensions: Extensions,
     /// The open extension popup's view (EXTP-02).
     popup: Option<ViewId>,
+    /// The open shield widget (NOISE-23).
+    widget: Option<ViewId>,
     /// Shared with the engine's synchronous request handler; borrowed only for one call.
     blocker: Rc<RefCell<AdBlocker>>,
     filters: FilterState,
@@ -383,6 +385,28 @@ impl Browser {
     }
 
     /// Use the vault loaded from disk.
+    /// The open shield widget's view (NOISE-23).
+    pub fn widget(&self) -> Option<ViewId> {
+        self.widget
+    }
+
+    /// Pause or resume the active site the way the user does: the shield opens the widget, and
+    /// its "Pause on this site" switch sends the command (ADB-08, NOISE-23).
+    #[cfg(test)]
+    pub(crate) fn pause_from_widget(&mut self, out: &mut Ports<'_>) {
+        self.handle(AppEvent::Action(Action::ToggleShield), out);
+        let view = self.widget.expect("the shield opens the widget");
+        self.handle(
+            AppEvent::Ipc {
+                view,
+                source: Page::Shield.serve_url(),
+                body: r#"{"cmd":"togglePause"}"#.into(),
+            },
+            out,
+        );
+        assert_eq!(self.widget, None, "the switch closes the widget");
+    }
+
     pub fn set_stats(&mut self, stats: crate::stats::Stats) {
         self.stats = stats;
         self.dirty.remove(&StoreId::Stats);
@@ -1100,6 +1124,14 @@ impl Browser {
             }
             return;
         }
+        // The widget sizes itself to its content like a popup, and is an internal page.
+        if Some(view) == self.widget
+            && let Ok(message) = serde_json::from_str::<ipc::PopupMessage>(body)
+        {
+            let (w, h) = message.popup_size.clamped();
+            out.engine.set_popup_size(view, w, h);
+            return;
+        }
         if !ipc::authorize(source) {
             let origin = url::Url::parse(source)
                 .map(|u| u.origin().ascii_serialization())
@@ -1116,7 +1148,36 @@ impl Browser {
                 return;
             }
         };
+        // The widget's own commands close it; they answer nothing (NOISE-23).
+        let from_widget = Some(view) == self.widget;
+        match &command {
+            Command::TogglePause | Command::CloseWidget | Command::OpenFromWidget { .. }
+                if !from_widget =>
+            {
+                return;
+            }
+            Command::TogglePause => {
+                self.close_widget(out);
+                return self.toggle_pause(out);
+            }
+            Command::CloseWidget => return self.close_widget(out),
+            Command::OpenFromWidget { page } => {
+                self.close_widget(out);
+                match page.as_str() {
+                    "vault" => self.open_page(Page::Vault, out),
+                    "settings" => self.open_page(Page::Settings, out),
+                    _ => tracing::warn!("the widget asked for an unknown page"),
+                }
+                return;
+            }
+            _ => {}
+        }
         let reply = match command {
+            Command::TogglePause | Command::CloseWidget | Command::OpenFromWidget { .. } => return,
+            Command::GetShield => {
+                let now = out.clock.unix_ms();
+                self.shield_reply(now, out.clock.local_day(now))
+            }
             Command::QueryHistory { text } => self.history_reply(text),
             Command::ClearHistory => {
                 self.history.clear();
@@ -1593,7 +1654,109 @@ impl Browser {
 
     /// Pause or resume blocking on the active page's host, then reload it (ADB-08, ADB-09,
     /// ADB-10).
+    /// The shield opens the widget, or closes it when open (NOISE-23). It does nothing while
+    /// AdNauseam blocks or on a page off the web, where the shield is disabled (ADN-06, ADB-08).
     fn toggle_shield(&mut self, out: &mut Ports<'_>) {
+        if self.widget.is_some() {
+            return self.close_widget(out);
+        }
+        if self.standby
+            || self
+                .tabs
+                .active()
+                .and_then(|t| adblock::host_of(&t.url))
+                .is_none()
+        {
+            return;
+        }
+        self.close_popup(out);
+        let view = ViewId(self.next_id());
+        self.widget = Some(view);
+        out.engine
+            .create(view, ViewKind::Widget, &Page::Shield.serve_url());
+    }
+
+    fn close_widget(&mut self, out: &mut Ports<'_>) {
+        if let Some(view) = self.widget.take() {
+            out.engine.destroy(view);
+        }
+    }
+
+    /// The widget's counters, domains, noise status and lists (NOISE-23, NOISE-24).
+    fn shield_reply(&self, now: i64, day: i64) -> Reply {
+        use crate::noise::State;
+        let tab = self.tabs.active();
+        let url = tab.map(|t| t.url.as_str()).unwrap_or_default();
+        let site = adblock::host_of(url).unwrap_or_default();
+        let page_clicked = self
+            .vault
+            .ads()
+            .iter()
+            .filter(|a| a.page == url && matches!(a.state, State::Clicked(_)))
+            .count() as u64;
+        let mut top: Vec<ipc::TopRow> = tab
+            .map(|t| {
+                t.blocked
+                    .iter()
+                    .map(|(host, count)| ipc::TopRow {
+                        host: host.clone(),
+                        count: *count,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        top.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.host.cmp(&b.host)));
+        top.truncate(5);
+        let stats = self.stats.on(day);
+        let lists = self
+            .settings
+            .filter_lists()
+            .iter()
+            .filter(|l| l.enabled)
+            .map(|l| {
+                let status = self.filters.rows.iter().find(|r| r.url == l.url);
+                ipc::ListRow {
+                    title: status
+                        .map_or_else(|| crate::filters::title("", &l.url), |r| r.title.clone()),
+                    updated_at: status.map_or(0, |r| r.updated_at),
+                }
+            })
+            .collect();
+        let noise = &self.settings.noise;
+        let sites_due = if noise.revisit {
+            self.due_revisits()
+                .iter()
+                .filter(|d| d.due_at <= now)
+                .count()
+        } else {
+            0
+        };
+        Reply::Shield {
+            paused: self.settings.paused_hosts.contains(&site),
+            site,
+            page: ipc::Counts {
+                blocked: tab.map_or(0, |t| t.blocked.values().map(|n| u64::from(*n)).sum()),
+                clicked: page_clicked,
+            },
+            today: ipc::Counts {
+                blocked: stats.blocked_today,
+                clicked: stats.clicked_today,
+            },
+            all: ipc::Counts {
+                blocked: stats.blocked_all,
+                clicked: stats.clicked_all,
+            },
+            top,
+            clicking: noise.click,
+            waiting: self.vault.waiting().len(),
+            next_click_at: noise.click.then(|| self.click_at.max(now)),
+            sites_due,
+            lists,
+        }
+    }
+
+    /// Pause or resume blocking on the active tab's site (ADB-08, ADB-09), from the widget.
+    fn toggle_pause(&mut self, out: &mut Ports<'_>) {
         if self.standby {
             return;
         }
@@ -1638,6 +1801,13 @@ impl Browser {
         if Some(view) == self.popup {
             if event == EngineEvent::PopupClosed {
                 self.close_popup(out);
+            }
+            return;
+        }
+        // The widget closes on Esc and when it loses activation (NOISE-23).
+        if Some(view) == self.widget {
+            if event == EngineEvent::PopupClosed {
+                self.close_widget(out);
             }
             return;
         }
@@ -3921,9 +4091,9 @@ mod tests {
         blocked(&mut b, &mut rig, v, &[("ads.example", 1)]);
         assert_eq!(rig.shell.shield_count, Some(1));
         // Nothing while the site is paused, nor on a page off the web.
-        act(&mut b, &mut rig, Action::ToggleShield);
+        b.pause_from_widget(&mut rig.ports());
         assert_eq!(rig.shell.shield_count, None);
-        act(&mut b, &mut rig, Action::ToggleShield);
+        b.pause_from_widget(&mut rig.ports());
         assert_eq!(rig.shell.shield_count, Some(1));
         engine(
             &mut b,
@@ -3932,6 +4102,182 @@ mod tests {
             EngineEvent::UrlChanged("rusty://history".into()),
         );
         assert_eq!(rig.shell.shield_count, None);
+    }
+
+    fn from(b: &mut Browser, rig: &mut Rig, view: ViewId, source: &str, body: &str) {
+        b.handle(
+            AppEvent::Ipc {
+                view,
+                source: source.into(),
+                body: body.into(),
+            },
+            &mut rig.ports(),
+        );
+    }
+
+    #[test]
+    fn noise_23_the_shield_opens_a_widget_with_counters_domains_noise_status_and_lists() {
+        let (mut b, mut rig) = started();
+        submit(&mut b, &mut rig, "https://news.example/a");
+        let v = active_view(&b);
+        blocked(
+            &mut b,
+            &mut rig,
+            v,
+            &[
+                ("ads.example", 3),
+                ("t.example", 2),
+                ("a.example", 1),
+                ("b.example", 1),
+                ("c.example", 1),
+                ("d.example", 1),
+            ],
+        );
+        // The shield opens the widget under it; a second click closes it.
+        act(&mut b, &mut rig, Action::ToggleShield);
+        let w = b.widget().expect("the widget opens");
+        assert_eq!(rig.engine.view(w).kind, ViewKind::Widget);
+        assert_eq!(rig.engine.view(w).loads, vec![Page::Shield.serve_url()]);
+        act(&mut b, &mut rig, Action::ToggleShield);
+        assert_eq!(b.widget(), None);
+        assert!(!rig.engine.views.contains_key(&w), "its view is freed");
+        act(&mut b, &mut rig, Action::ToggleShield);
+        let w = b.widget().expect("opens again");
+        let shield = Page::Shield.serve_url();
+        // It sizes itself to its content.
+        from(
+            &mut b,
+            &mut rig,
+            w,
+            &shield,
+            r#"{"popupSize":{"w":340,"h":420}}"#,
+        );
+        assert_eq!(rig.engine.view(w).popup_size, Some((340, 420)));
+        from(&mut b, &mut rig, w, &shield, r#"{"cmd":"getShield"}"#);
+        let r = last_reply(&rig, w);
+        assert_eq!(r["kind"], "shield");
+        assert_eq!(r["site"], "news.example");
+        assert_eq!(r["paused"], false);
+        assert_eq!(r["page"], serde_json::json!({"blocked": 9, "clicked": 0}));
+        assert_eq!(r["today"], serde_json::json!({"blocked": 9, "clicked": 0}));
+        assert_eq!(r["all"], serde_json::json!({"blocked": 9, "clicked": 0}));
+        let top: Vec<String> = r["top"]
+            .as_array()
+            .expect("top")
+            .iter()
+            .map(|t| format!("{} {}", t["host"].as_str().unwrap_or(""), t["count"]))
+            .collect();
+        assert_eq!(
+            top,
+            [
+                "ads.example 3",
+                "t.example 2",
+                "a.example 1",
+                "b.example 1",
+                "c.example 1"
+            ],
+            "the five domains blocked most"
+        );
+        assert_eq!(r["clicking"], true);
+        assert_eq!(r["waiting"], 0);
+        assert_eq!(r["sitesDue"], 0);
+        let enabled = b
+            .settings
+            .filter_lists()
+            .iter()
+            .filter(|l| l.enabled)
+            .count();
+        assert_eq!(r["lists"].as_array().map(Vec::len), Some(enabled));
+        // "Click ads" is the NOISE-17 setting.
+        from(
+            &mut b,
+            &mut rig,
+            w,
+            &shield,
+            r#"{"cmd":"setNoise","key":"click","value":"false"}"#,
+        );
+        assert!(!b.settings.noise.click);
+        // Neither a web page nor an internal page in a tab may use the widget's commands.
+        from(
+            &mut b,
+            &mut rig,
+            v,
+            "https://news.example/a",
+            r#"{"cmd":"togglePause"}"#,
+        );
+        from(
+            &mut b,
+            &mut rig,
+            v,
+            &Page::Settings.serve_url(),
+            r#"{"cmd":"togglePause"}"#,
+        );
+        assert!(b.settings.paused_hosts.is_empty());
+        assert_eq!(b.widget(), Some(w));
+        // Esc closes it.
+        engine(&mut b, &mut rig, w, EngineEvent::PopupClosed);
+        assert_eq!(b.widget(), None);
+        // "Pause on this site" pauses and closes; reopened, the widget says so.
+        b.pause_from_widget(&mut rig.ports());
+        assert!(b.settings.paused_hosts.contains("news.example"));
+        act(&mut b, &mut rig, Action::ToggleShield);
+        let w = b.widget().expect("opens on a paused site too");
+        from(&mut b, &mut rig, w, &shield, r#"{"cmd":"getShield"}"#);
+        assert_eq!(last_reply(&rig, w)["paused"], true);
+        // A link opens its page in a tab and closes the widget.
+        let tabs = rig.shell.tabs.len();
+        from(
+            &mut b,
+            &mut rig,
+            w,
+            &shield,
+            r#"{"cmd":"openFromWidget","page":"vault"}"#,
+        );
+        assert_eq!(b.widget(), None);
+        assert_eq!(rig.shell.tabs.len(), tabs + 1);
+        assert_eq!(
+            internal::page_of(&b.tabs.active().expect("tab").url),
+            Some(Page::Vault)
+        );
+    }
+
+    #[test]
+    fn noise_24_the_widget_counts_this_page_s_clicked_ads() {
+        let (mut b, mut rig) = started();
+        submit(&mut b, &mut rig, "https://news.example/a");
+        let ad = |link: &str| crate::noise::Found {
+            link: link.into(),
+            text: None,
+            image: None,
+        };
+        b.handle(
+            AppEvent::Job(JobResult::AdsFound {
+                page: "https://news.example/a".into(),
+                ads: vec![ad("https://ads.example/1"), ad("https://ads.example/2")],
+            }),
+            &mut rig.ports(),
+        );
+        let ids: Vec<u64> = b.vault().ads().iter().map(|a| a.id).collect();
+        b.handle(
+            AppEvent::Job(JobResult::Clicked {
+                id: ids[0],
+                result: Ok(()),
+            }),
+            &mut rig.ports(),
+        );
+        act(&mut b, &mut rig, Action::ToggleShield);
+        let w = b.widget().expect("widget");
+        from(
+            &mut b,
+            &mut rig,
+            w,
+            &Page::Shield.serve_url(),
+            r#"{"cmd":"getShield"}"#,
+        );
+        let r = last_reply(&rig, w);
+        assert_eq!(r["page"]["clicked"], 1);
+        assert_eq!(r["today"]["clicked"], 1);
+        assert_eq!(r["waiting"], 1);
     }
 
     #[test]

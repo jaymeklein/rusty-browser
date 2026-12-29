@@ -52,6 +52,37 @@ pub enum Command {
     SetExtensionEnabled { id: String, enabled: bool },
     /// Remove an extension; the browser asks the user to confirm (EXTM-04).
     RemoveExtension { id: String },
+    /// What the shield widget shows (NOISE-23, NOISE-24).
+    GetShield,
+    /// Pause or resume blocking on the widget's site, then close the widget (ADB-08).
+    TogglePause,
+    /// Close the widget: Esc in it (NOISE-23).
+    CloseWidget,
+    /// Open "vault" or "settings" from the widget, which then closes (NOISE-23).
+    OpenFromWidget { page: String },
+}
+
+/// Requests blocked and ads clicked over one span (NOISE-24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    pub blocked: u64,
+    pub clicked: u64,
+}
+
+/// One blocked domain of the widget's page (NOISE-23).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TopRow {
+    pub host: String,
+    pub count: u32,
+}
+
+/// One enabled filter list, as the widget lists it (NOISE-23).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListRow {
+    pub title: String,
+    /// Unix milliseconds; 0 when the list has not been downloaded yet.
+    pub updated_at: i64,
 }
 
 /// One ad as the Ad Vault lists it (NOISE-10).
@@ -175,6 +206,21 @@ pub enum Reply {
         revisits_on: bool,
     },
     /// The "Ad noise" section of the settings page (NOISE-17).
+    /// The shield widget (NOISE-23, NOISE-24).
+    #[serde(rename_all = "camelCase")]
+    Shield {
+        site: String,
+        paused: bool,
+        page: Counts,
+        today: Counts,
+        all: Counts,
+        top: Vec<TopRow>,
+        clicking: bool,
+        waiting: usize,
+        next_click_at: Option<i64>,
+        sites_due: usize,
+        lists: Vec<ListRow>,
+    },
     Noise {
         settings: crate::noise::NoiseSettings,
         /// Why the last change was refused; the shown values are the kept ones.

@@ -16,6 +16,8 @@ pub enum Page {
     Extensions,
     /// The Ad Vault (NOISE-10).
     Vault,
+    /// The shield widget (NOISE-23). Opened only by the shield, never in a tab or the menu.
+    Shield,
 }
 
 impl Page {
@@ -34,6 +36,7 @@ impl Page {
             Page::Settings => "settings",
             Page::Extensions => "extensions",
             Page::Vault => "vault",
+            Page::Shield => "shield",
         }
     }
 

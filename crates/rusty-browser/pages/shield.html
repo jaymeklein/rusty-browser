@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shield</title>
+<link rel="stylesheet" href="rusty.css">
+<script src="rusty.js" defer></script>
+<script src="shield.js" defer></script>
+</head>
+<body class="widget">
+<h1 id="site"></h1>
+<table class="counts">
+  <thead><tr><th></th><th>Blocked</th><th>Clicked</th></tr></thead>
+  <tbody>
+    <tr><th>This page</th><td id="page-blocked"></td><td id="page-clicked"></td></tr>
+    <tr><th>Today</th><td id="today-blocked"></td><td id="today-clicked"></td></tr>
+    <tr><th>All time</th><td id="all-blocked"></td><td id="all-clicked"></td></tr>
+  </tbody>
+</table>
+<h2>Blocked most&nbsp;on this page</h2>
+<p id="top-none" class="hint" hidden>Nothing blocked&nbsp;on this page</p>
+<ul id="top" class="rows"></ul>
+<h2>Ad noise</h2>
+<p id="noise" class="hint"></p>
+<div class="switches">
+  <label><input id="pause" type="checkbox"> Pause&nbsp;on this site</label>
+  <label><input id="click" type="checkbox"> Click ads</label>
+</div>
+<p class="links"><a id="open-vault" href="#">Ad Vault</a> · <a id="open-settings" href="#">Settings</a></p>
+<h2>Filter lists</h2>
+<ul id="lists" class="rows"></ul>
+</body>
+</html>

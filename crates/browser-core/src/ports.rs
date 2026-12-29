@@ -13,6 +13,8 @@ pub enum ViewKind {
     Popup,
     /// A page reopened for ad noise: never shown, no tab, muted (NOISE-13).
     Revisit,
+    /// The shield widget: an internal page in a borderless window under the shield (NOISE-23).
+    Widget,
 }
 
 /// One entry of a native menu.

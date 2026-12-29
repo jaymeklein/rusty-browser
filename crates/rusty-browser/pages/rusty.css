@@ -23,3 +23,12 @@ ul.rows li.off .name { color: GrayText; }
 form.add { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
 form.add input { font: inherit; padding: 4px 8px; flex: 0 1 32em; }
 pre.map { font: 12px/1.3 Consolas, "Cascadia Mono", monospace; overflow-x: auto; margin: 8px 0 16px; }
+body.widget { max-width: none; padding: 12px 16px; }
+body.widget h1 { font-size: 16px; margin: 0 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+body.widget h2 { font-size: 13px; margin: 12px 0 2px; }
+table.counts { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+table.counts th, table.counts td { text-align: left; padding: 2px 8px 2px 0; }
+table.counts td { text-align: right; }
+.switches { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.links { margin: 8px 0; }
+ul.rows .count { font-variant-numeric: tabular-nums; }

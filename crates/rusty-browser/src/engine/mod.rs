@@ -334,8 +334,13 @@ impl WebEngine {
 
     /// An extension popup: its own borderless window, a page that reports its content size,
     /// and Esc to close (EXTP-02, EXTP-03).
-    fn build_popup(&mut self, view: ViewId, url: &str) -> anyhow::Result<()> {
-        let window = win::popup::create(view, self.activate_popups)?;
+    fn build_popup(
+        &mut self,
+        view: ViewId,
+        url: &str,
+        anchor: win::popup::Anchor,
+    ) -> anyhow::Result<()> {
+        let window = win::popup::create(view, self.activate_popups, anchor)?;
         let (w, h) = win::popup::place(
             window,
             win::popup::INITIAL_SIZE.0,
@@ -352,7 +357,13 @@ impl WebEngine {
             }))
             .with_initialization_script(POPUP_SIZE_SCRIPT)
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            // The controller accepts only the size message from a popup (design N1).
+            // The widget is an internal page (NOISE-23, SEC-02).
+            .with_custom_protocol(pages::PROTOCOL.into(), |_id, request| {
+                internal_response(&request.uri().to_string())
+            })
+            .with_https_scheme(true)
+            // The controller accepts only the size message from an extension popup (design N1),
+            // and the widget's commands from the widget.
             .with_ipc_handler(move |request| {
                 let source = request.uri().to_string();
                 let body = request.into_body();
@@ -731,8 +742,13 @@ impl Engine for WebEngine {
                 Err(e) => tracing::error!("creating a web view failed: {e}"),
             },
             ViewKind::Popup => {
-                if let Err(e) = self.build_popup(view, url) {
+                if let Err(e) = self.build_popup(view, url, win::popup::Anchor::Extensions) {
                     tracing::error!("opening an extension popup failed: {e}");
+                }
+            }
+            ViewKind::Widget => {
+                if let Err(e) = self.build_popup(view, url, win::popup::Anchor::Shield) {
+                    tracing::error!("opening the shield widget failed: {e}");
                 }
             }
         }

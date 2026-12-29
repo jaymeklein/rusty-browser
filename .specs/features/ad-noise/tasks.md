@@ -28,7 +28,7 @@ Testing follows STATE.md `## Testing`. Rules are tested in browser-core with fak
   Where: `rusty-browser/proxy.rs` (CONNECT and absolute-form, `PublicOnly` resolve, connect to the checked address, limits); `engine/mod.rs` second `WebContext` on `Profile-revisit` with proxy arguments and the companion, cookie copy, no blocker in revisit views, worker requests always blocked in tabs, N5 handlers; `tests/engine.rs` a revisit page whose ad a tab blocks is collected, while a local target server sees nothing from a revisit (fetch, image, iframe, WebSocket, redirect) and a tab still reaches it
 - [x] **S9** The shield's count and the counters: per-tab blocked count reset on each navigation, today and all-time counts kept in `stats.json` - NOISE-22, NOISE-24
   Where: `ports.rs` `EngineEvent::Blocked`, `Shell::set_shield_count`, `Clock::local_day`; `browser.rs` per-tab counts, `Stats` store; `engine/mod.rs` coalesced deltas flushed before `LoadStarted`; `win/mod.rs` shield text
-- [ ] **S10** The shield widget: counters, top blocked domains, noise status, switches, links, lists; replaces the one-click pause - NOISE-23
+- [x] **S10** The shield widget: counters, top blocked domains, noise status, switches, links, lists; replaces the one-click pause - NOISE-23
   Where: `ports.rs` `ViewKind::Widget`; `internal.rs` `Page::Shield`; `ipc.rs` `GetShield`, `TogglePause`, `CloseWidget`; `browser.rs` `ToggleShield` opens and closes the widget; `engine/mod.rs` widget build; `win/popup.rs` anchor; `pages/shield.*`
 
 ## Checks
