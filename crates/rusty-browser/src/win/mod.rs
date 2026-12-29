@@ -486,16 +486,17 @@ fn layout(c: Controls) {
             let _ = MoveWindow(hwnd, x, row_y, button, row_h, true);
         }
         let address_x = margin + 3 * (button + margin);
-        let address_w = (width - address_x - 5 * margin - 4 * button).max(0);
+        let address_w = (width - address_x - 5 * margin - 5 * button).max(0);
         let _ = MoveWindow(c.address, address_x, row_y, address_w, row_h, true);
         let star_x = address_x + address_w + margin;
         let _ = MoveWindow(c.star, star_x, row_y, button, row_h, true);
         let shield_x = star_x + button + margin;
-        let _ = MoveWindow(c.shield, shield_x, row_y, button, row_h, true);
+        let shield_w = 2 * button;
+        let _ = MoveWindow(c.shield, shield_x, row_y, shield_w, row_h, true);
         let rect = RECT {
             left: shield_x,
             top: row_y,
-            right: shield_x + button,
+            right: shield_x + shield_w,
             bottom: row_y + row_h,
         };
         let tool = shield_tool(c.main, rect, PWSTR::null());
@@ -505,7 +506,7 @@ fn layout(c: Controls) {
             None,
             Some(LPARAM(&raw const tool as isize)),
         );
-        let extensions_x = shield_x + button + margin;
+        let extensions_x = shield_x + shield_w + margin;
         let _ = MoveWindow(c.extensions, extensions_x, row_y, button, row_h, true);
         let pages_x = extensions_x + button + margin;
         let _ = MoveWindow(c.pages, pages_x, row_y, button, row_h, true);
@@ -788,11 +789,29 @@ fn strip_label(tab: &TabView) -> String {
 #[derive(Debug)]
 pub struct Win32Shell {
     controls: Controls,
+    /// The shield's glyph and count, which share its label (NOISE-22).
+    shield_glyph: &'static str,
+    shield_count: Option<u32>,
 }
 
 impl Win32Shell {
     pub fn new(controls: Controls) -> Self {
-        Self { controls }
+        Self {
+            controls,
+            shield_glyph: SHIELD_ON,
+            shield_count: None,
+        }
+    }
+
+    fn label_shield(&self) {
+        let text = match self.shield_count {
+            Some(n) => format!("{} {}", self.shield_glyph, browser_core::stats::badge(n)),
+            None => self.shield_glyph.to_owned(),
+        };
+        // SAFETY: relabelling our own button; the HSTRING outlives the call.
+        unsafe {
+            let _ = SetWindowTextW(self.controls.shield, &HSTRING::from(text));
+        }
     }
 }
 
@@ -898,15 +917,22 @@ impl Shell for Win32Shell {
     }
 
     fn set_shield(&mut self, blocking: Option<bool>) {
-        let glyph = if blocking == Some(false) {
+        self.shield_glyph = if blocking == Some(false) {
             SHIELD_OFF
         } else {
             SHIELD_ON
         };
-        // SAFETY: relabelling and enabling our own button; the HSTRING outlives the call.
+        self.label_shield();
+        // SAFETY: enabling our own button.
         unsafe {
-            let _ = SetWindowTextW(self.controls.shield, &HSTRING::from(glyph));
             let _ = EnableWindow(self.controls.shield, blocking.is_some());
+        }
+    }
+
+    fn set_shield_count(&mut self, count: Option<u32>) {
+        if self.shield_count != count {
+            self.shield_count = count;
+            self.label_shield();
         }
     }
 

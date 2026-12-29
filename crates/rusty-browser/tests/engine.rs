@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 31] = [
+        let scenarios: [Scenario; 32] = [
             (
                 "NOISE-10 NOISE-11 NOISE-12 NOISE-21 the Ad Vault page shows the totals, the queues waiting to be clicked and to revisit, the three maps and the ads, and sends Clear",
                 noise_10,
@@ -47,6 +47,10 @@ mod windows_only {
             (
                 "NOISE-13 NOISE-14 a revisit view is hidden and muted, has no tab, and its hidden ads are still collected",
                 noise_13,
+            ),
+            (
+                "NOISE-22 the engine reports a page's blocked requests by host, the old page's before the next one starts",
+                noise_22,
             ),
             (
                 "NOISE-15 NOISE-19 NOISE-20 a revisit loads the ads a tab blocks, with the user's cookies in and out, and reaches no local address by fetch, image, frame, WebSocket, redirect or a name that resolves local, while a tab still does",
@@ -2425,6 +2429,45 @@ mod windows_only {
             return Err(format!("the server saw {asked:?}"));
         }
         Ok(())
+    }
+
+    fn noise_22() -> Outcome {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let blocker = browser_core::adblock::AdBlocker::from_rules("/ads/\n");
+        engine.set_blocker(Rc::new(RefCell::new(blocker)));
+        let page = r#"<!doctype html><title>ads</title><script src="/ads/a.js"></script><img src="/ads/b.png"><img src="/ads/c.png"><script src="/app.js"></script>"#;
+        let (base, _hits) = serve_counting(page)?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &format!("{base}/"));
+        // Sum every report until the next navigation starts; then nothing more may come.
+        let mut total = 0u32;
+        let mut hosts = std::collections::BTreeSet::new();
+        wait_for(&rx, view, "load", |e| {
+            matches!(e, EngineEvent::LoadFinished { ok: true })
+        })?;
+        engine.navigate(view, &format!("{base}/next"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() > deadline {
+                return Err("the next navigation never started".into());
+            }
+            let event = wait_for(&rx, view, "a block report or the next load", |e| {
+                matches!(e, EngineEvent::Blocked { .. } | EngineEvent::LoadStarted)
+            })?;
+            match event {
+                EngineEvent::Blocked { counts } => {
+                    for (host, n) in counts {
+                        hosts.insert(host);
+                        total += n;
+                    }
+                }
+                _ => break,
+            }
+        }
+        expect(format!("{total} {hosts:?}"), "3 {\"localhost\"}")
     }
 
     /// Load superadblocktest.com and return its final percentage text.

@@ -70,6 +70,8 @@ pub trait Shell {
     fn set_shield(&mut self, blocking: Option<bool>);
     /// Show `tip` when the pointer rests on the shield, or nothing (ADN-06).
     fn set_shield_tip(&mut self, tip: Option<&str>);
+    /// Show `count` requests blocked on the active page on the shield, or no count (NOISE-22).
+    fn set_shield_count(&mut self, count: Option<u32>);
     /// Deliver one `AppEvent::Tick` after `ms` milliseconds, besides the regular ticks (ADN-03).
     fn wake_in(&mut self, ms: u32);
     /// Milliseconds since the last keyboard or mouse input in Rusty; while Rusty is not the
@@ -114,6 +116,8 @@ pub trait Clock {
     fn unix_ms(&self) -> i64;
     /// A random number in `[0, 1)`: which ads are clicked (NOISE-06).
     fn roll(&self) -> f64;
+    /// Days since 1970-01-01 in local time, for the "Today" counters (NOISE-24).
+    fn local_day(&self, unix_ms: i64) -> i64;
 }
 
 /// The engine profile's extensions. Each call completes later with an

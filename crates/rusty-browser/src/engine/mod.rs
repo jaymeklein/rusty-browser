@@ -32,6 +32,7 @@ use wry::{
     NewWindowResponse, Rect, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
+mod blocked;
 pub mod profile;
 pub mod revisit;
 
@@ -461,6 +462,7 @@ impl WebEngine {
         let blocker = Rc::clone(&self.blocker);
         let navigating = Rc::clone(&self.navigating);
         let environment = self.environment.clone();
+        let sink = self.sink.clone();
         let mut token = 0i64;
         // SAFETY: the handler is a COM object the web view keeps alive and calls on this UI
         // thread; every out-pointer is valid for its call.
@@ -504,6 +506,9 @@ impl WebEngine {
                     let verdict = blocker.try_borrow().map_or(adblock::Verdict::Allow, |b| {
                         b.check(&url, from, adblock::request_type(context.0, top))
                     });
+                    if verdict != adblock::Verdict::Allow {
+                        blocked::note(&sink, view, &url);
+                    }
                     match verdict {
                         adblock::Verdict::Allow => {}
                         adblock::Verdict::Block => {
@@ -553,6 +558,8 @@ impl WebEngine {
                         args.Uri(&mut uri)?;
                         navigating.borrow_mut().insert(view, take_pwstr(uri));
                     }
+                    // Blocks of the old page are counted before the new one starts (R2).
+                    blocked::flush(view);
                     e(EngineEvent::LoadStarted);
                     Ok(())
                 })),

@@ -39,6 +39,8 @@ pub struct Tab {
     pub playing_audio: bool,
     /// The user chose "Keep this tab awake" (MEM-10).
     pub keep_awake: bool,
+    /// Requests blocked on the page since it started loading, by host (NOISE-22, NOISE-23).
+    pub blocked: std::collections::BTreeMap<String, u32>,
 }
 
 impl Tab {
@@ -55,6 +57,7 @@ impl Tab {
             hidden_since: None,
             playing_audio: false,
             keep_awake: false,
+            blocked: std::collections::BTreeMap::new(),
         }
     }
 }

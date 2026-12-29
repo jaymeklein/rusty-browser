@@ -20,6 +20,7 @@ pub mod noise;
 pub mod omnibox;
 pub mod ports;
 pub mod settings;
+pub mod stats;
 pub mod store;
 pub mod tabs;
 pub mod ubo;

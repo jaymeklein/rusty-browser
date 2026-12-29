@@ -29,14 +29,16 @@ pub enum StoreId {
     Bookmarks,
     Settings,
     Vault,
+    Stats,
 }
 
 impl StoreId {
-    pub const ALL: [StoreId; 4] = [
+    pub const ALL: [StoreId; 5] = [
         StoreId::History,
         StoreId::Bookmarks,
         StoreId::Settings,
         StoreId::Vault,
+        StoreId::Stats,
     ];
 
     pub fn file(self) -> &'static str {
@@ -45,6 +47,7 @@ impl StoreId {
             StoreId::Bookmarks => "bookmarks.json",
             StoreId::Settings => "settings.json",
             StoreId::Vault => "vault.json",
+            StoreId::Stats => "stats.json",
         }
     }
 
@@ -55,6 +58,7 @@ impl StoreId {
             StoreId::Bookmarks => "Bookmarks",
             StoreId::Settings => "Settings",
             StoreId::Vault => "Ad Vault",
+            StoreId::Stats => "Counters",
         }
     }
 }
@@ -173,6 +177,10 @@ pub enum EngineEvent {
     AudioChanged(bool),
     /// The popup lost focus or the user pressed Esc in it (EXTP-03).
     PopupClosed,
+    /// Requests the ad blocker stopped on the page, by host, since the last report (NOISE-22).
+    Blocked {
+        counts: Vec<(String, u32)>,
+    },
 }
 
 /// One input to the controller.
@@ -213,6 +221,8 @@ pub struct Browser {
     history: History,
     /// Ads collected from hidden elements (NOISE-01).
     vault: crate::noise::Vault,
+    /// Requests blocked and ads clicked, today and since install (NOISE-24).
+    stats: crate::stats::Stats,
     /// `noise.json` for each companion generation: the shell's port and secret (NOISE-04).
     noise_channel: Option<String>,
     /// AdNauseam was found and its removal asked for (NOISE-16).
@@ -373,6 +383,15 @@ impl Browser {
     }
 
     /// Use the vault loaded from disk.
+    pub fn set_stats(&mut self, stats: crate::stats::Stats) {
+        self.stats = stats;
+        self.dirty.remove(&StoreId::Stats);
+    }
+
+    pub fn stats(&self) -> &crate::stats::Stats {
+        &self.stats
+    }
+
     pub fn set_vault(&mut self, vault: crate::noise::Vault) {
         self.vault = vault;
         self.dirty.remove(&StoreId::Vault);
@@ -600,7 +619,12 @@ impl Browser {
                 if self.clicking == Some(id) {
                     self.clicking = None;
                 }
-                self.vault.clicked(id, result, out.clock.unix_ms());
+                let now = out.clock.unix_ms();
+                if result.is_ok() {
+                    self.stats.clicked(out.clock.local_day(now));
+                    self.dirty.insert(StoreId::Stats);
+                }
+                self.vault.clicked(id, result, now);
                 self.dirty.insert(StoreId::Vault);
                 self.click_next(out);
                 return;
@@ -1417,6 +1441,7 @@ impl Browser {
                 StoreId::Bookmarks => serde_json::to_vec(&self.bookmarks.to_file()),
                 StoreId::Settings => serde_json::to_vec(&self.settings),
                 StoreId::Vault => serde_json::to_vec(&self.vault),
+                StoreId::Stats => serde_json::to_vec(&self.stats),
             };
             let bytes = match encoded {
                 Ok(bytes) => bytes,
@@ -1464,6 +1489,7 @@ impl Browser {
             .is_some_and(|t| self.bookmarks.contains(&t.url));
         out.shell.set_star(bookmarked);
         // The shield follows the active page too (ADB-08, ADB-09).
+        self.show_shield_count(out);
         if self.standby {
             out.shell.set_shield(None);
             out.shell.set_shield_tip(Some(crate::adnauseam::SHIELD_TIP));
@@ -1473,6 +1499,18 @@ impl Browser {
         let host = self.tabs.active().and_then(|t| adblock::host_of(&t.url));
         out.shell
             .set_shield(host.map(|h| !self.settings.paused_hosts.contains(&h)));
+    }
+
+    /// The active page's blocked count on the shield: none on a page that is not http(s), on
+    /// a paused site, or while AdNauseam blocks (NOISE-22).
+    fn show_shield_count(&self, out: &mut Ports<'_>) {
+        let count = self.tabs.active().and_then(|t| {
+            let host = adblock::host_of(&t.url)?;
+            let web = t.url.starts_with("http://") || t.url.starts_with("https://");
+            (web && !self.standby && !self.settings.paused_hosts.contains(&host))
+                .then(|| t.blocked.values().sum())
+        });
+        out.shell.set_shield_count(count);
     }
 
     /// The ad blocker the engine's request handler consults (ADB-01).
@@ -1610,6 +1648,21 @@ impl Browser {
         match event {
             // Only popups close themselves.
             EngineEvent::PopupClosed => return,
+            EngineEvent::Blocked { counts } => {
+                let day = out.clock.local_day(out.clock.unix_ms());
+                let total: u64 = counts.iter().map(|(_, n)| u64::from(*n)).sum();
+                if let Some(tab) = self.tabs.by_view_mut(view) {
+                    for (host, n) in counts {
+                        *tab.blocked.entry(host).or_insert(0) += n;
+                    }
+                }
+                self.stats.blocked(day, total);
+                self.dirty.insert(StoreId::Stats);
+                if is_active {
+                    self.show_shield_count(out);
+                }
+                return;
+            }
             EngineEvent::NewWindowRequested(url) => {
                 self.open_tab(Some(index), &url, out);
                 return;
@@ -1645,12 +1698,19 @@ impl Browser {
                 let at = out.clock.unix_ms();
                 if let Some(tab) = self.tabs.by_view_mut(view) {
                     tab.loading = matches!(event, EngineEvent::LoadStarted);
+                    // Each navigation counts from zero (NOISE-22).
+                    if event == EngineEvent::LoadStarted {
+                        tab.blocked.clear();
+                    }
                     // HIST-01, HIST-02; failed loads and non-web pages are skipped (HIST-07).
                     if event == (EngineEvent::LoadFinished { ok: true })
                         && self.history.record(&tab.url, &tab.title, at)
                     {
                         self.dirty.insert(StoreId::History);
                     }
+                }
+                if is_active && event == EngineEvent::LoadStarted {
+                    self.show_shield_count(out);
                 }
             }
             EngineEvent::AudioChanged(playing) => {
@@ -3833,6 +3893,98 @@ mod tests {
                 serde_json::json!({"news.example": 7})
             )
         );
+    }
+
+    fn blocked(b: &mut Browser, rig: &mut Rig, view: ViewId, counts: &[(&str, u32)]) {
+        let counts = counts.iter().map(|(h, n)| ((*h).to_owned(), *n)).collect();
+        engine(b, rig, view, EngineEvent::Blocked { counts });
+    }
+
+    #[test]
+    fn noise_22_the_shield_counts_requests_blocked_on_the_page_from_each_navigation() {
+        let (mut b, mut rig) = started();
+        submit(&mut b, &mut rig, "https://news.example/");
+        let v = active_view(&b);
+        blocked(&mut b, &mut rig, v, &[("ads.example", 2), ("t.example", 1)]);
+        assert_eq!(rig.shell.shield_count, Some(3));
+        blocked(&mut b, &mut rig, v, &[("ads.example", 1)]);
+        assert_eq!(rig.shell.shield_count, Some(4));
+        // Another tab shows its own count; the first one's comes back with it.
+        act(&mut b, &mut rig, Action::NewTab);
+        submit(&mut b, &mut rig, "https://shop.example/");
+        assert_eq!(rig.shell.shield_count, Some(0));
+        act(&mut b, &mut rig, Action::SelectAt(0));
+        assert_eq!(rig.shell.shield_count, Some(4));
+        // A navigation counts from zero.
+        engine(&mut b, &mut rig, v, EngineEvent::LoadStarted);
+        assert_eq!(rig.shell.shield_count, Some(0));
+        blocked(&mut b, &mut rig, v, &[("ads.example", 1)]);
+        assert_eq!(rig.shell.shield_count, Some(1));
+        // Nothing while the site is paused, nor on a page off the web.
+        act(&mut b, &mut rig, Action::ToggleShield);
+        assert_eq!(rig.shell.shield_count, None);
+        act(&mut b, &mut rig, Action::ToggleShield);
+        assert_eq!(rig.shell.shield_count, Some(1));
+        engine(
+            &mut b,
+            &mut rig,
+            v,
+            EngineEvent::UrlChanged("rusty://history".into()),
+        );
+        assert_eq!(rig.shell.shield_count, None);
+    }
+
+    #[test]
+    fn noise_24_blocked_and_clicked_count_today_and_all_time_and_are_kept() {
+        let (mut b, mut rig) = started();
+        submit(&mut b, &mut rig, "https://news.example/");
+        let v = active_view(&b);
+        blocked(&mut b, &mut rig, v, &[("ads.example", 5)]);
+        let click = |b: &mut Browser, rig: &mut Rig, result| {
+            b.handle(
+                AppEvent::Job(JobResult::Clicked { id: 9, result }),
+                &mut rig.ports(),
+            );
+        };
+        click(&mut b, &mut rig, Ok(()));
+        click(
+            &mut b,
+            &mut rig,
+            Err(crate::noise::ClickError::Failed("HTTP 500".into())),
+        );
+        let s = b.stats().clone();
+        assert_eq!(
+            (
+                s.blocked_today,
+                s.clicked_today,
+                s.blocked_all,
+                s.clicked_all
+            ),
+            (5, 1, 5, 1),
+            "a failed click is not counted"
+        );
+        // The next local day starts "Today" at zero; "All time" goes on.
+        rig.clock.advance(Duration::from_secs(24 * 3600));
+        blocked(&mut b, &mut rig, v, &[("ads.example", 2)]);
+        let s = b.stats().clone();
+        assert_eq!(
+            (
+                s.blocked_today,
+                s.clicked_today,
+                s.blocked_all,
+                s.clicked_all
+            ),
+            (2, 0, 7, 1)
+        );
+        // Kept across restarts.
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        let saved: crate::stats::Stats =
+            serde_json::from_slice(rig.storage.files.get("stats.json").expect("saved"))
+                .expect("stats json");
+        assert_eq!(&saved, b.stats());
+        let mut again = Browser::new();
+        again.set_stats(saved);
+        assert_eq!(again.stats().blocked_all, 7);
     }
 
     #[test]

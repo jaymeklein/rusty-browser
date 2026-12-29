@@ -33,6 +33,8 @@ pub struct FakeShell {
     pub shield: Option<bool>,
     /// The shield's tooltip (ADN-06).
     pub shield_tip: Option<String>,
+    /// The shield's count of requests blocked on the page (NOISE-22).
+    pub shield_count: Option<u32>,
     /// Every one-shot wake asked for, in milliseconds.
     pub wakes: Vec<u32>,
     /// What `idle_ms` returns.
@@ -82,6 +84,9 @@ impl Shell for FakeShell {
     }
     fn set_shield(&mut self, blocking: Option<bool>) {
         self.shield = blocking;
+    }
+    fn set_shield_count(&mut self, count: Option<u32>) {
+        self.shield_count = count;
     }
     fn set_shield_tip(&mut self, tip: Option<&str>) {
         self.shield_tip = tip.map(str::to_owned);
@@ -296,6 +301,8 @@ pub struct FakeClock {
     unix_ms: Cell<i64>,
     /// What `roll` returns.
     pub roll: Cell<f64>,
+    /// The local time's offset from UTC, in minutes (NOISE-24).
+    pub offset_minutes: Cell<i64>,
 }
 
 /// The fake wall clock starts at 2026-01-01T00:00:00Z.
@@ -307,6 +314,7 @@ impl Default for FakeClock {
             now: Cell::new(Instant::now()),
             unix_ms: Cell::new(FAKE_EPOCH_MS),
             roll: Cell::new(0.0),
+            offset_minutes: Cell::new(0),
         }
     }
 }
@@ -327,6 +335,9 @@ impl Clock for FakeClock {
     }
     fn roll(&self) -> f64 {
         self.roll.get()
+    }
+    fn local_day(&self, unix_ms: i64) -> i64 {
+        crate::stats::local_day(unix_ms, self.offset_minutes.get())
     }
 }
 

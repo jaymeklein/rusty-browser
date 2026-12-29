@@ -100,6 +100,20 @@ impl Clock for SystemClock {
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
     }
 
+    fn local_day(&self, unix_ms: i64) -> i64 {
+        use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+        let mut tz = TIME_ZONE_INFORMATION::default();
+        // SAFETY: a correctly sized out-struct. UTC = local + bias, in minutes; 2 is
+        // TIME_ZONE_ID_DAYLIGHT, when the daylight bias applies.
+        let id = unsafe { GetTimeZoneInformation(&mut tz) };
+        let extra = if id == 2 {
+            tz.DaylightBias
+        } else {
+            tz.StandardBias
+        };
+        browser_core::stats::local_day(unix_ms, -i64::from(tz.Bias + extra))
+    }
+
     fn roll(&self) -> f64 {
         // 53 random bits make a uniform number in [0, 1).
         getrandom::u64().map_or(0.0, |r| (r >> 11) as f64 / (1u64 << 53) as f64)
@@ -153,6 +167,7 @@ struct Stores {
     bookmarks: Bookmarks,
     settings: Settings,
     vault: browser_core::noise::Vault,
+    stats: browser_core::stats::Stats,
     damaged: Vec<String>,
 }
 
@@ -164,11 +179,13 @@ fn load_stores(paths: &Paths) -> Stores {
     let bookmarks: BookmarksFile = load(paths, StoreId::Bookmarks, unix_secs, &mut damaged);
     let settings: Settings = load(paths, StoreId::Settings, unix_secs, &mut damaged);
     let vault = load(paths, StoreId::Vault, unix_secs, &mut damaged);
+    let stats = load(paths, StoreId::Stats, unix_secs, &mut damaged);
     Stores {
         history: History::from_file(history),
         bookmarks: Bookmarks::from_file(bookmarks),
         settings: settings.sanitized(),
         vault,
+        stats,
         damaged,
     }
 }
@@ -250,6 +267,7 @@ fn run_window() -> anyhow::Result<()> {
     browser.set_bookmarks(stores.bookmarks);
     browser.set_settings(stores.settings);
     browser.set_vault(stores.vault);
+    browser.set_stats(stores.stats);
     browser.set_extensions_dir(paths.extensions.clone());
     app_engine_blocker(&mut engine, &browser);
     let mut app = App {
