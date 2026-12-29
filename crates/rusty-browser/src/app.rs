@@ -146,6 +146,7 @@ struct Stores {
     history: History,
     bookmarks: Bookmarks,
     settings: Settings,
+    vault: browser_core::noise::Vault,
     damaged: Vec<String>,
 }
 
@@ -156,10 +157,12 @@ fn load_stores(paths: &Paths) -> Stores {
     let history: HistoryFile = load(paths, StoreId::History, unix_secs, &mut damaged);
     let bookmarks: BookmarksFile = load(paths, StoreId::Bookmarks, unix_secs, &mut damaged);
     let settings: Settings = load(paths, StoreId::Settings, unix_secs, &mut damaged);
+    let vault = load(paths, StoreId::Vault, unix_secs, &mut damaged);
     Stores {
         history: History::from_file(history),
         bookmarks: Bookmarks::from_file(bookmarks),
         settings: settings.sanitized(),
+        vault,
         damaged,
     }
 }
@@ -198,6 +201,7 @@ fn run_window() -> anyhow::Result<()> {
     }
     let environment = engine::create_environment(&paths.profile)?;
     let sink = EventSink::new(tx, controls.main);
+    let noise_sink = sink.clone();
     let mut engine = WebEngine::new(environment, controls.main, sink.clone());
     let recovery = crx::unpack::recover(&paths.extensions);
     if !recovery.restored.is_empty() {
@@ -223,6 +227,7 @@ fn run_window() -> anyhow::Result<()> {
     browser.set_history(stores.history);
     browser.set_bookmarks(stores.bookmarks);
     browser.set_settings(stores.settings);
+    browser.set_vault(stores.vault);
     browser.set_extensions_dir(paths.extensions.clone());
     app_engine_blocker(&mut engine, &browser);
     let mut app = App {
@@ -250,6 +255,11 @@ fn run_window() -> anyhow::Result<()> {
         let engine_bytes = cached.as_ref().map_or(0, |b| b.len() as u64);
         browser.set_filter_rows(rows, engine_bytes, adblock::fetched_at(&paths.adblock));
         browser.set_companion(browser_core::companion::current(&paths.adblock).map(|(_, dir)| dir));
+        // Collected ads reach the controller through the loopback channel (NOISE-01, NOISE-04).
+        match crate::noise_server::start(&paths.data, noise_sink.clone()) {
+            Ok(channel) => browser.set_noise_channel(channel.json()),
+            Err(e) => tracing::warn!("ad noise channel unavailable: {e}"),
+        }
         if let Some(resources) = adblock::cached_resources(&paths.adblock) {
             browser.use_resources(&resources);
         }

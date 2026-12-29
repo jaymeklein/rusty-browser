@@ -10,7 +10,7 @@ Testing follows STATE.md `## Testing`. Rules are tested in browser-core with fak
 
 ## Slices
 
-- [ ] **S1** Walking skeleton: a hidden ad on a local page reaches the vault through the companion and the loopback channel; the AdNauseam extension is gone - NOISE-01, NOISE-04, NOISE-16
+- [x] **S1** Walking skeleton: a hidden ad on a local page reaches the vault through the companion and the loopback channel; the AdNauseam extension is gone - NOISE-01, NOISE-04, NOISE-16
   Where: `browser-core/noise.rs` (vault, `record`, store); `browser.rs` `AdsFound`, the AdNauseam pin without its fallback (and its tests' setup), its removal on `Listed`; `companion/cs.js`, `companion/sw.js` (reply with selectors, collect, post); `rusty-browser/noise_server.rs` (listener, token, `noise.json`); `jobs.rs` writes `noise.json` into each generation; `app.rs` binds and wires it; `tests/engine.rs` local page, then the ad in the vault, then a forged post refused
 - [ ] **S2** Collection rules: once per page per day, the 1,000 cap, the top-level page for iframe ads, links that arrive late - NOISE-02, NOISE-03
   Where: `noise.rs` dedupe, cap and page pruning; `sw.js` `sender.tab.url`; `cs.js` re-pass after mutations; engine scenario with an ad iframe and a late link

@@ -28,16 +28,23 @@ pub enum StoreId {
     History,
     Bookmarks,
     Settings,
+    Vault,
 }
 
 impl StoreId {
-    pub const ALL: [StoreId; 3] = [StoreId::History, StoreId::Bookmarks, StoreId::Settings];
+    pub const ALL: [StoreId; 4] = [
+        StoreId::History,
+        StoreId::Bookmarks,
+        StoreId::Settings,
+        StoreId::Vault,
+    ];
 
     pub fn file(self) -> &'static str {
         match self {
             StoreId::History => "history.json",
             StoreId::Bookmarks => "bookmarks.json",
             StoreId::Settings => "settings.json",
+            StoreId::Vault => "vault.json",
         }
     }
 
@@ -47,6 +54,7 @@ impl StoreId {
             StoreId::History => "History",
             StoreId::Bookmarks => "Bookmarks",
             StoreId::Settings => "Settings",
+            StoreId::Vault => "Ad Vault",
         }
     }
 }
@@ -118,6 +126,11 @@ pub enum JobResult {
     FilterEngine(Result<crate::adblock::Report, String>),
     /// A companion generation was written, or why not (FLT-20).
     Companion(Result<std::path::PathBuf, String>),
+    /// The companion reported ads hidden on `page`, the tab's top-level page (NOISE-01).
+    AdsFound {
+        page: String,
+        ads: Vec<crate::noise::Found>,
+    },
 }
 
 /// Extensions menu entries (EXTP-01).
@@ -190,6 +203,12 @@ pub struct Browser {
     address_dirty: bool,
     policy: MemoryPolicy,
     history: History,
+    /// Ads collected from hidden elements (NOISE-01).
+    vault: crate::noise::Vault,
+    /// `noise.json` for each companion generation: the shell's port and secret (NOISE-04).
+    noise_channel: Option<String>,
+    /// AdNauseam was found and its removal asked for (NOISE-16).
+    adnauseam_removing: bool,
     bookmarks: Bookmarks,
     settings: Settings,
     /// Stores changed since they were last saved.
@@ -267,8 +286,10 @@ impl Browser {
         self.adnauseam_pin = Some(pin);
     }
 
-    fn adnauseam(&self) -> crate::adnauseam::Pin {
-        self.adnauseam_pin.unwrap_or(crate::adnauseam::PIN)
+    /// The AdNauseam release to install: none unless one was set (NOISE-16 retired the
+    /// default install).
+    fn adnauseam(&self) -> Option<crate::adnauseam::Pin> {
+        self.adnauseam_pin
     }
 
     /// Keep both blockers on for `HANDOVER_MS`, then look again (Q7, ADN-03).
@@ -291,7 +312,7 @@ impl Browser {
         if standby {
             out.profile.remove(companion.as_str());
         } else if let Some(dir) = &self.companion.current {
-            out.profile.add(&companion, dir);
+            self.add_companion(dir, out);
         }
         self.show_star(out);
         self.send_filters(None, out);
@@ -301,7 +322,7 @@ impl Browser {
     fn route_companion(&mut self, dir: std::path::PathBuf, out: &mut Ports<'_>) {
         if !self.standby {
             self.companion.pending = Some(dir.clone());
-            out.profile.add(&crate::companion::id(), &dir);
+            self.add_companion(&dir, out);
             return;
         }
         if let Some(old) = self.companion.current.replace(dir.clone()) {
@@ -313,7 +334,9 @@ impl Browser {
 
     /// Install AdNauseam when its pinned release is missing (ADN-01, ADN-07).
     fn ensure_adnauseam(&mut self, out: &mut Ports<'_>) {
-        let pin = self.adnauseam();
+        let Some(pin) = self.adnauseam() else {
+            return;
+        };
         if pin.needs_install(self.extensions.dir()) && self.extensions.begin(&pin.extension_id()) {
             out.jobs.install_pinned(pin);
         }
@@ -325,6 +348,41 @@ impl Browser {
 
     pub fn history(&self) -> &History {
         &self.history
+    }
+
+    pub fn vault(&self) -> &crate::noise::Vault {
+        &self.vault
+    }
+
+    /// Use the vault loaded from disk.
+    pub fn set_vault(&mut self, vault: crate::noise::Vault) {
+        self.vault = vault;
+        self.dirty.remove(&StoreId::Vault);
+    }
+
+    /// Where the companion posts what it collects (NOISE-04). Written into the current
+    /// generation now and into every generation before it is added.
+    pub fn set_noise_channel(&mut self, json: String) {
+        self.noise_channel = Some(json);
+        if let Some(dir) = self.companion.current.clone() {
+            self.write_channel(&dir);
+        }
+    }
+
+    fn write_channel(&self, dir: &std::path::Path) {
+        if let Some(json) = &self.noise_channel {
+            if let Err(e) =
+                crate::store::atomic_write(&dir.join(crate::noise::CHANNEL_FILE), json.as_bytes())
+            {
+                tracing::warn!("could not write the ad noise channel: {e}");
+            }
+        }
+    }
+
+    /// Add a companion generation, with the channel file written first (design R12).
+    fn add_companion(&self, dir: &std::path::Path, out: &mut Ports<'_>) {
+        self.write_channel(dir);
+        out.profile.add(&crate::companion::id(), dir);
     }
 
     /// Use the history loaded from disk.
@@ -406,9 +464,9 @@ impl Browser {
 
     fn job(&mut self, result: JobResult, out: &mut Ports<'_>) {
         // AdNauseam's failures name it and say when it is tried again (ADN-02).
-        let pinned = self.adnauseam().id;
+        let pinned = self.adnauseam().map(|p| p.id);
         let adnauseam = matches!(&result,
-            JobResult::Prepared { id, .. } | JobResult::Added { id, .. } if id.as_str() == pinned);
+            JobResult::Prepared { id, .. } | JobResult::Added { id, .. } if Some(id.as_str()) == pinned);
         let next = match result {
             JobResult::Prepared { id, result } => self.extensions.prepared(&id, result),
             JobResult::Added { id, result } if id == crate::companion::id() => {
@@ -429,7 +487,7 @@ impl Browser {
                 let first = !self.extensions.listed_once();
                 if first && !list.iter().any(|e| e.id == companion.as_str()) {
                     if let Some(dir) = &self.companion.current {
-                        out.profile.add(&companion, dir);
+                        self.add_companion(dir, out);
                     }
                 }
                 for (id, dir) in self.extensions.listed(list) {
@@ -438,13 +496,26 @@ impl Browser {
                 if first {
                     self.ensure_adnauseam(out);
                 }
-                let pin = self.adnauseam();
-                self.adnauseam_active = self.extensions.dir().join(pin.id).is_dir()
-                    && self
-                        .extensions
-                        .profile()
-                        .iter()
-                        .any(|e| e.id == pin.id && e.enabled);
+                self.adnauseam_active = match self.adnauseam() {
+                    Some(pin) => {
+                        self.extensions.dir().join(pin.id).is_dir()
+                            && self
+                                .extensions
+                                .profile()
+                                .iter()
+                                .any(|e| e.id == pin.id && e.enabled)
+                    }
+                    None => false,
+                };
+                // Rusty does AdNauseam's work itself now: the extension goes (NOISE-16).
+                let retired = crate::adnauseam::PIN.id;
+                if self.adnauseam().is_none()
+                    && !self.adnauseam_removing
+                    && self.extensions.profile().iter().any(|e| e.id == retired)
+                {
+                    self.adnauseam_removing = true;
+                    out.profile.remove(retired);
+                }
                 self.update_standby(out);
                 self.send_extensions(out);
                 return;
@@ -491,6 +562,12 @@ impl Browser {
                 self.next_filter_job(out);
                 self.reload_when_protected(out);
                 self.send_filters(None, out);
+                return;
+            }
+            JobResult::AdsFound { page, ads } => {
+                if self.vault.record(&page, ads, out.clock.unix_ms()) > 0 {
+                    self.dirty.insert(StoreId::Vault);
+                }
                 return;
             }
             JobResult::Companion(result) => {
@@ -582,7 +659,7 @@ impl Browser {
             .installed()
             .into_iter()
             .map(|l| ipc::ExtensionRow {
-                removable: l.id != self.adnauseam().id,
+                removable: Some(l.id.as_str()) != self.adnauseam().map(|p| p.id),
                 id: l.id,
                 name: l.name,
                 version: l.version,
@@ -611,7 +688,7 @@ impl Browser {
         match change {
             Some(enabled) => out.profile.set_enabled(id, enabled),
             // AdNauseam is switched off, never removed (ADN-04).
-            None if id == self.adnauseam().id => self.send_extensions(out),
+            None if Some(id) == self.adnauseam().map(|p| p.id) => self.send_extensions(out),
             None => {
                 if out.shell.confirm(&format!("Remove {}?", listed.name)) {
                     out.profile.remove(id);
@@ -1095,6 +1172,7 @@ impl Browser {
                 StoreId::History => serde_json::to_vec(&self.history.to_file()),
                 StoreId::Bookmarks => serde_json::to_vec(&self.bookmarks.to_file()),
                 StoreId::Settings => serde_json::to_vec(&self.settings),
+                StoreId::Vault => serde_json::to_vec(&self.vault),
             };
             let bytes = match encoded {
                 Ok(bytes) => bytes,
@@ -1193,7 +1271,7 @@ impl Browser {
                 let _ = std::fs::remove_dir_all(&new);
                 out.shell.set_status(crate::companion::NOT_UPDATED);
                 if let Some(old) = &self.companion.current {
-                    out.profile.add(&crate::companion::id(), old);
+                    self.add_companion(old, out);
                 }
             }
         }
@@ -2126,6 +2204,7 @@ mod tests {
     fn with_extensions(dir: &std::path::Path) -> (Browser, Rig) {
         let mut rig = Rig::default();
         let mut b = Browser::new();
+        b.set_adnauseam_pin(crate::adnauseam::PIN);
         b.set_extensions_dir(dir.to_path_buf());
         b.start(&mut rig.ports());
         (b, rig)
@@ -2457,6 +2536,116 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn noise_01_ads_the_companion_reports_go_into_the_vault_and_are_saved() {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.start(&mut rig.ports());
+        b.handle(
+            AppEvent::Job(JobResult::AdsFound {
+                page: "https://news.example/story".into(),
+                ads: vec![crate::noise::Found {
+                    link: "https://ads.example/click?id=1".into(),
+                    text: Some("Buy".into()),
+                    image: None,
+                }],
+            }),
+            &mut rig.ports(),
+        );
+        assert_eq!(b.vault().ads().len(), 1);
+        assert_eq!(b.vault().ads()[0].site, "news.example");
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        let saved = rig
+            .storage
+            .files
+            .get("vault.json")
+            .expect("saved on the tick");
+        let back: crate::noise::Vault = serde_json::from_slice(saved).expect("vault json");
+        assert_eq!(back, *b.vault());
+    }
+
+    #[test]
+    fn noise_04_the_channel_file_is_written_into_each_companion_generation_before_it_is_added() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let current = dir.path().join("companion-1");
+        let next = dir.path().join("companion-2");
+        std::fs::create_dir_all(&current).expect("current");
+        std::fs::create_dir_all(&next).expect("next");
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.set_companion(Some(current.clone()));
+        b.set_noise_channel(crate::noise::channel_json(4242, "secret"));
+        let read = |d: &std::path::Path| std::fs::read_to_string(d.join("noise.json")).ok();
+        assert_eq!(
+            read(&current).as_deref(),
+            Some(r#"{"port":4242,"token":"secret"}"#)
+        );
+        b.start(&mut rig.ports());
+        b.handle(
+            AppEvent::Job(JobResult::Companion(Ok(next.clone()))),
+            &mut rig.ports(),
+        );
+        assert_eq!(read(&next), read(&current), "written before the add");
+        assert!(
+            rig.profile
+                .calls
+                .iter()
+                .any(|c| c.starts_with("add ") && c.contains("companion-2"))
+        );
+    }
+
+    #[test]
+    fn noise_16_an_installed_adnauseam_is_removed_with_its_folder_and_never_downloaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join(crate::adnauseam::PIN.id);
+        std::fs::create_dir_all(&folder).expect("folder");
+        std::fs::write(
+            folder.join("manifest.json"),
+            r#"{"manifest_version":2,"name":"AdNauseam","version":"3.29.6"}"#,
+        )
+        .expect("manifest");
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        *b.blocker().borrow_mut() = AdBlocker::from_rules("||ads.example^");
+        b.set_extensions_dir(dir.path().to_path_buf());
+        b.start(&mut rig.ports());
+        let listing = vec![crate::extensions::ProfileExtension {
+            id: crate::adnauseam::PIN.id.to_owned(),
+            name: "AdNauseam".into(),
+            enabled: true,
+        }];
+        b.handle(
+            AppEvent::Job(JobResult::Listed(listing.clone())),
+            &mut rig.ports(),
+        );
+        b.handle(AppEvent::Job(JobResult::Listed(listing)), &mut rig.ports());
+        let removes: Vec<_> = rig
+            .profile
+            .calls
+            .iter()
+            .filter(|c| c.starts_with("remove "))
+            .collect();
+        assert_eq!(
+            removes,
+            vec![&format!("remove {}", crate::adnauseam::PIN.id)],
+            "asked once"
+        );
+        assert!(rig.jobs.pinned.is_empty(), "nothing downloads AdNauseam");
+        b.handle(
+            AppEvent::Job(JobResult::Removed {
+                id: crate::adnauseam::PIN.id.to_owned(),
+                result: Ok(()),
+            }),
+            &mut rig.ports(),
+        );
+        assert!(!folder.exists(), "its folder is deleted");
+        rig.clock.advance(std::time::Duration::from_secs(10));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert!(blocks_ad(&b), "Rusty's blocker never stands by");
+        assert_eq!(rig.shell.shield_tip, None);
+        assert_eq!(note(&b), None);
     }
 
     #[test]

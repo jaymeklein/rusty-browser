@@ -27,8 +27,27 @@ const hostOf = (sender) => {
   }
   return '';
 };
-chrome.runtime.onMessage.addListener((m, sender) => {
+// Ad noise: post the ads a page's hidden elements link to, to the shell's loopback channel,
+// with the secret from noise.json, which the shell rewrites at each start (NOISE-01, NOISE-04).
+const post = (page, ads) => {
+  fetch(chrome.runtime.getURL('noise.json'), { cache: 'no-store' })
+    .then((r) => r.json())
+    .then((n) =>
+      fetch('http://127.0.0.1:' + n.port + '/ads', {
+        method: 'POST',
+        headers: { 'X-Rusty-Noise': n.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ page, ads }),
+      }),
+    )
+    .catch(() => {});
+};
+chrome.runtime.onMessage.addListener((m, sender, reply) => {
   if (!sender.tab || sender.frameId === undefined || !m) return;
+  // The tab's top-level page, also for ads in its frames.
+  if (Array.isArray(m.ads)) {
+    if (m.ads.length && sender.tab.url) post(sender.tab.url, m.ads.slice(0, 50));
+    return;
+  }
   load().then((d) => {
     const k = lookup(d.keys, hostOf(sender));
     const except = new Set(k.x || []);
@@ -42,13 +61,15 @@ chrome.runtime.onMessage.addListener((m, sender) => {
       for (const c of m.c || []) if (own(d.cls, c)) add(d.cls[c]);
       for (const i of m.i || []) if (own(d.ids, i)) add(d.ids[i]);
     }
-    if (!out.length) return;
+    if (!out.length) return reply([]);
     chrome.scripting
       .insertCSS({
         target: { tabId: sender.tab.id, frameIds: [sender.frameId] },
         css: out.map((s) => s + ' { display: none !important; }').join('\n'),
         origin: 'USER',
       })
-      .catch(() => {});
+      // The page script looks for ads behind what was hidden.
+      .then(() => reply(out), () => reply([]));
   });
+  return true;
 });

@@ -2010,6 +2010,7 @@ dependencies = [
  "anyhow",
  "browser-core",
  "crx",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
  "sha2",

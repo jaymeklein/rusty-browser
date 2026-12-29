@@ -39,7 +39,11 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 24] = [
+        let scenarios: [Scenario; 25] = [
+            (
+                "NOISE-01 NOISE-04 an ad behind a hidden element reaches the vault through the companion and the secret channel; a forged post does not",
+                noise_01,
+            ),
             (
                 "ADN-07 ADN-05 an upgrade added in place loads the new version and keeps the extension's stored data",
                 adn_07,
@@ -1654,6 +1658,93 @@ mod windows_only {
             seen.join(" "),
             "site:none|none|block|1 quiet:block|block|block|undefined nohide:block|block|block|undefined paused:block|block|block|undefined",
         )
+    }
+
+    fn noise_01() -> Outcome {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        engine.set_bounds(win::content_rect(&controls));
+        let mut profile = Profile::new(engine.shared_profile(), sink.clone());
+        let channel =
+            rusty_browser::noise_server::start(dir.path(), sink).map_err(|e| e.to_string())?;
+        let rules = "##.ad-slot\n";
+        let blocker = browser_core::adblock::AdBlocker::from_default_rules(rules);
+        let keys = browser_core::companion::keys([rules]);
+        let generic = browser_core::companion::generic([rules]);
+        let code = |url: &str| blocker.host_code(url);
+        let paused = std::collections::BTreeSet::new();
+        let adblock_dir = dir.path().join("adblock");
+        std::fs::create_dir_all(&adblock_dir).map_err(|e| e.to_string())?;
+        let generated = browser_core::companion::write(
+            &adblock_dir,
+            &browser_core::companion::Input {
+                keys: &keys,
+                code: &code,
+                paused: &paused,
+                generic: &generic,
+                library: &|n| blocker.scriptlet_library(n),
+            },
+        )?;
+        std::fs::write(
+            generated.join(browser_core::noise::CHANNEL_FILE),
+            channel.json(),
+        )
+        .map_err(|e| e.to_string())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, "about:blank");
+        profile.add(&browser_core::companion::id(), &generated);
+        match wait_job(&rx, "the companion", |j| {
+            matches!(j, JobResult::Added { .. })
+        })? {
+            JobResult::Added { result: Ok(()), .. } => {}
+            other => return Err(format!("companion add: {other:?}")),
+        }
+        let page = r#"<!doctype html><body><div class="ad-slot"><a href="https://ads.example/click?id=1">Buy  now</a></div><p>news</p></body>"#;
+        let port = serve_pages(vec![("/story", page)])?;
+        let url = format!("http://news.localhost:{port}/story");
+        engine.navigate(view, &url);
+        let found = wait_job(&rx, "the collected ad", |j| {
+            matches!(j, JobResult::AdsFound { .. })
+        })?;
+        let JobResult::AdsFound { page, ads } = found else {
+            return Err("not an ad".into());
+        };
+        expect(
+            format!("{page} {} {:?}", ads[0].link, ads[0].text),
+            &format!("{url} https://ads.example/click?id=1 Some(\"Buy now\")"),
+        )?;
+        // A post without the secret: refused, and nothing reaches the controller.
+        use std::io::{Read, Write};
+        let mut forged =
+            std::net::TcpStream::connect(("127.0.0.1", channel.port)).map_err(|e| e.to_string())?;
+        let body = r#"{"page":"https://evil.example/","ads":[{"link":"https://ads.example/x"}]}"#;
+        write!(
+            forged,
+            "POST /ads HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .map_err(|e| e.to_string())?;
+        let mut answer = String::new();
+        forged
+            .read_to_string(&mut answer)
+            .map_err(|e| e.to_string())?;
+        expect(
+            answer.lines().next().unwrap_or_default().to_owned(),
+            "HTTP/1.1 404 Not Found",
+        )?;
+        match wait_job(&rx, "no forged ad", |j| {
+            matches!(j, JobResult::AdsFound { .. })
+        }) {
+            Ok(j) => Err(format!("a forged post got through: {j:?}")),
+            Err(_) => Ok(()),
+        }
     }
 
     fn flt_16() -> Outcome {

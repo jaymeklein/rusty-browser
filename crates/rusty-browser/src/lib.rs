@@ -16,4 +16,6 @@ pub mod events;
 #[cfg(windows)]
 pub mod jobs;
 #[cfg(windows)]
+pub mod noise_server;
+#[cfg(windows)]
 pub mod win;

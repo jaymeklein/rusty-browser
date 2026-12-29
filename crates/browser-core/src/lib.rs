@@ -16,6 +16,7 @@ pub mod internal;
 pub mod ipc;
 pub mod keys;
 pub mod memory;
+pub mod noise;
 pub mod omnibox;
 pub mod ports;
 pub mod settings;
