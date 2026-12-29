@@ -3,7 +3,7 @@
   "promote_threshold": 2,
   "window_days": 45,
   "quarantine_threshold": 2,
-  "next_id": 4,
+  "next_id": 7,
   "lessons": [
     {
       "id": "L-001",
@@ -58,6 +58,60 @@
       ],
       "created": "2026-12-28T00:33:58Z",
       "last_seen": "2026-12-28T00:33:58Z"
+    },
+    {
+      "id": "L-004",
+      "key": "weak_test::when a plan review finding is marked fixed in design md add a test that drives the exact failing case it named a test that skips that case a revisit finding no ads passes over unchanged code",
+      "text": "When a plan-review finding is marked fixed in design.md, add a test that drives the exact failing case it named; a test that skips that case (a revisit finding no ads) passes over unchanged code.",
+      "signal": "weak_test",
+      "scope": "",
+      "status": "candidate",
+      "features": [
+        "ad-noise"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "NOISE-15, verification finding 1"
+      ],
+      "created": "2026-12-29T01:27:48Z",
+      "last_seen": "2026-12-29T01:27:48Z"
+    },
+    {
+      "id": "L-005",
+      "key": "weak_test::test ordered collections through every state change that edits them failure retry not only insertion a retry that moved an item broke the cap and the newest first list",
+      "text": "Test ordered collections through every state change that edits them (failure, retry), not only insertion: a retry that moved an item broke the cap and the newest-first list.",
+      "signal": "weak_test",
+      "scope": "",
+      "status": "candidate",
+      "features": [
+        "ad-noise"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "NOISE-03, verification finding 2"
+      ],
+      "created": "2026-12-29T01:27:48Z",
+      "last_seen": "2026-12-29T01:27:48Z"
+    },
+    {
+      "id": "L-006",
+      "key": "gate_fail::run cargo fmt after the last edit of a slice including one line sed fixes before committing",
+      "text": "Run cargo fmt after the last edit of a slice, including one-line sed fixes, before committing.",
+      "signal": "gate_fail",
+      "scope": "",
+      "status": "candidate",
+      "features": [
+        "ad-noise"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "check_proofs Build: cargo fmt --check"
+      ],
+      "created": "2026-12-29T01:27:48Z",
+      "last_seen": "2026-12-29T01:27:48Z"
     }
   ]
 }

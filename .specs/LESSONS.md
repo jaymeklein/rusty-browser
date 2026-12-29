@@ -32,6 +32,24 @@ Seen once or not yet corroborated. Tracked, not trusted.
 - evidence: proofs.md C1 at 712a717 and 7ed4d2b; scripts/measure-shell-memory.ps1 (memory)
 - last seen: 2026-12-28T00:33:58Z
 
+### L-004 - When a plan-review finding is marked fixed in design.md, add a test that drives the exact failing case it named; a test that skips that case (a revisit finding no ads) passes over unchanged code.
+- signal: `weak_test` · recurrence: 1 feature(s) · harmful: 0
+- features: ad-noise
+- evidence: NOISE-15, verification finding 1
+- last seen: 2026-12-29T01:27:48Z
+
+### L-005 - Test ordered collections through every state change that edits them (failure, retry), not only insertion: a retry that moved an item broke the cap and the newest-first list.
+- signal: `weak_test` · recurrence: 1 feature(s) · harmful: 0
+- features: ad-noise
+- evidence: NOISE-03, verification finding 2
+- last seen: 2026-12-29T01:27:48Z
+
+### L-006 - Run cargo fmt after the last edit of a slice, including one-line sed fixes, before committing.
+- signal: `gate_fail` · recurrence: 1 feature(s) · harmful: 0
+- features: ad-noise
+- evidence: check_proofs Build: cargo fmt --check
+- last seen: 2026-12-29T01:27:48Z
+
 ## Quarantined (failed when applied - ignore)
 
 A confirmed lesson that recurred alongside failure. Kept for the maintainer to review.
