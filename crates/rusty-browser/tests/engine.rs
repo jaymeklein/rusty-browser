@@ -39,7 +39,11 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 26] = [
+        let scenarios: [Scenario; 27] = [
+            (
+                "NOISE-05 a click follows the redirect with the browser's cookies and User-Agent, and stores the cookies a response sets",
+                noise_05,
+            ),
             (
                 "NOISE-01 NOISE-02 an ad in a frame counts for the top-level page, and a link that arrives after the slot is hidden is still collected, once",
                 noise_01_frames,
@@ -1721,6 +1725,127 @@ mod windows_only {
         }
 
         Ok((engine, rx, channel, profile))
+    }
+
+    /// Resolves every name to the test's own server.
+    #[derive(Debug)]
+    struct ToTestServer(u16);
+
+    impl ureq::unversioned::resolver::Resolver for ToTestServer {
+        fn resolve(
+            &self,
+            _uri: &ureq::http::Uri,
+            _config: &ureq::config::Config,
+            _timeout: ureq::unversioned::transport::NextTimeout,
+        ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+            let mut addrs = self.empty();
+            addrs.push(std::net::SocketAddr::from(([127, 0, 0, 1], self.0)));
+            Ok(addrs)
+        }
+    }
+
+    fn noise_05() -> Outcome {
+        use browser_core::JobResult;
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
+            .map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        engine.create(ViewId(1), ViewKind::Tab, "about:blank");
+        // The ad network: /c sets a cookie and redirects to /landing, which records what it got.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                let (mut cookie, mut agent) = (String::new(), String::new());
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    let lower = h.to_ascii_lowercase();
+                    if lower.starts_with("cookie:") {
+                        cookie = h[7..].trim().to_owned();
+                    } else if lower.starts_with("user-agent:") {
+                        agent = h[11..].trim().to_owned();
+                    }
+                }
+                let edge = if agent.contains("Edg/") {
+                    "browser-ua"
+                } else {
+                    "other-ua"
+                };
+                log.lock()
+                    .map(|mut l| l.push(format!("{path} [{cookie}] {edge}")))
+                    .ok();
+                let mut out = &stream;
+                let _ = if path == "/c" {
+                    write!(
+                        out,
+                        "HTTP/1.1 302 Found\r\nLocation: /landing\r\nSet-Cookie: adid=7; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    write!(
+                        out,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    )
+                };
+            }
+        });
+        let mut clicker = rusty_browser::clicker::Clicker::with_resolver(
+            engine.shared_cookies(),
+            sink,
+            ToTestServer(port),
+        );
+        clicker.click(1, format!("http://ads.test:{port}/c"));
+        // Pump hops back into the clicker until the click ends.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if Instant::now() > deadline {
+                return Err("the click never ended".into());
+            }
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    Msg::Click(step) => clicker.step(step),
+                    Msg::Core(AppEvent::Job(JobResult::Clicked { id, result })) => {
+                        expect(id.to_string(), "1")?;
+                        return_result(result)?;
+                        let lines = seen.lock().map_err(|e| e.to_string())?.clone();
+                        return expect(
+                            lines.join(" | "),
+                            "/c [] browser-ua | /landing [adid=7] browser-ua",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let mut msg = MSG::default();
+            // SAFETY: the standard message pump on this thread with a valid out-pointer.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn return_result(result: Result<(), browser_core::noise::ClickError>) -> Outcome {
+        result.map_err(|e| format!("the click failed: {e:?}"))
     }
 
     fn noise_01_frames() -> Outcome {

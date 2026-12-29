@@ -80,6 +80,7 @@ impl App {
                 }
             }
             Msg::Resized => self.engine.set_bounds(win::content_rect(&self.controls)),
+            Msg::Click(step) => self.jobs.click_step(step),
         }
     }
 }
@@ -97,6 +98,11 @@ impl Clock for SystemClock {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    fn roll(&self) -> f64 {
+        // 53 random bits make a uniform number in [0, 1).
+        getrandom::u64().map_or(0.0, |r| (r >> 11) as f64 / (1u64 << 53) as f64)
     }
 }
 
@@ -217,7 +223,8 @@ fn run_window() -> anyhow::Result<()> {
         paths.extensions.clone(),
         paths.adblock.clone(),
         engine.runtime_version(),
-    );
+    )
+    .with_clicker(engine.shared_cookies());
     let mut shell = Win32Shell::new(controls);
     if !stores.damaged.is_empty() {
         shell.set_status(&stores.damaged.join(" · "));

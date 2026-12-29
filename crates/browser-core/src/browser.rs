@@ -131,6 +131,11 @@ pub enum JobResult {
         page: String,
         ads: Vec<crate::noise::Found>,
     },
+    /// A click ended (NOISE-05, NOISE-08, NOISE-18).
+    Clicked {
+        id: u64,
+        result: Result<(), crate::noise::ClickError>,
+    },
 }
 
 /// Extensions menu entries (EXTP-01).
@@ -188,7 +193,7 @@ pub enum AppEvent {
 /// The state machine behind one browser window.
 #[derive(Debug, Default)]
 pub struct Browser {
-    /// The AdNauseam release to install; `None` is `adnauseam::PIN` (tests pin a local one).
+    /// The AdNauseam release to install; `None` installs none (NOISE-16; tests pin a local one).
     adnauseam_pin: Option<crate::adnauseam::Pin>,
     /// The latest profile listing shows AdNauseam installed and enabled (ADN-03).
     adnauseam_active: bool,
@@ -209,6 +214,10 @@ pub struct Browser {
     noise_channel: Option<String>,
     /// AdNauseam was found and its removal asked for (NOISE-16).
     adnauseam_removing: bool,
+    /// The ad whose click is in flight; one at a time (NOISE-05).
+    clicking: Option<u64>,
+    /// No click starts before this Unix time in ms (NOISE-05).
+    click_at: i64,
     bookmarks: Bookmarks,
     settings: Settings,
     /// Stores changed since they were last saved.
@@ -565,9 +574,26 @@ impl Browser {
                 return;
             }
             JobResult::AdsFound { page, ads } => {
-                if self.vault.record(&page, ads, out.clock.unix_ms()) > 0 {
+                if self.vault.record(
+                    &page,
+                    ads,
+                    out.clock.unix_ms(),
+                    &self.settings.noise,
+                    &mut || out.clock.roll(),
+                ) > 0
+                {
                     self.dirty.insert(StoreId::Vault);
+                    self.click_next(out);
                 }
+                return;
+            }
+            JobResult::Clicked { id, result } => {
+                if self.clicking == Some(id) {
+                    self.clicking = None;
+                }
+                self.vault.clicked(id, result, out.clock.unix_ms());
+                self.dirty.insert(StoreId::Vault);
+                self.click_next(out);
                 return;
             }
             JobResult::Companion(result) => {
@@ -791,11 +817,40 @@ impl Browser {
             AppEvent::Tick => {
                 self.update_standby(out);
                 self.tick(out);
+                self.click_next(out);
                 self.check_lists_due(out);
                 self.flush(out);
             }
             AppEvent::Ipc { view, source, body } => self.ipc(view, &source, &body, out),
             AppEvent::Job(result) => self.job(result, out),
+        }
+    }
+
+    /// Start the next click when clicking is on, none is in flight and its time has come;
+    /// otherwise arm a wake for that time (NOISE-05, NOISE-09). A link `click_url_ok` refuses is
+    /// skipped without a request (NOISE-08).
+    fn click_next(&mut self, out: &mut Ports<'_>) {
+        let noise = &self.settings.noise;
+        if !noise.click || self.clicking.is_some() {
+            return;
+        }
+        let now = out.clock.unix_ms();
+        let interval = i64::from(noise.interval_secs) * 1000;
+        while let Some((id, url)) = self.vault.next_click() {
+            if now < self.click_at {
+                let wait = (self.click_at - now).clamp(1, interval);
+                out.shell.wake_in(wait as u32);
+                return;
+            }
+            if !crate::noise::click_url_ok(&url) {
+                self.vault.skip(id);
+                self.dirty.insert(StoreId::Vault);
+                continue;
+            }
+            self.clicking = Some(id);
+            self.click_at = now + interval;
+            out.jobs.click(id, url);
+            return;
         }
     }
 
@@ -2536,6 +2591,270 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn found(link: &str) -> crate::noise::Found {
+        crate::noise::Found {
+            link: link.into(),
+            text: Some("ad".into()),
+            image: None,
+        }
+    }
+
+    fn ads_on(b: &mut Browser, rig: &mut Rig, page: &str, links: &[&str]) {
+        b.handle(
+            AppEvent::Job(JobResult::AdsFound {
+                page: page.into(),
+                ads: links.iter().map(|l| found(l)).collect(),
+            }),
+            &mut rig.ports(),
+        );
+    }
+
+    fn clicked(
+        b: &mut Browser,
+        rig: &mut Rig,
+        id: u64,
+        result: Result<(), crate::noise::ClickError>,
+    ) {
+        b.handle(
+            AppEvent::Job(JobResult::Clicked { id, result }),
+            &mut rig.ports(),
+        );
+    }
+
+    fn state_of(b: &Browser, link: &str) -> crate::noise::State {
+        b.vault()
+            .ads()
+            .iter()
+            .find(|a| a.link == link)
+            .map(|a| a.state)
+            .expect("recorded")
+    }
+
+    #[test]
+    fn noise_05_one_click_every_30_seconds_oldest_first() {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.start(&mut rig.ports());
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/1", "https://ads.example/2"],
+        );
+        let id1 = b.vault().ads()[0].id;
+        assert_eq!(
+            rig.jobs.clicks,
+            vec![(id1, "https://ads.example/1".to_owned())],
+            "the oldest at once"
+        );
+        // One in flight: nothing else starts, even on a tick.
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.clicks.len(), 1);
+        clicked(&mut b, &mut rig, id1, Ok(()));
+        assert_eq!(
+            state_of(&b, "https://ads.example/1"),
+            crate::noise::State::Clicked(crate::fakes::FAKE_EPOCH_MS)
+        );
+        assert_eq!(rig.jobs.clicks.len(), 1, "the next waits 30 s");
+        assert_eq!(
+            rig.shell.wakes.last(),
+            Some(&30_000),
+            "a wake is armed for it"
+        );
+        rig.clock.advance(Duration::from_secs(29));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.clicks.len(), 1);
+        rig.clock.advance(Duration::from_secs(1));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.clicks[1].1, "https://ads.example/2");
+    }
+
+    #[test]
+    fn noise_06_the_share_decides_once_which_ads_are_clicked() {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.start(&mut rig.ports());
+        let mut settings = b.settings().clone();
+        settings.noise.share_percent = 40;
+        b.set_settings(settings);
+        rig.clock.roll.set(0.39);
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/in"],
+        );
+        rig.clock.roll.set(0.40);
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/out"],
+        );
+        assert_eq!(
+            state_of(&b, "https://ads.example/in"),
+            crate::noise::State::Waiting
+        );
+        assert_eq!(
+            state_of(&b, "https://ads.example/out"),
+            crate::noise::State::NotSelected
+        );
+        assert_eq!(rig.jobs.clicks.len(), 1);
+        assert_eq!(rig.jobs.clicks[0].1, "https://ads.example/in");
+    }
+
+    #[test]
+    fn noise_07_ads_on_a_never_clicked_site_or_its_subdomains_are_never_clicked() {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.start(&mut rig.ports());
+        let mut settings = b.settings().clone();
+        settings.noise.never_click = vec!["news.example".into()];
+        b.set_settings(settings);
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/1"],
+        );
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://www.news.example/",
+            &["https://ads.example/2"],
+        );
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://othernews.example/",
+            &["https://ads.example/3"],
+        );
+        assert_eq!(
+            state_of(&b, "https://ads.example/1"),
+            crate::noise::State::Excluded
+        );
+        assert_eq!(
+            state_of(&b, "https://ads.example/2"),
+            crate::noise::State::Excluded
+        );
+        assert_eq!(
+            rig.jobs
+                .clicks
+                .iter()
+                .map(|c| c.1.as_str())
+                .collect::<Vec<_>>(),
+            ["https://ads.example/3"]
+        );
+    }
+
+    #[test]
+    fn noise_08_a_link_to_a_local_address_is_skipped_without_a_request() {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.start(&mut rig.ports());
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &[
+                "http://192.168.1.1/admin",
+                "http://printer.local/",
+                "http://[::1]/",
+                "https://ads.example/ok",
+            ],
+        );
+        for l in [
+            "http://192.168.1.1/admin",
+            "http://printer.local/",
+            "http://[::1]/",
+        ] {
+            assert_eq!(state_of(&b, l), crate::noise::State::Skipped, "{l}");
+        }
+        assert_eq!(
+            rig.jobs
+                .clicks
+                .iter()
+                .map(|c| c.1.as_str())
+                .collect::<Vec<_>>(),
+            ["https://ads.example/ok"]
+        );
+        // A redirect or a lookup the shell refuses ends the click as skipped.
+        let id = rig.jobs.clicks[0].0;
+        clicked(&mut b, &mut rig, id, Err(crate::noise::ClickError::Local));
+        assert_eq!(
+            state_of(&b, "https://ads.example/ok"),
+            crate::noise::State::Skipped
+        );
+    }
+
+    #[test]
+    fn noise_09_while_clicking_is_off_nothing_is_clicked_but_ads_are_collected() {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.start(&mut rig.ports());
+        let mut settings = b.settings().clone();
+        settings.noise.click = false;
+        b.set_settings(settings);
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/1"],
+        );
+        rig.clock.advance(Duration::from_secs(3600));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert!(rig.jobs.clicks.is_empty());
+        assert_eq!(
+            state_of(&b, "https://ads.example/1"),
+            crate::noise::State::Waiting
+        );
+        // A click stopped mid-way counts no attempt and stays waiting.
+        let id = b.vault().ads()[0].id;
+        clicked(&mut b, &mut rig, id, Err(crate::noise::ClickError::Stopped));
+        assert_eq!(b.vault().ads()[0].attempts, 0);
+        assert_eq!(
+            state_of(&b, "https://ads.example/1"),
+            crate::noise::State::Waiting
+        );
+    }
+
+    #[test]
+    fn noise_18_a_failed_click_is_retried_later_and_failed_after_3_attempts() {
+        let mut rig = Rig::default();
+        let mut b = Browser::new();
+        b.start(&mut rig.ports());
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/bad", "https://ads.example/good"],
+        );
+        let bad = b.vault().ads()[0].id;
+        let fail = || Err(crate::noise::ClickError::Failed("HTTP 503".into()));
+        clicked(&mut b, &mut rig, bad, fail());
+        rig.clock.advance(Duration::from_secs(30));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(
+            rig.jobs.clicks[1].1, "https://ads.example/good",
+            "a later turn, behind the others"
+        );
+        let good = rig.jobs.clicks[1].0;
+        clicked(&mut b, &mut rig, good, Ok(()));
+        for _ in 0..2 {
+            rig.clock.advance(Duration::from_secs(30));
+            b.handle(AppEvent::Tick, &mut rig.ports());
+            assert_eq!(rig.jobs.clicks.last().map(|c| c.0), Some(bad));
+            clicked(&mut b, &mut rig, bad, fail());
+        }
+        assert_eq!(
+            state_of(&b, "https://ads.example/bad"),
+            crate::noise::State::Failed
+        );
+        rig.clock.advance(Duration::from_secs(60));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.clicks.len(), 4, "no fourth attempt");
     }
 
     #[test]

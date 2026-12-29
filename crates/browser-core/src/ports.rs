@@ -107,6 +107,8 @@ pub trait Clock {
     fn now(&self) -> std::time::Instant;
     /// Wall-clock time in Unix milliseconds, for visit times.
     fn unix_ms(&self) -> i64;
+    /// A random number in `[0, 1)`: which ads are clicked (NOISE-06).
+    fn roll(&self) -> f64;
 }
 
 /// The engine profile's extensions. Each call completes later with an
@@ -145,6 +147,11 @@ pub trait Jobs {
         lists: Vec<crate::filters::FilterList>,
         paused: std::collections::BTreeSet<String>,
     );
+    /// Visit an ad's link with the browser's cookies; completes with `JobResult::Clicked`
+    /// (NOISE-05).
+    fn click(&mut self, id: u64, url: String);
+    /// End a click in flight before its next request (NOISE-09).
+    fn stop_clicks(&mut self);
 }
 
 /// Where stores are saved, one file per store (DATA-01).

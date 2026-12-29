@@ -2,6 +2,7 @@
 //! Everything here is pure; the shell only carries the I/O.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,90 @@ pub const REPEAT_MS: i64 = 24 * 60 * 60 * 1000;
 pub const TEXT_MAX: usize = 200;
 /// The file the companion's worker reads to reach the shell (design: Companion).
 pub const CHANNEL_FILE: &str = "noise.json";
+
+/// Most attempts at one click (NOISE-18).
+pub const MAX_ATTEMPTS: u8 = 3;
+/// Most redirects one click follows (NOISE-05).
+pub const MAX_HOPS: u8 = 10;
+
+/// What the user set for ad noise (NOISE-17). Missing fields take these defaults, so a
+/// settings file from before ad noise loads with it on (design R3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoiseSettings {
+    pub click: bool,
+    pub interval_secs: u32,
+    pub share_percent: u8,
+    pub never_click: Vec<String>,
+    pub revisit: bool,
+    pub revisit_days: u32,
+    pub revisit_secs: u32,
+    pub idle_only: bool,
+}
+
+impl Default for NoiseSettings {
+    fn default() -> Self {
+        Self {
+            click: true,
+            interval_secs: 30,
+            share_percent: 100,
+            never_click: Vec::new(),
+            revisit: true,
+            revisit_days: 7,
+            revisit_secs: 60,
+            idle_only: false,
+        }
+    }
+}
+
+/// The ranges of NOISE-17: (min, max).
+pub const INTERVAL_RANGE: (u32, u32) = (5, 3600);
+pub const SHARE_RANGE: (u32, u32) = (0, 100);
+pub const DAYS_RANGE: (u32, u32) = (1, 365);
+pub const REVISIT_SECS_RANGE: (u32, u32) = (10, 600);
+
+fn within(v: u32, (lo, hi): (u32, u32)) -> bool {
+    (lo..=hi).contains(&v)
+}
+
+impl NoiseSettings {
+    /// Out-of-range values (a hand-edited file) take their defaults.
+    pub fn sanitized(mut self) -> Self {
+        let d = Self::default();
+        if !within(self.interval_secs, INTERVAL_RANGE) {
+            self.interval_secs = d.interval_secs;
+        }
+        if !within(u32::from(self.share_percent), SHARE_RANGE) {
+            self.share_percent = d.share_percent;
+        }
+        if !within(self.revisit_days, DAYS_RANGE) {
+            self.revisit_days = d.revisit_days;
+        }
+        if !within(self.revisit_secs, REVISIT_SECS_RANGE) {
+            self.revisit_secs = d.revisit_secs;
+        }
+        self
+    }
+
+    /// `host` is a listed site or under one (NOISE-07).
+    pub fn never(&self, host: &str) -> bool {
+        self.never_click.iter().any(|s| {
+            let s = s.trim().trim_start_matches('.').to_ascii_lowercase();
+            !s.is_empty() && (host == s || host.ends_with(&format!(".{s}")))
+        })
+    }
+}
+
+/// Why a click did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickError {
+    /// The address, a redirect, or what a name resolves to is local (NOISE-08).
+    Local,
+    /// Clicking was switched off before the next request (NOISE-09).
+    Stopped,
+    /// No connection, a timeout, or an HTTP error (NOISE-18).
+    Failed(String),
+}
 
 /// One ad as the companion reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,12 +178,25 @@ impl Vault {
 
     /// Record the ads found on `page` (NOISE-01). Links and pages that are not http(s) are
     /// dropped; the text is clipped to `TEXT_MAX`; the image address is kept only without text.
-    /// Returns how many were recorded.
-    pub fn record(&mut self, page: &str, found: Vec<Found>, now: i64) -> usize {
+    /// Each ad is selected for clicking once, here: never on a listed site (NOISE-07), else when
+    /// `roll()` is under the share (NOISE-06). Returns how many were recorded.
+    pub fn record(
+        &mut self,
+        page: &str,
+        found: Vec<Found>,
+        now: i64,
+        settings: &NoiseSettings,
+        roll: &mut dyn FnMut() -> f64,
+    ) -> usize {
         if !web(page) {
             return 0;
         }
         let site = site(page);
+        let host = url::Url::parse(page)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_default();
+        let excluded = settings.never(&host);
         let mut added = 0;
         for f in found {
             if !web(&f.link) {
@@ -131,7 +229,13 @@ impl Vault {
                 text,
                 image,
                 found_at: now,
-                state: State::Waiting,
+                state: if excluded {
+                    State::Excluded
+                } else if roll() < f64::from(settings.share_percent) / 100.0 {
+                    State::Waiting
+                } else {
+                    State::NotSelected
+                },
                 attempts: 0,
             });
             added += 1;
@@ -140,6 +244,45 @@ impl Vault {
             self.pages.insert(page.to_owned(), now);
         }
         added
+    }
+
+    /// The oldest ad waiting for its click (NOISE-05).
+    pub fn next_click(&self) -> Option<(u64, String)> {
+        self.ads
+            .iter()
+            .find(|a| a.state == State::Waiting)
+            .map(|a| (a.id, a.link.clone()))
+    }
+
+    /// Mark a refused click as skipped without trying it (NOISE-08).
+    pub fn skip(&mut self, id: u64) {
+        if let Some(ad) = self.ads.iter_mut().find(|a| a.id == id) {
+            ad.state = State::Skipped;
+        }
+    }
+
+    /// Record how a click ended (NOISE-05, NOISE-08, NOISE-18). A stopped click stays waiting
+    /// with no attempt counted. A failed one is tried again until `MAX_ATTEMPTS`; until then it
+    /// goes behind the other waiting ads.
+    pub fn clicked(&mut self, id: u64, result: Result<(), ClickError>, now: i64) {
+        let Some(at) = self.ads.iter().position(|a| a.id == id) else {
+            return;
+        };
+        let ad = &mut self.ads[at];
+        match result {
+            Ok(()) => ad.state = State::Clicked(now),
+            Err(ClickError::Local) => ad.state = State::Skipped,
+            Err(ClickError::Stopped) => {}
+            Err(ClickError::Failed(_)) => {
+                ad.attempts += 1;
+                if ad.attempts >= MAX_ATTEMPTS {
+                    ad.state = State::Failed;
+                } else {
+                    let ad = self.ads.remove(at);
+                    self.ads.push(ad);
+                }
+            }
+        }
     }
 
     /// Drop the oldest ad, and its page when no other ad came from it (design R9).
@@ -154,6 +297,211 @@ impl Vault {
     }
 }
 
+/// A hostname only a local network knows (NOISE-08).
+pub fn local_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    const SUFFIXES: [&str; 10] = [
+        "localhost",
+        "local",
+        "localdomain",
+        "lan",
+        "home",
+        "internal",
+        "intranet",
+        "corp",
+        "private",
+        "home.arpa",
+    ];
+    if host.is_empty()
+        || !host.contains('.') && host != "localhost" && host.parse::<IpAddr>().is_err()
+    {
+        // A single label resolves only through local search domains.
+        return true;
+    }
+    SUFFIXES
+        .iter()
+        .any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+/// An address a click must never reach: loopback, private, link-local, carrier-grade NAT,
+/// multicast, unspecified, documentation, benchmarking or reserved (NOISE-08).
+pub fn local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || a == 0
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+                || (a == 192 && b == 0 && v4.octets()[2] == 0)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return local_ip(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || (first & 0xffc0) == 0xfec0
+                || first == 0x2001 && v6.segments()[1] == 0x0db8
+                || first == 0x0064 && v6.segments()[1] == 0xff9b
+        }
+    }
+}
+
+/// A link a click may request: http(s), a host that is not local-only, and not a literal
+/// local address (NOISE-08). Checked on the ad's link and on every redirect (design R7).
+pub fn click_url_ok(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(d)) => !local_host(d),
+        Some(url::Host::Ipv4(ip)) => !local_ip(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => !local_ip(IpAddr::V6(ip)),
+        None => false,
+    }
+}
+
+/// A cookie a click's response set, ready for the browser's cookie store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    /// `.example.com` for a domain cookie, `www.example.com` for a host-only one.
+    pub domain: String,
+    pub path: String,
+    /// Unix seconds; `None` for a session cookie.
+    pub expires: Option<f64>,
+    pub secure: bool,
+    pub http_only: bool,
+    /// `strict`, `lax` or `none`, lower case; `None` when not given.
+    pub same_site: Option<String>,
+}
+
+/// Parse one `Set-Cookie` header from a response to `request_url`, keeping it only when it is
+/// for that host (RFC 6265 5.3): a `Domain` must be the host or a parent of it, and not a public
+/// suffix (design R6). `now` is Unix seconds, for `Max-Age`.
+pub fn parse_set_cookie(header: &str, request_url: &str, now: f64) -> Option<Cookie> {
+    let url = url::Url::parse(request_url).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    let mut parts = header.split(';');
+    let (name, value) = parts.next()?.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut cookie = Cookie {
+        name: name.to_owned(),
+        value: value.trim().trim_matches('"').to_owned(),
+        domain: host.clone(),
+        path: default_path(url.path()),
+        expires: None,
+        secure: false,
+        http_only: false,
+        same_site: None,
+    };
+    let mut max_age = None;
+    for attr in parts {
+        let (key, val) = attr.split_once('=').unwrap_or((attr, ""));
+        let val = val.trim();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "domain" => {
+                let d = val.trim_start_matches('.').to_ascii_lowercase();
+                if d.is_empty() {
+                    continue;
+                }
+                if !(host == d || host.ends_with(&format!(".{d}"))) {
+                    return None;
+                }
+                if psl::suffix_str(&d) == Some(d.as_str()) && host != d {
+                    return None;
+                }
+                cookie.domain = format!(".{d}");
+            }
+            "path" if val.starts_with('/') => cookie.path = val.to_owned(),
+            "expires" => cookie.expires = http_date(val).or(cookie.expires),
+            "max-age" => max_age = val.parse::<i64>().ok(),
+            "secure" => cookie.secure = true,
+            "httponly" => cookie.http_only = true,
+            "samesite" => cookie.same_site = Some(val.to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+    if let Some(age) = max_age {
+        cookie.expires = Some(if age <= 0 { 0.0 } else { now + age as f64 });
+    }
+    if cookie.secure && url.scheme() != "https" {
+        return None;
+    }
+    Some(cookie)
+}
+
+fn default_path(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(i) => path[..i].to_owned(),
+    }
+}
+
+/// An HTTP date (`Wed, 21 Oct 2026 07:28:00 GMT`, also with dashes) as Unix seconds.
+fn http_date(text: &str) -> Option<f64> {
+    let text = text.replace('-', " ");
+    let mut day = None;
+    let mut month = None;
+    let mut year = None;
+    let mut time = None;
+    for word in text.split_whitespace() {
+        let w = word.trim_end_matches(',');
+        if w.contains(':') {
+            let t: Vec<i64> = w.split(':').filter_map(|p| p.parse().ok()).collect();
+            if t.len() == 3 {
+                time = Some(t[0] * 3600 + t[1] * 60 + t[2]);
+            }
+        } else if let Ok(n) = w.parse::<i64>() {
+            if n > 31 || day.is_some() {
+                year = Some(if n < 100 {
+                    n + if n < 70 { 2000 } else { 1900 }
+                } else {
+                    n
+                });
+            } else {
+                day = Some(n);
+            }
+        } else if let Some(m) = [
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ]
+        .iter()
+        .position(|m| w.to_ascii_lowercase().starts_with(m))
+        {
+            month = Some(m as i64 + 1);
+        }
+    }
+    let (d, m, y, t) = (day?, month?, year?, time?);
+    // Days from civil (Howard Hinnant's algorithm).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + t) as f64)
+}
+
 /// The channel file's content: where the companion posts and the secret it sends (NOISE-04).
 pub fn channel_json(port: u16, token: &str) -> String {
     serde_json::json!({ "port": port, "token": token }).to_string()
@@ -162,6 +510,11 @@ pub fn channel_json(port: u16, token: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Record with the default settings: every ad selected.
+    fn record(v: &mut Vault, page: &str, found: Vec<Found>, now: i64) -> usize {
+        v.record(page, found, now, &NoiseSettings::default(), &mut || 0.0)
+    }
 
     fn found(link: &str, text: Option<&str>, image: Option<&str>) -> Found {
         Found {
@@ -175,7 +528,8 @@ mod tests {
     fn noise_01_a_found_ad_is_recorded_with_page_site_link_text_and_time() {
         let mut v = Vault::default();
         let long = "x".repeat(500);
-        let n = v.record(
+        let n = record(
+            &mut v,
             "https://news.example.co.uk/a?b=1",
             vec![
                 found(
@@ -222,7 +576,8 @@ mod tests {
     fn noise_01_links_and_pages_that_are_not_web_addresses_are_not_recorded() {
         let mut v = Vault::default();
         assert_eq!(
-            v.record(
+            record(
+                &mut v,
                 "https://news.example/",
                 vec![
                     found("javascript:void(0)", Some("x"), None),
@@ -239,7 +594,8 @@ mod tests {
         );
         assert_eq!(v.ads()[0].image, None, "an inline image is not kept");
         assert_eq!(
-            v.record(
+            record(
+                &mut v,
                 "file:///C:/a.html",
                 vec![found("https://ads.example/", None, None)],
                 2
@@ -250,22 +606,128 @@ mod tests {
     }
 
     #[test]
+    fn noise_08_local_hosts_and_addresses_are_refused() {
+        for url in [
+            "http://localhost/",
+            "http://LOCALHOST./",
+            "http://router/",
+            "http://nas.lan/",
+            "http://printer.local/",
+            "http://x.home.arpa/",
+            "http://x.internal/",
+            "http://127.0.0.1/",
+            "http://10.1.2.3/",
+            "http://172.16.0.1/",
+            "http://192.168.0.10/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://224.0.0.1/",
+            "http://255.255.255.255/",
+            "http://[::1]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:192.168.1.1]/",
+            "ftp://ads.example/",
+            "javascript:alert(1)",
+            "file:///C:/Windows",
+        ] {
+            assert!(!click_url_ok(url), "{url}");
+        }
+        for url in [
+            "https://ads.example/c?id=1",
+            "http://8.8.8.8/",
+            "https://[2606:4700::1111]/",
+        ] {
+            assert!(click_url_ok(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn noise_05_set_cookie_is_kept_only_for_its_own_host() {
+        let now = 1_000.0;
+        let c = parse_set_cookie(
+            "id=42; Domain=.ads.example; Path=/; Max-Age=60; Secure; HttpOnly; SameSite=None",
+            "https://click.ads.example/c?x=1",
+            now,
+        )
+        .expect("a parent domain");
+        assert_eq!(
+            (
+                c.name.as_str(),
+                c.value.as_str(),
+                c.domain.as_str(),
+                c.path.as_str()
+            ),
+            ("id", "42", ".ads.example", "/")
+        );
+        assert_eq!(c.expires, Some(1_060.0));
+        assert!(c.secure && c.http_only);
+        assert_eq!(c.same_site.as_deref(), Some("none"));
+        let host_only = parse_set_cookie("s=1", "https://ads.example/a/b", now).expect("host-only");
+        assert_eq!(
+            (
+                host_only.domain.as_str(),
+                host_only.path.as_str(),
+                host_only.expires
+            ),
+            ("ads.example", "/a", None)
+        );
+        let dated = parse_set_cookie(
+            "d=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT",
+            "https://ads.example/",
+            now,
+        )
+        .expect("dated");
+        assert_eq!(dated.expires, Some(1_792_567_680.0));
+        // Another site, a public suffix, or Secure over http: dropped.
+        assert!(
+            parse_set_cookie("x=1; Domain=evil.example", "https://ads.example/", now).is_none()
+        );
+        assert!(parse_set_cookie("x=1; Domain=com", "https://ads.com/", now).is_none());
+        assert!(parse_set_cookie("x=1; Domain=co.uk", "https://ads.co.uk/", now).is_none());
+        assert!(parse_set_cookie("x=1; Secure", "http://ads.example/", now).is_none());
+        assert!(parse_set_cookie("=1", "https://ads.example/", now).is_none());
+    }
+
+    #[test]
+    fn noise_17_out_of_range_noise_settings_take_their_defaults() {
+        let wild = NoiseSettings {
+            interval_secs: 1,
+            share_percent: 101,
+            revisit_days: 0,
+            revisit_secs: 9_999,
+            ..NoiseSettings::default()
+        }
+        .sanitized();
+        assert_eq!(wild, NoiseSettings::default());
+        let old: crate::settings::Settings =
+            serde_json::from_str(r#"{"suspend_minutes": 5}"#).expect("old file");
+        assert_eq!(
+            old.noise,
+            NoiseSettings::default(),
+            "a file from before ad noise has it on"
+        );
+    }
+
+    #[test]
     fn noise_02_the_same_ad_on_the_same_page_is_recorded_once_per_day() {
         let mut v = Vault::default();
         let ad = || vec![found("https://ads.example/c?1", Some("ad"), None)];
-        assert_eq!(v.record("https://news.example/a", ad(), 0), 1);
+        assert_eq!(record(&mut v, "https://news.example/a", ad(), 0), 1);
         assert_eq!(
-            v.record("https://news.example/a", ad(), REPEAT_MS - 1),
+            record(&mut v, "https://news.example/a", ad(), REPEAT_MS - 1),
             0,
             "within a day"
         );
         assert_eq!(
-            v.record("https://news.example/b", ad(), 10),
+            record(&mut v, "https://news.example/b", ad(), 10),
             1,
             "another page"
         );
         assert_eq!(
-            v.record(
+            record(
+                &mut v,
                 "https://news.example/a",
                 vec![
                     found("https://ads.example/c?1", Some("ad"), None),
@@ -282,13 +744,15 @@ mod tests {
     #[test]
     fn noise_03_past_1000_ads_the_oldest_goes_and_its_page_with_it() {
         let mut v = Vault::default();
-        v.record(
+        record(
+            &mut v,
             "https://old.example/",
             vec![found("https://ads.example/old", None, None)],
             0,
         );
         for i in 0..MAX_ADS - 1 {
-            v.record(
+            record(
+                &mut v,
                 "https://news.example/",
                 vec![found(&format!("https://ads.example/{i}"), None, None)],
                 1,
@@ -296,7 +760,8 @@ mod tests {
         }
         assert_eq!(v.ads().len(), MAX_ADS);
         assert!(v.pages().contains_key("https://old.example/"));
-        v.record(
+        record(
+            &mut v,
             "https://news.example/",
             vec![found("https://ads.example/new", None, None)],
             2,
@@ -317,7 +782,8 @@ mod tests {
     #[test]
     fn noise_01_the_vault_round_trips_as_text_only_json() {
         let mut v = Vault::default();
-        v.record(
+        record(
+            &mut v,
             "https://news.example/",
             vec![found("https://ads.example/", Some("ad"), None)],
             5,

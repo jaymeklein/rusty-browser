@@ -23,6 +23,7 @@ harness = false
 [dependencies]
 anyhow = "1.0.105"
 getrandom = "0.4.4"
+url = "2.5.9"
 browser-core = { path = "../browser-core" }
 crx = { path = "../crx" }
 serde = { version = "1.0.230", features = ["derive"] }

@@ -22,6 +22,8 @@ pub struct Settings {
     pub paused_hosts: BTreeSet<String>,
     /// The user's filter lists; `None` until the set is first changed (FLT-02).
     pub filter_lists: Option<Vec<FilterList>>,
+    /// Ad noise (NOISE-17).
+    pub noise: crate::noise::NoiseSettings,
 }
 
 impl Default for Settings {
@@ -31,6 +33,7 @@ impl Default for Settings {
             discard_minutes: DEFAULT_DISCARD_MINUTES,
             paused_hosts: BTreeSet::new(),
             filter_lists: None,
+            noise: crate::noise::NoiseSettings::default(),
         }
     }
 }
@@ -44,6 +47,7 @@ impl Settings {
         if self.discard_minutes > MAX_MINUTES {
             self.discard_minutes = DEFAULT_DISCARD_MINUTES;
         }
+        self.noise = self.noise.sanitized();
         self
     }
 

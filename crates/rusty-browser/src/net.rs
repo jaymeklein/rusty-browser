@@ -229,7 +229,8 @@ mod tests {
     }
 
     /// The browser's own network requests go through `UreqDownloader` only, and it is used for
-    /// extension installs and filter lists only (PRIV-01).
+    /// extension installs and filter lists only (PRIV-01). The one other is the ad clicker, which
+    /// requests only the link the controller hands it and its redirects (ad-noise N4).
     #[test]
     fn priv_01_only_the_downloader_makes_network_requests() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -250,8 +251,18 @@ mod tests {
         }
         assert_eq!(
             users,
-            vec!["app.rs: UreqDownloader::", "helper.rs: UreqDownloader::"],
+            vec![
+                "app.rs: UreqDownloader::",
+                "clicker.rs: ureq::",
+                "helper.rs: UreqDownloader::",
+            ],
             "unexpected network use"
+        );
+        let clicker = read("clicker.rs");
+        assert_eq!(
+            clicker.matches("agent.get(").count(),
+            1,
+            "the clicker requests in one place, the URL of the hop it was given"
         );
         let app = read("app.rs");
         assert_eq!(

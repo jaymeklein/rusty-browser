@@ -117,6 +117,9 @@ impl ProfileOps for FakeProfile {
 /// Worker jobs started, in order.
 #[derive(Debug, Default)]
 pub struct FakeJobs {
+    /// Clicks started, as (ad id, link) (NOISE-05).
+    pub clicks: Vec<(u64, String)>,
+    pub stops: usize,
     pub installs: Vec<crx::ExtensionId>,
     /// Pinned installs started (ADN-01).
     pub pinned: Vec<crate::adnauseam::Pin>,
@@ -154,6 +157,12 @@ impl Jobs for FakeJobs {
         paused: std::collections::BTreeSet<String>,
     ) {
         self.companions.push(paused);
+    }
+    fn click(&mut self, id: u64, url: String) {
+        self.clicks.push((id, url));
+    }
+    fn stop_clicks(&mut self) {
+        self.stops += 1;
     }
 }
 
@@ -275,6 +284,8 @@ impl Engine for FakeEngine {
 pub struct FakeClock {
     now: Cell<Instant>,
     unix_ms: Cell<i64>,
+    /// What `roll` returns.
+    pub roll: Cell<f64>,
 }
 
 /// The fake wall clock starts at 2026-01-01T00:00:00Z.
@@ -285,6 +296,7 @@ impl Default for FakeClock {
         Self {
             now: Cell::new(Instant::now()),
             unix_ms: Cell::new(FAKE_EPOCH_MS),
+            roll: Cell::new(0.0),
         }
     }
 }
@@ -302,6 +314,9 @@ impl Clock for FakeClock {
     }
     fn unix_ms(&self) -> i64 {
         self.unix_ms.get()
+    }
+    fn roll(&self) -> f64 {
+        self.roll.get()
     }
 }
 

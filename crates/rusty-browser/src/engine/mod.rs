@@ -141,6 +141,8 @@ pub struct WebEngine {
     /// never take focus from the user.
     activate_popups: bool,
     profile: profile::SharedProfile,
+    /// The cookie store ad clicks use, from the first tab (NOISE-05).
+    cookies: crate::clicker::SharedCookies,
     /// Consulted synchronously for every request of a tab (ADB-01).
     blocker: Rc<RefCell<AdBlocker>>,
     /// The URL each tab is navigating its top frame to, from NavigationStarting, so its document
@@ -169,6 +171,7 @@ impl WebEngine {
             blocker: Rc::default(),
             navigating: Rc::default(),
             profile: profile::SharedProfile::default(),
+            cookies: crate::clicker::SharedCookies::default(),
         }
     }
 
@@ -185,6 +188,11 @@ impl WebEngine {
     /// The window of a popup view.
     pub fn popup_window(&self, view: ViewId) -> Option<HWND> {
         self.popups.get(&view).copied()
+    }
+
+    /// The cookie store ad clicks use, set when the first tab is created.
+    pub fn shared_cookies(&self) -> crate::clicker::SharedCookies {
+        self.cookies.clone()
     }
 
     /// The profile every view shares, set when the first view is created.
@@ -583,6 +591,10 @@ impl Engine for WebEngine {
                 Ok(webview) => {
                     if self.profile.borrow().is_none() {
                         *self.profile.borrow_mut() = profile_of(&webview.webview());
+                    }
+                    if self.cookies.borrow().is_none() {
+                        *self.cookies.borrow_mut() =
+                            crate::clicker::cookie_access(&webview.webview());
                     }
                     self.views.insert(view, webview);
                 }
