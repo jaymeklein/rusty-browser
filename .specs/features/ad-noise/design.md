@@ -1,8 +1,8 @@
 # Ad Noise Design
 
 **Spec**: `.specs/features/ad-noise/spec.md`
-**Status**: Draft
-**Reviewed**: dispatched
+**Status**: Approved
+**Reviewed**: review.md
 
 ---
 
@@ -48,7 +48,7 @@ The controller (browser-core) owns every rule: dedupe, the 1,000-ad cap, selecti
 | System | Integration Method |
 | --- | --- |
 | Companion | Generated with `noise.json` (`{"port", "token"}`), rewritten at every start once the listener is bound. The 2026-12-28 spike confirmed the worker's `fetch(chrome.runtime.getURL('noise.json'), {cache: 'no-store'})` reads the rewritten file: `TOKEN AAA`, then `TOKEN BBB` after a rewrite |
-| AdNauseam feature | `app.rs` no longer sets a pin, so `adnauseam_pin` stays `None` and the standby path never runs. The ADN code and its tests stay as they are; they set their own pin |
+| AdNauseam feature | `Browser::adnauseam()` returns `Option<Pin>`: `None` unless `set_adnauseam_pin` was called, with no fallback to `adnauseam::PIN` (`browser.rs:270`). `ensure_adnauseam`, the standby path and the pin's Remove refusal all return early on `None`. `app.rs` sets no pin, so nothing downloads AdNauseam (R1). The ADN tests that relied on the fallback call `set_adnauseam_pin(adnauseam::PIN)` (setup only; no assertion changes) |
 | Cookie manager | `ICoreWebView2_2::CookieManager` from the profile's first web view |
 
 ## Components
@@ -57,28 +57,31 @@ The controller (browser-core) owns every rule: dedupe, the 1,000-ad cap, selecti
 
 - **Purpose**: the vault and every rule of collecting, clicking and revisiting.
 - **Interfaces**:
-  - `Vault { ads: Vec<Ad>, pages: BTreeMap<String, i64> }`, serde, `vault.json`. `Ad { id, page, site, link, text: Option<String>, image: Option<String>, found_at, state: State, attempts }`. `State`: `Waiting`, `NotSelected`, `Excluded`, `Clicked(i64)`, `Failed`, `Skipped`. `pages` maps a page URL to its last load or revisit time.
+  - `Vault { ads: Vec<Ad>, pages: BTreeMap<String, i64> }`, serde, `vault.json`. `pages` holds only pages some ad in `ads` came from: dropping an ad (cap or Clear) drops its page when no other ad has it, so `pages` is at most 1,000 entries (R9). `Ad { id, page, site, link, text: Option<String>, image: Option<String>, found_at, state: State, attempts }`. `State`: `Waiting`, `NotSelected`, `Excluded`, `Clicked(i64)`, `Failed`, `Skipped`. `pages` maps a page URL to its last load or revisit time.
   - `record(&mut self, page, found: Vec<Found>, now, settings, roll: f64) -> usize`: drops non-http(s) links (Edge Cases), dedupes on `(page, link)` within 24 h (NOISE-02), applies `Sites never clicked` (NOISE-07, `Excluded`) and the share (NOISE-06, `roll < share`), caps at 1,000 by dropping the oldest (NOISE-03), and stamps `pages[page] = now`.
   - `next_click(&self) -> Option<(u64, String)>`: the oldest `Waiting` ad.
   - `clicked(id, Result<(), ClickError>, now)`: success sets `Clicked(now)`; `ClickError::Local` sets `Skipped` (NOISE-08); any other error adds an attempt, and the third sets `Failed` (NOISE-18).
   - `due_revisit(&self, now, days) -> Option<String>`: the oldest page with `pages[page] + days <= now`.
+  - `revisited(page, now)`: stamps `pages[page] = now`; called when a revisit completes, never when it starts (R2). `drop_page(page)`: removes a page that may not be revisited (R8).
   - `maps(&self, now) -> [String; 3]`: the three ASCII maps of NOISE-11, pure text.
-  - `local_host(host) -> bool` and `local_ip(IpAddr) -> bool`: the lists of NOISE-08, shared by URL checks and the shell's resolver.
+  - `local_host(host) -> bool` and `local_ip(IpAddr) -> bool`: the lists of NOISE-08, shared by URL checks and the shell's resolver. `click_url_ok(url) -> bool`: `http`/`https` and not `local_host` (nor a literal local IP); used by the controller before a click and by the clicker on every redirect hop (R7).
+  - `parse_set_cookie(header, request_url) -> Option<Cookie>`: RFC 6265 storage rules. Without `Domain` the cookie is host-only for the request host; with one, it is kept only if the request host equals it or ends with `.` + it, and it is not a public suffix (`adblock::url_parser` domain check). Otherwise it is dropped, so a redirect cannot plant cookies for an unrelated site (R6).
 - **Dependencies**: `adblock::url_parser` for domains.
 - **Reuses**: the store pattern of `history.rs`.
 
 ### Controller (browser.rs)
 
-- `AppEvent::Job(JobResult::AdsFound { page, ads })` calls `Vault::record` with a roll from the shell's random port, saves, and arms the next click.
-- Clicking: `click_at: i64`. On `Tick` or a wake, when `settings.noise.click` is on, nothing is in flight, and `now >= click_at`, it takes `next_click`, checks the URL's host with `local_host`, and calls `Jobs::click(id, url)`; `click_at = now + interval`; `wake_in(interval)`. `JobResult::Clicked { id, result }` calls `Vault::clicked`. While clicking is off, `next_click` is never asked (NOISE-09).
-- Revisits: `revisit: Option<(ViewId, i64)>`. On `Tick` or a wake, when revisits are on, none is open, `now >= revisit_at` (one start per S seconds), and either idle-only is off or `Shell::idle_ms() >= 120_000`, it takes `due_revisit`, creates `ViewKind::Revisit` at that URL, stamps `pages[page] = now`, and wakes in S seconds. When S has passed it closes the view. Closing the browser drops it (NOISE-15): nothing is stamped before the view opens, so the page stays due.
+- `AppEvent::Job(JobResult::AdsFound { page, ads })` calls `Vault::record` with a roll from `Clock::roll`, saves, and arms the next click. `page` is the tab's top-level URL, which the worker takes from `sender.tab.url`, not the frame's own URL, so ads from ad iframes count for the page shown (R4).
+- Clicking: `click_at: i64`. On `Tick` or a wake, when `settings.noise.click` is on, nothing is in flight, and `now >= click_at`, it takes `next_click`, checks it with `click_url_ok` (a refusal is `Skipped`), and calls `Jobs::click(id, url)`; `click_at = now + interval`; `wake_in(interval)`. `JobResult::Clicked { id, result }` calls `Vault::clicked`. While clicking is off, `next_click` is never asked (NOISE-09). Switching clicking off calls `Jobs::stop_clicks()`; the clicker checks its stop flag before every hop and ends the click as `ClickError::Stopped`, which leaves the ad `Waiting` with no attempt counted, so no request leaves after the switch (R10).
+- Revisits: `revisit: Option<(ViewId, i64)>`. On `Tick` or a wake, when revisits are on, none is open, `now >= revisit_at` (one start per S seconds), and either idle-only is off or `Shell::idle_ms() >= 120_000`, it takes `due_revisit` and asks `Jobs::check_public(url)`, which resolves the host off the UI thread with the clicker's resolver. `JobResult::Public { url, ok }`: when not ok, `drop_page` removes the page and the next due page is tried at the next turn, so a refused page never blocks the queue (R8). When ok, it creates `ViewKind::Revisit` at that URL and wakes in S seconds; when S has passed it closes the view and calls `revisited(page, now)`. A browser closed meanwhile never stamps it, so the page stays due at the next start (NOISE-15, R2).
 - On `Listed`, if `adnauseam::PIN.id` is in the listing it calls `profile.remove` once (NOISE-16).
 - `rusty://vault`: `Command::GetVault`, `Reply::Vault { rows, maps, clicked, sites }`, `Command::ClearVault` (after `Shell::confirm`, NOISE-12).
 - Settings: `Command::SetNoise { .. }`, validated against the ranges of NOISE-17, answered with `Reply::FilterLists`'s pattern: an error string, old values kept.
 
 ### Ports (ports.rs, fakes.rs)
 
-- `Jobs::click(&mut self, id: u64, url: String)`: completes with `JobResult::Clicked`.
+- `Jobs::click(&mut self, id: u64, url: String)`: completes with `JobResult::Clicked { id, result: Result<(), ClickError> }`, `ClickError` being `Local`, `Stopped` or `Failed(String)`.
+- `Jobs::stop_clicks(&mut self)` (R10) and `Jobs::check_public(&mut self, url: String)`, which completes with `JobResult::Public { url, ok }` (R8).
 - `Shell::idle_ms(&self) -> u64`: time since the last input while Rusty is the foreground app, or since Rusty stopped being the foreground app.
 - `ViewKind::Revisit`.
 - A random roll: add `fn roll(&self) -> f64` to `Clock` (it is borrowed shared; the shell keeps its generator in a `Cell`, and fakes return a set value).
@@ -86,16 +89,16 @@ The controller (browser-core) owns every rule: dedupe, the 1,000-ad cap, selecti
 ### Companion (companion/cs.js, companion/sw.js, companion.rs)
 
 - `sw.js`: after `insertCSS` succeeds, it answers the message (`sendResponse`) with the inserted selectors. On `{ads, page}` from `cs.js` it reads `noise.json` and posts `{page, ads}` to `http://127.0.0.1:<port>/ads` with the header `X-Rusty-Noise: <token>`. It does nothing while `noise.json` is missing.
-- `cs.js`: for the selectors in the reply, it runs `document.querySelectorAll(sel)` per selector inside `try` and, for each element not seen before, finds its link (`closest('a[href]')`, else the first `a[href]` inside) and its text (`innerText`, trimmed to 200) or else its first image's `currentSrc`. It sends `{ads, page: location.href}`. It works in the isolated world: no attribute, element or global reaches the page (N2). Seen elements are tracked in a `WeakSet`.
-- `companion.rs`: `noise.json` is not part of a generation. `noise::write_channel(companion_dir, port, token)` writes it into the current generation folder at start and after each new generation.
+- `cs.js` runs in every frame (`all_frames: true`). For the selectors in the reply, which it keeps for the frame's life, it runs `document.querySelectorAll(sel)` per selector inside `try`, and does so again at most once a second after a mutation batch. For each element not yet recorded it finds its link (`closest('a[href]')`, else the first `a[href]` inside) and its text (`innerText`, trimmed to 200) or else its first image's `currentSrc`. It sends `{ads}`. Only elements whose ad was sent go into a `WeakSet`; one with no link yet is looked at again on later passes, so an ad whose link arrives after the slot is hidden is still recorded (R5). It works in the isolated world: no attribute, element or global reaches the page (N2).
+- `companion.rs`: `noise.json` is not part of a generation's files. The shell's jobs hold the channel (`port`, `token`) from start. `jobs.rs`'s companion job writes `noise.json` into the new generation folder before it returns `JobResult::Companion`, so the folder already has it when it is added; at start, after the listener binds, `app.rs` writes it into `companion::current(..)` if one exists (R12).
 
 ### Shell (rusty-browser)
 
 - `noise_server.rs` (new): one thread with `TcpListener::bind("127.0.0.1:0")`. Per connection: read at most 64 KiB, require `POST /ads` and the header equal to the token (NOISE-04), parse JSON, send `AppEvent::Job(AdsFound)` through the event sink, answer `204`. Anything else gets `404` and is closed. The token is 32 random bytes in hex, made once and stored in `data/noise-token`.
-- `clicker.rs` (new): a `Jobs::click` runs a hop loop on the UI thread with a worker thread:
+- `clicker.rs` (new): `Clicker` is owned by the shell's `Jobs` implementation on the UI thread. It holds the `ICoreWebView2CookieManager` and the User-Agent, both taken from the first tab's web view when `WebEngine` creates it (`WebEngine::cookie_manager()`), an `Arc<AtomicBool>` stop flag, and the `ureq::Agent`. A click is a state machine driven by `Msg::Click(ClickStep)` posted through the existing `EventSink` to the UI loop; each network step runs on a short-lived `std::thread` that sends its `ClickStep` back the same way. Only one click is in flight (the controller's rule), so a step needs no lock beyond the flag (R11). The steps:
   1. UI thread: `CookieManager.GetCookies(url)` builds the `Cookie` header.
-  2. Worker thread: a `GET` with that header and the browser's User-Agent (`ICoreWebView2Settings2::UserAgent`, read once). The agent has `max_redirects(0)`, a 20 s global timeout, and a resolver that wraps `DefaultResolver` and fails with `ClickError::Local` when any address is `noise::local_ip`. It reads at most 256 KiB and returns status, `Location` and the `Set-Cookie` values.
-  3. UI thread: each `Set-Cookie` goes through `noise::parse_set_cookie` (browser-core: name, value, Domain, Path, Expires or Max-Age, Secure, HttpOnly, SameSite) to `CreateCookie`, its properties, then `AddOrUpdateCookie`. A 3xx with `Location` repeats from 1 with the resolved URL, up to 10 hops. The result goes back as `JobResult::Clicked`.
+  2. Worker thread: a `GET` with that header and the browser's User-Agent (`ICoreWebView2Settings2::UserAgent`, read once). The agent has `max_redirects(0)`, `proxy(None)` so no environment proxy is used (R7), a 20 s global timeout, and a resolver that wraps `DefaultResolver` and fails with `ClickError::Local` when any address is `noise::local_ip`. It reads at most 256 KiB and returns status, `Location` and the `Set-Cookie` values.
+  3. UI thread: each `Set-Cookie` goes through `noise::parse_set_cookie` (browser-core: name, value, Domain, Path, Expires or Max-Age, Secure, HttpOnly, SameSite) to `CreateCookie`, its properties, then `AddOrUpdateCookie`. A 3xx with `Location` repeats from 1 with the resolved URL, up to 10 hops, after `noise::click_url_ok` accepts it (a refusal ends the click as `Local`, R7). The result goes back as `JobResult::Clicked`.
 - `engine`: `ViewKind::Revisit` creates a controller that is never made visible, and calls `ICoreWebView2_8::SetIsMuted(true)`. It is skipped by tab and popup layout.
 - `win`: `idle_ms` uses `GetLastInputInfo` while the main window is the foreground window, and the time since `WM_ACTIVATEAPP(false)` otherwise.
 
@@ -120,7 +123,11 @@ pub struct Ad {
     pub state: State,
     pub attempts: u8,
 }
-#[derive(Serialize, Deserialize, Default)]
+// `Default` is written by hand with the values below, and the struct is
+// `#[serde(default)]`, so a settings.json from before this feature loads with
+// clicking and revisits on and in-range numbers; `sanitized()` resets any
+// out-of-range value to its default (R3).
+#[derive(Serialize, Deserialize)]
 pub struct NoiseSettings {
     pub click: bool,           // true
     pub interval_secs: u32,    // 30, 5..=3600
@@ -148,7 +155,7 @@ pub struct NoiseSettings {
 
 | # | Mechanism |
 | --- | --- |
-| N1 | Two layers. The controller refuses URLs whose host is `local_host` or a literal local IP before calling `Jobs::click`. The shell's ureq resolver checks every resolved address with `local_ip` at connect time, per hop, so a public name that resolves to a local address, or a redirect to one, fails as `Local` (closes DNS rebinding). Revisits load only pages the vault recorded from real page loads, and their URL host goes through the same `local_host` check before the view is created |
+| N1 | Three layers, every hop included: `click_url_ok` on the ad's link and on each `Location`; the shell's resolver at connect time; and no proxy (`proxy(None)`). The controller refuses URLs whose host is `local_host` or a literal local IP before calling `Jobs::click`. The shell's ureq resolver checks every resolved address with `local_ip` at connect time, per hop, so a public name that resolves to a local address, or a redirect to one, fails as `Local` (closes DNS rebinding). Revisits load only pages the vault recorded from real page loads, and each goes through `check_public`, the same resolver, before its view is created |
 | N2 | Collection runs only in the companion's isolated world (`cs.js`) and worker; nothing is written into the page. The channel requires the 32-byte token, which only the companion's files and `data/noise-token` hold. A page that guesses the port still gets `404` without it, and pages cannot read extension files |
 | N3 | `Ad` has only text fields; `cs.js` sends `currentSrc` as a string, never image data |
 | N4 | `Jobs::click` is called only from the click turn with a vault ad's link, and only while `settings.noise.click` is true. Redirect hops follow only `Location` from that request's own responses |
