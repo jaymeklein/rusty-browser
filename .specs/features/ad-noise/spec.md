@@ -1,6 +1,6 @@
 # Ad Noise Specification
 
-**Approved**: pending (amended for Q28-Q30; approved 2026-12-29 - user: "Approve the spec" for Q17-Q27; first approved 2026-12-28 - user: "Approve the spec")
+**Approved**: 2026-12-29 - user: "Approve the spec" (amended for Q28-Q30; earlier approvals 2026-12-29 and 2026-12-28 - user: "Approve the spec")
 
 ## Problem Statement
 
