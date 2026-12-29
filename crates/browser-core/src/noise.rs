@@ -34,9 +34,27 @@ pub struct NoiseSettings {
     pub share_percent: u8,
     pub never_click: Vec<String>,
     pub revisit: bool,
-    pub revisit_days: u32,
+    /// Days before a site is revisited. Renamed from `revisit_days`, whose stored 7 was the
+    /// old default and never the user's choice: the old key is ignored, so Q27's 1 applies to
+    /// existing profiles (design R4).
+    pub revisit_every_days: u32,
     pub revisit_secs: u32,
+    /// Which page of a site is revisited (NOISE-13, Q29).
+    pub revisit_page: RevisitPick,
     pub idle_only: bool,
+}
+
+/// Which page of a site a revisit loads (NOISE-13, Q29).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RevisitPick {
+    /// The site's most recently visited page.
+    #[default]
+    Latest,
+    /// The most recent page with no `?` in its address, else the site's home page.
+    LatestNoQuery,
+    /// `https://<host>/`.
+    Home,
 }
 
 impl Default for NoiseSettings {
@@ -47,8 +65,9 @@ impl Default for NoiseSettings {
             share_percent: 100,
             never_click: Vec::new(),
             revisit: true,
-            revisit_days: 7,
+            revisit_every_days: 1,
             revisit_secs: 60,
+            revisit_page: RevisitPick::Latest,
             idle_only: false,
         }
     }
@@ -74,8 +93,8 @@ impl NoiseSettings {
         if !within(u32::from(self.share_percent), SHARE_RANGE) {
             self.share_percent = d.share_percent;
         }
-        if !within(self.revisit_days, DAYS_RANGE) {
-            self.revisit_days = d.revisit_days;
+        if !within(self.revisit_every_days, DAYS_RANGE) {
+            self.revisit_every_days = d.revisit_every_days;
         }
         if !within(self.revisit_secs, REVISIT_SECS_RANGE) {
             self.revisit_secs = d.revisit_secs;
@@ -113,7 +132,15 @@ impl NoiseSettings {
                 self.never_click = sites;
             }
             "revisit" => self.revisit = flag(),
-            "days" => self.revisit_days = number("Days before revisit", DAYS_RANGE)?,
+            "days" => self.revisit_every_days = number("Days before revisit", DAYS_RANGE)?,
+            "revisitPage" => {
+                self.revisit_page = match value {
+                    "latest" => RevisitPick::Latest,
+                    "latestNoQuery" => RevisitPick::LatestNoQuery,
+                    "home" => RevisitPick::Home,
+                    _ => return Err("Revisit page must be one of the listed choices".into()),
+                }
+            }
             "revisitSecs" => {
                 self.revisit_secs = number("Seconds per revisit", REVISIT_SECS_RANGE)?;
             }
@@ -187,12 +214,49 @@ pub struct Ad {
 pub struct Vault {
     next_id: u64,
     ads: Vec<Ad>,
-    /// Each page ads came from, with when it was last loaded or revisited.
-    pages: BTreeMap<String, i64>,
-    /// The page whose revisit is open: ads found there do not stamp it, so a revisit cut short
-    /// leaves it due (NOISE-15, design R2). Not saved.
-    #[serde(skip)]
-    revisiting: Option<String>,
+    /// Each host revisited, with when its last revisit completed (NOISE-13). Read from the
+    /// older `pages` key too, whose page addresses match no host and are pruned.
+    #[serde(alias = "pages")]
+    revisited: BTreeMap<String, i64>,
+}
+
+/// The host of a web address, lower case.
+pub fn host_of(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    u.host_str().map(str::to_ascii_lowercase)
+}
+
+/// The page of one host to revisit (NOISE-13, Q29). `entries` are that host's web pages,
+/// newest first.
+pub fn revisit_page(entries: &[&str], pick: RevisitPick) -> Option<String> {
+    let newest = *entries.first()?;
+    let home = || {
+        let mut u = url::Url::parse(newest).ok()?;
+        u.set_path("/");
+        u.set_query(None);
+        u.set_fragment(None);
+        Some(u.to_string())
+    };
+    match pick {
+        RevisitPick::Latest => Some(newest.to_owned()),
+        RevisitPick::LatestNoQuery => entries
+            .iter()
+            .find(|e| !e.contains('?'))
+            .map(|e| (*e).to_owned())
+            .or_else(home),
+        RevisitPick::Home => home(),
+    }
+}
+
+/// One site due, or coming due, for a revisit (NOISE-13, NOISE-21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueRevisit {
+    pub host: String,
+    pub page: String,
+    pub due_at: i64,
 }
 
 fn web(url: &str) -> bool {
@@ -220,12 +284,13 @@ impl Vault {
         &self.ads
     }
 
-    pub fn pages(&self) -> &BTreeMap<String, i64> {
-        &self.pages
+    /// Each host with when its last revisit completed.
+    pub fn revisits(&self) -> &BTreeMap<String, i64> {
+        &self.revisited
     }
 
     /// Record the ads found on `page` (NOISE-01). Links and pages that are not http(s) are
-    /// dropped; the text is clipped to `TEXT_MAX`; the image address is kept only without text.
+    /// dropped, and so are links to the page's own site (Q17); the text is clipped to `TEXT_MAX`; the image address is kept only without text.
     /// Each ad is selected for clicking once, here: never on a listed site (NOISE-07), else when
     /// `roll()` is under the share (NOISE-06). Returns how many were recorded.
     pub fn record(
@@ -247,7 +312,7 @@ impl Vault {
         let excluded = settings.never(&host);
         let mut added = 0;
         for f in found {
-            if !web(&f.link) {
+            if !web(&f.link) || self::site(&f.link) == site {
                 continue;
             }
             // Once per page per day (NOISE-02).
@@ -288,33 +353,65 @@ impl Vault {
             });
             added += 1;
         }
-        if added > 0 && self.revisiting.as_deref() != Some(page) {
-            self.pages.insert(page.to_owned(), now);
-        }
         added
     }
 
-    /// The page revisited longest ago that is due: last loaded or revisited at least `days`
-    /// days before `now` (NOISE-13).
-    pub fn due_revisit(&self, now: i64, days: u32) -> Option<String> {
-        let wait = i64::from(days) * DAY_MS;
-        self.pages
-            .iter()
-            .filter(|(_, at)| **at + wait <= now)
-            .min_by_key(|(_, at)| **at)
-            .map(|(page, _)| page.clone())
-    }
-
-    /// A revisit of `page` completed (NOISE-13); never called when one starts (design R2).
-    pub fn revisited(&mut self, page: &str, now: i64) {
-        if let Some(at) = self.pages.get_mut(page) {
-            *at = now;
+    /// Every site of `history` with its page to revisit and when it is due, soonest first
+    /// (NOISE-13, NOISE-21). `history` is (url, last visit) of web pages; sites `skip` names
+    /// are left out. A site is due `days` after its last visit or revisit, whichever is later.
+    pub fn due_revisits(
+        &self,
+        history: &[(&str, i64)],
+        days: u32,
+        pick: RevisitPick,
+        skip: &dyn Fn(&str) -> bool,
+    ) -> Vec<DueRevisit> {
+        let mut by_host: BTreeMap<String, Vec<(&str, i64)>> = BTreeMap::new();
+        for (url, at) in history {
+            if let Some(host) = host_of(url) {
+                by_host.entry(host).or_default().push((url, *at));
+            }
         }
+        let wait = i64::from(days) * DAY_MS;
+        let mut due: Vec<DueRevisit> = by_host
+            .into_iter()
+            .filter(|(host, _)| !skip(host))
+            .filter_map(|(host, mut pages)| {
+                pages.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+                let last = pages[0]
+                    .1
+                    .max(self.revisited.get(&host).copied().unwrap_or(0));
+                let urls: Vec<&str> = pages.iter().map(|(u, _)| *u).collect();
+                let page = revisit_page(&urls, pick)?;
+                Some(DueRevisit {
+                    host,
+                    page,
+                    due_at: last + wait,
+                })
+            })
+            .collect();
+        due.sort_by(|a, b| a.due_at.cmp(&b.due_at).then_with(|| a.host.cmp(&b.host)));
+        due
     }
 
-    /// Stop revisiting `page`, whose address is local (design R8); its ads stay.
-    pub fn drop_page(&mut self, page: &str) {
-        self.pages.remove(page);
+    /// A revisit of `host` completed, or its page was refused as local (NOISE-13); never
+    /// called when one starts, so one cut short stays due (NOISE-15). Hosts no longer in
+    /// `known` (history) are pruned.
+    pub fn revisited(&mut self, host: &str, now: i64, known: &dyn Fn(&str) -> bool) {
+        self.revisited.retain(|h, _| known(h));
+        self.revisited.insert(host.to_owned(), now);
+    }
+
+    /// The ads waiting for their click, in the order they will be clicked (NOISE-21).
+    pub fn waiting(&self) -> Vec<&Ad> {
+        let mut waiting: Vec<&Ad> = self
+            .ads
+            .iter()
+            .filter(|a| a.state == State::Waiting)
+            .collect();
+        // Stable: found order within the same number of attempts, as `next_click`.
+        waiting.sort_by_key(|a| a.attempts);
+        waiting
     }
 
     /// The oldest ad waiting for its click (NOISE-05).
@@ -326,11 +423,6 @@ impl Vault {
             .filter(|a| a.state == State::Waiting)
             .min_by_key(|a| a.attempts)
             .map(|a| (a.id, a.link.clone()))
-    }
-
-    /// The revisit of `page` opened, or (`None`) closed (NOISE-15).
-    pub fn set_revisiting(&mut self, page: Option<String>) {
-        self.revisiting = page;
     }
 
     /// Mark a refused click as skipped without trying it (NOISE-08).
@@ -361,14 +453,10 @@ impl Vault {
         }
     }
 
-    /// Drop the oldest ad, and its page when no other ad came from it (design R9).
+    /// Drop the oldest ad (NOISE-03).
     fn drop_oldest(&mut self) {
-        if self.ads.is_empty() {
-            return;
-        }
-        let gone = self.ads.remove(0);
-        if !self.ads.iter().any(|a| a.page == gone.page) {
-            self.pages.remove(&gone.page);
+        if !self.ads.is_empty() {
+            self.ads.remove(0);
         }
     }
 }
@@ -420,10 +508,9 @@ impl Vault {
         ]
     }
 
-    /// Empty the vault and its revisit list (NOISE-12).
+    /// Remove every collected ad; revisit dates stay (NOISE-12, Q30).
     pub fn clear(&mut self) {
         self.ads.clear();
-        self.pages.clear();
     }
 }
 
@@ -886,10 +973,23 @@ mod tests {
             Some(TEXT_MAX)
         );
         assert_eq!(ads[2].image, None, "text wins over the image");
-        assert_eq!(
-            v.pages().get("https://news.example.co.uk/a?b=1"),
-            Some(&1_000)
+    }
+
+    #[test]
+    fn noise_01_a_link_to_the_page_own_site_is_not_an_ad() {
+        let mut v = Vault::default();
+        let n = record(
+            &mut v,
+            "https://www.cnn.com/",
+            vec![
+                found("https://www.cnn.com/affiliates", Some("Affiliates"), None),
+                found("https://edition.cnn.com/x", Some("same site"), None),
+                found("https://ads.example/c?1", Some("ad"), None),
+            ],
+            1,
         );
+        assert_eq!(n, 1);
+        assert_eq!(v.ads()[0].link, "https://ads.example/c?1");
     }
 
     #[test]
@@ -1068,6 +1168,7 @@ mod tests {
             ("revisit", "false"),
             ("days", "365"),
             ("revisitSecs", "600"),
+            ("revisitPage", "latestNoQuery"),
             ("idle", "true"),
         ] {
             assert_eq!(n.set(key, good), Ok(()), "{key}={good}");
@@ -1080,8 +1181,9 @@ mod tests {
                 share_percent: 0,
                 never_click: vec!["news.example".into(), "shop.example".into()],
                 revisit: false,
-                revisit_days: 365,
+                revisit_every_days: 365,
                 revisit_secs: 600,
+                revisit_page: RevisitPick::LatestNoQuery,
                 idle_only: true,
             }
         );
@@ -1092,7 +1194,7 @@ mod tests {
         let wild = NoiseSettings {
             interval_secs: 1,
             share_percent: 101,
-            revisit_days: 0,
+            revisit_every_days: 0,
             revisit_secs: 9_999,
             ..NoiseSettings::default()
         }
@@ -1234,11 +1336,108 @@ mod tests {
     }
 
     #[test]
-    fn noise_12_clear_empties_the_vault_and_its_revisit_list() {
+    fn noise_12_clear_removes_every_ad_and_keeps_revisit_dates() {
         let mut v = sample();
+        v.revisited("news.example", 5, &|_| true);
         v.clear();
-        assert!(v.ads().is_empty() && v.pages().is_empty());
-        assert_eq!(v.due_revisit(i64::MAX / 2, 1), None);
+        assert!(v.ads().is_empty());
+        assert_eq!(v.revisits().get("news.example"), Some(&5), "dates kept");
+    }
+
+    const D: i64 = DAY_MS;
+
+    #[test]
+    fn noise_13_each_site_in_history_is_due_days_after_its_last_visit_or_revisit() {
+        let mut v = Vault::default();
+        let history = [
+            ("https://a.example/x", 10 * D),
+            ("https://a.example/y", 12 * D),
+            ("https://b.example/", 11 * D),
+            ("http://c.example/", 20 * D),
+            ("rusty://vault", 1),
+            ("not a url", 1),
+        ];
+        let due = v.due_revisits(&history, 1, RevisitPick::Latest, &|_| false);
+        let got: Vec<(&str, &str, i64)> = due
+            .iter()
+            .map(|d| (d.host.as_str(), d.page.as_str(), d.due_at))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("b.example", "https://b.example/", 12 * D),
+                ("a.example", "https://a.example/y", 13 * D),
+                ("c.example", "http://c.example/", 21 * D),
+            ],
+            "one per host, its latest page, soonest first"
+        );
+        // A completed revisit moves that site's date; old page-keyed entries are pruned.
+        v.revisited("b.example", 15 * D, &|h| h != "https://old.example/");
+        let due = v.due_revisits(&history, 7, RevisitPick::Latest, &|_| false);
+        assert_eq!(due[0].host, "a.example");
+        assert_eq!(due[0].due_at, 19 * D);
+        assert_eq!(due[1].due_at, 22 * D, "b: revisit at 15 + 7");
+        // Skipped sites are left out.
+        let due = v.due_revisits(&history, 1, RevisitPick::Latest, &|h| h == "a.example");
+        assert!(due.iter().all(|d| d.host != "a.example"));
+    }
+
+    #[test]
+    fn noise_13_the_revisit_page_setting_picks_latest_no_query_or_home() {
+        let newest_first = [
+            "https://a.example/logout?token=1",
+            "https://a.example/news/1",
+            "https://a.example/",
+        ];
+        assert_eq!(
+            revisit_page(&newest_first, RevisitPick::Latest).as_deref(),
+            Some("https://a.example/logout?token=1")
+        );
+        assert_eq!(
+            revisit_page(&newest_first, RevisitPick::LatestNoQuery).as_deref(),
+            Some("https://a.example/news/1")
+        );
+        assert_eq!(
+            revisit_page(&["https://a.example/p?q=1#f"], RevisitPick::LatestNoQuery).as_deref(),
+            Some("https://a.example/"),
+            "none without a query: the home page"
+        );
+        assert_eq!(
+            revisit_page(&newest_first, RevisitPick::Home).as_deref(),
+            Some("https://a.example/")
+        );
+        assert_eq!(revisit_page(&[], RevisitPick::Latest), None);
+    }
+
+    #[test]
+    fn noise_17_an_old_revisit_days_value_is_ignored_and_one_day_applies() {
+        let old: NoiseSettings =
+            serde_json::from_str(r#"{"revisit_days": 7, "click": true}"#).expect("old");
+        assert_eq!(old.revisit_every_days, 1);
+        assert_eq!(old.revisit_page, RevisitPick::Latest);
+        let v: Vault = serde_json::from_str(r#"{"ads": [], "pages": {"https://a.example/": 5}}"#)
+            .expect("old vault");
+        assert_eq!(v.revisits().len(), 1, "read, and pruned at the next stamp");
+    }
+
+    #[test]
+    fn noise_21_waiting_ads_are_listed_in_click_order() {
+        let mut v = Vault::default();
+        for i in 0..3 {
+            record(
+                &mut v,
+                "https://news.example/",
+                vec![found(&format!("https://ads.example/{i}"), None, None)],
+                i,
+            );
+        }
+        let first = v.ads()[0].id;
+        v.clicked(first, Err(ClickError::Failed("x".into())), 5);
+        let second = v.ads()[1].id;
+        v.clicked(second, Ok(()), 6);
+        let order: Vec<&str> = v.waiting().iter().map(|a| a.link.as_str()).collect();
+        assert_eq!(order, ["https://ads.example/2", "https://ads.example/0"]);
+        assert_eq!(v.next_click().map(|n| n.1).as_deref(), Some(order[0]));
     }
 
     #[test]
@@ -1273,7 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn noise_03_past_1000_ads_the_oldest_goes_and_its_page_with_it() {
+    fn noise_03_past_1000_ads_the_oldest_goes() {
         let mut v = Vault::default();
         record(
             &mut v,
@@ -1290,7 +1489,6 @@ mod tests {
             );
         }
         assert_eq!(v.ads().len(), MAX_ADS);
-        assert!(v.pages().contains_key("https://old.example/"));
         record(
             &mut v,
             "https://news.example/",
@@ -1303,11 +1501,7 @@ mod tests {
             v.ads().last().map(|a| a.link.as_str()),
             Some("https://ads.example/new")
         );
-        assert!(
-            !v.pages().contains_key("https://old.example/"),
-            "its page went with it"
-        );
-        assert_eq!(v.pages().len(), 1);
+        assert!(v.ads().iter().all(|a| a.page != "https://old.example/"));
     }
 
     #[test]

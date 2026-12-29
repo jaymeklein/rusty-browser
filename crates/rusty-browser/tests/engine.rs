@@ -41,7 +41,7 @@ mod windows_only {
         unsafe { OleInitialize(None).expect("OleInitialize") };
         let scenarios: [Scenario; 30] = [
             (
-                "NOISE-10 NOISE-11 NOISE-12 the Ad Vault page shows the totals, the three maps and the ads, and sends Clear",
+                "NOISE-10 NOISE-11 NOISE-12 NOISE-21 the Ad Vault page shows the totals, the queues waiting to be clicked and to revisit, the three maps and the ads, and sends Clear",
                 noise_10,
             ),
             (
@@ -547,7 +547,7 @@ mod windows_only {
         let (_, shown) = wait_ipc(&rx, view, "the shown ad noise settings")?;
         expect(
             shown,
-            "click=true|interval=30|share=100|never=news.example,shop.example|revisit=true|days=7|revisitSecs=60|idle=false\
+            "click=true|interval=30|share=100|never=news.example,shop.example|revisit=true|days=1|revisitSecs=60|revisitPage=latest|idle=false\
              |Seconds between clicks must be between 5 and 3600",
         )?;
         engine.eval(
@@ -558,7 +558,16 @@ mod windows_only {
         expect(sent, r#"{"cmd":"setNoise","key":"interval","value":"45"}"#)?;
         engine.eval(view, "document.getElementById('noise-idle').click()");
         let (_, sent) = wait_ipc(&rx, view, "the idle change")?;
-        expect(sent, r#"{"cmd":"setNoise","key":"idle","value":"true"}"#)
+        expect(sent, r#"{"cmd":"setNoise","key":"idle","value":"true"}"#)?;
+        engine.eval(
+            view,
+            "const p = document.getElementById('noise-revisit-page'); p.value = 'home'; p.dispatchEvent(new Event('change', { bubbles: true }))",
+        );
+        let (_, sent) = wait_ipc(&rx, view, "the revisit page change")?;
+        expect(
+            sent,
+            r#"{"cmd":"setNoise","key":"revisitPage","value":"home"}"#,
+        )
     }
 
     fn noise_10() -> Outcome {
@@ -589,8 +598,25 @@ mod windows_only {
             ],
             clicked: 1,
             sites: 1,
+            waiting: vec![row("https://ads.example/3", "waiting", None)],
+            next_click_at: Some(1_700_000_090_000),
+            due: vec![ipc::DueRow {
+                site: "shop.example".into(),
+                page: "https://shop.example/".into(),
+                due_at: 1_700_086_400_000,
+            }],
+            revisits_on: true,
         };
         engine.eval(view, &ipc::reply_script(&reply));
+        engine.eval(
+            view,
+            "const q = (id) => document.getElementById(id); window.ipc.postMessage([q('next-click').textContent.replace(/Next click .+/, 'Next click <time>'), ...[...q('waiting').children, ...q('due').children].map(li => [...li.children].filter(c => c.className !== 'time').map(c => c.textContent).join(' / ')), q('revisits-off').hidden].join('|'))",
+        );
+        let (_, queues) = wait_ipc(&rx, view, "the shown queues")?;
+        expect(
+            queues,
+            "Next click <time>|news.example / https://ads.example/3|shop.example / https://shop.example/|true",
+        )?;
         engine.eval(
             view,
             "window.ipc.postMessage([totals.textContent, ...[...document.querySelectorAll('pre.map')].map(p => p.textContent), ...[...rows.children].map(li => [...li.children].slice(1).map(c => c.textContent.replace(/^clicked .+/, 'clicked <time>')).join(' / '))].join('|'))",

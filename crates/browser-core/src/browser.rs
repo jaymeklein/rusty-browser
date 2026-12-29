@@ -615,14 +615,13 @@ impl Browser {
                     let secs = self.settings.noise.revisit_secs;
                     let view = ViewId(self.next_id());
                     out.engine.create(view, ViewKind::Revisit, &url);
-                    self.vault.set_revisiting(Some(url.clone()));
                     self.revisit = Some((view, url, now));
                     self.revisit_at = now + i64::from(secs) * 1000;
                     out.shell.wake_in(secs * 1000);
                 } else if !ok {
-                    // A page on a local address is never revisited; the next one is tried.
-                    self.vault.drop_page(&url);
-                    self.dirty.insert(StoreId::Vault);
+                    // A page on a local address is not revisited now; its site is tried again
+                    // after "Days before revisit", and the next one goes now.
+                    self.stamp_revisit(&url, out.clock.unix_ms());
                     self.revisit_next(out);
                 }
                 return;
@@ -902,10 +901,8 @@ impl Browser {
             }
             out.engine.destroy(view);
             self.revisit = None;
-            self.vault.set_revisiting(None);
             if noise.revisit {
-                self.vault.revisited(&page, now);
-                self.dirty.insert(StoreId::Vault);
+                self.stamp_revisit(&page, now);
             }
         }
         if !noise.revisit || self.checking.is_some() {
@@ -919,16 +916,48 @@ impl Browser {
         if noise.idle_only && out.shell.idle_ms() < crate::noise::IDLE_MS {
             return;
         }
-        while let Some(page) = self.vault.due_revisit(now, noise.revisit_days) {
-            if !crate::noise::click_url_ok(&page) {
-                self.vault.drop_page(&page);
-                self.dirty.insert(StoreId::Vault);
-                continue;
-            }
-            self.checking = Some(page.clone());
-            out.jobs.check_public(page);
-            return;
+        if let Some(due) = self.due_revisits().into_iter().find(|d| d.due_at <= now) {
+            self.checking = Some(due.page.clone());
+            out.jobs.check_public(due.page);
         }
+    }
+
+    /// Every site of history with its page to revisit and when, soonest first (NOISE-13).
+    /// Paused hosts, sites never clicked and local addresses are left out (design R11).
+    fn due_revisits(&self) -> Vec<crate::noise::DueRevisit> {
+        let entries = self.history.query("");
+        let history: Vec<(&str, i64)> = entries
+            .iter()
+            .map(|e| (e.url.as_str(), e.last_visit))
+            .collect();
+        let noise = &self.settings.noise;
+        let paused = &self.settings.paused_hosts;
+        let skip = |host: &str| {
+            paused.contains(host)
+                || noise.never(host)
+                || !crate::noise::click_url_ok(&format!("https://{host}/"))
+        };
+        self.vault.due_revisits(
+            &history,
+            noise.revisit_every_days,
+            noise.revisit_page,
+            &skip,
+        )
+    }
+
+    /// Stamp the site of `page` as revisited at `now` (NOISE-13, NOISE-15).
+    fn stamp_revisit(&mut self, page: &str, now: i64) {
+        let Some(host) = crate::noise::host_of(page) else {
+            return;
+        };
+        let known: std::collections::BTreeSet<String> = self
+            .history
+            .query("")
+            .iter()
+            .filter_map(|e| crate::noise::host_of(&e.url))
+            .collect();
+        self.vault.revisited(&host, now, &|h| known.contains(h));
+        self.dirty.insert(StoreId::Vault);
     }
 
     pub fn policy(&self) -> MemoryPolicy {
@@ -1076,7 +1105,7 @@ impl Browser {
             Command::ClearVault => {
                 if out
                     .shell
-                    .confirm("Clear the Ad Vault? Its ads and the pages to revisit are removed.")
+                    .confirm("Remove every collected ad from the vault? Revisits keep their dates.")
                 {
                     self.vault.clear();
                     self.dirty.insert(StoreId::Vault);
@@ -1322,29 +1351,36 @@ impl Browser {
     /// The Ad Vault page: newest first, with the maps and totals (NOISE-10, NOISE-11).
     fn vault_reply(&self, now: i64) -> Reply {
         use crate::noise::State;
-        let rows = self
-            .vault
-            .ads()
-            .iter()
-            .rev()
-            .map(|a| ipc::VaultRow {
-                site: a.site.clone(),
-                text: a.text.clone(),
-                image: a.image.clone(),
-                link: a.link.clone(),
-                found_at: a.found_at,
-                state: match a.state {
-                    State::Clicked(_) => "clicked",
-                    State::Waiting => "waiting",
-                    State::NotSelected | State::Excluded => "not clicked",
-                    State::Failed => "failed",
-                    State::Skipped => "skipped: local address",
-                }
-                .to_owned(),
-                clicked_at: match a.state {
-                    State::Clicked(at) => Some(at),
-                    _ => None,
-                },
+        let row = |a: &crate::noise::Ad| ipc::VaultRow {
+            site: a.site.clone(),
+            text: a.text.clone(),
+            image: a.image.clone(),
+            link: a.link.clone(),
+            found_at: a.found_at,
+            state: match a.state {
+                State::Clicked(_) => "clicked",
+                State::Waiting => "waiting",
+                State::NotSelected | State::Excluded => "not clicked",
+                State::Failed => "failed",
+                State::Skipped => "skipped: local address",
+            }
+            .to_owned(),
+            clicked_at: match a.state {
+                State::Clicked(at) => Some(at),
+                _ => None,
+            },
+        };
+        let rows = self.vault.ads().iter().rev().map(row).collect();
+        let waiting = self.vault.waiting().into_iter().map(row).collect();
+        let noise = &self.settings.noise;
+        let next_click_at = noise.click.then(|| self.click_at.max(now));
+        let due = self
+            .due_revisits()
+            .into_iter()
+            .map(|d| ipc::DueRow {
+                site: d.host,
+                page: d.page,
+                due_at: d.due_at,
             })
             .collect();
         let (clicked, sites) = self.vault.totals();
@@ -1353,6 +1389,10 @@ impl Browser {
             maps: self.vault.maps(now).to_vec(),
             clicked,
             sites,
+            waiting,
+            next_click_at,
+            due,
+            revisits_on: noise.revisit,
         }
     }
 
@@ -3505,36 +3545,32 @@ mod tests {
         (b, rig)
     }
 
+    /// The user visited `url` now (a tab's load put it in history).
+    fn visited(b: &mut Browser, rig: &Rig, url: &str) {
+        let at = crate::ports::Clock::unix_ms(&rig.clock);
+        b.history.record(url, "page", at);
+    }
+
     #[test]
-    fn noise_13_a_page_is_revisited_hidden_for_60_s_after_7_days_one_at_a_time() {
+    fn noise_13_a_visited_site_is_revisited_hidden_for_60_s_a_day_later_one_at_a_time() {
         let (mut b, mut rig) = revisiting();
-        ads_on(
-            &mut b,
-            &mut rig,
-            "https://a.example/",
-            &["https://ads.example/1"],
-        );
+        visited(&mut b, &rig, "https://a.example/x");
         rig.clock.advance(Duration::from_secs(1));
-        ads_on(
-            &mut b,
-            &mut rig,
-            "https://b.example/",
-            &["https://ads.example/2"],
-        );
-        rig.clock.advance(DAY * 7 - Duration::from_secs(2));
+        visited(&mut b, &rig, "https://b.example/");
+        rig.clock.advance(DAY - Duration::from_secs(2));
         b.handle(AppEvent::Tick, &mut rig.ports());
-        assert!(rig.jobs.public_checks.is_empty(), "not 7 days yet");
+        assert!(rig.jobs.public_checks.is_empty(), "not a day yet");
         rig.clock.advance(Duration::from_secs(1));
         b.handle(AppEvent::Tick, &mut rig.ports());
         assert_eq!(
             rig.jobs.public_checks,
-            ["https://a.example/"],
-            "the oldest due first"
+            ["https://a.example/x"],
+            "the oldest due first, its latest page"
         );
-        public(&mut b, &mut rig, "https://a.example/", true);
+        public(&mut b, &mut rig, "https://a.example/x", true);
         let open = revisit_views(&rig);
         assert_eq!(open.len(), 1);
-        assert_eq!(rig.engine.views[&open[0]].loads, ["https://a.example/"]);
+        assert_eq!(rig.engine.views[&open[0]].loads, ["https://a.example/x"]);
         let tabs = b.tabs().len();
         assert!(b.tabs().iter().all(|t| t.view != Some(open[0])), "no tab");
         assert_eq!(rig.shell.wakes.last(), Some(&60_000));
@@ -3546,12 +3582,13 @@ mod tests {
         b.handle(AppEvent::Tick, &mut rig.ports());
         assert!(revisit_views(&rig).is_empty(), "closed after 60 s");
         assert_eq!(
-            b.vault().pages()["https://a.example/"],
-            crate::fakes::FAKE_EPOCH_MS + (DAY * 7).as_millis() as i64 + 60_000
+            b.vault().revisits()["a.example"],
+            crate::ports::Clock::unix_ms(&rig.clock)
         );
-        assert_eq!(rig.jobs.public_checks.len(), 2, "then the next due page");
+        assert_eq!(rig.jobs.public_checks.len(), 2, "then the next due site");
         assert_eq!(rig.jobs.public_checks[1], "https://b.example/");
-        assert_eq!(b.tabs().len(), tabs);
+        assert_eq!(b.tabs().len(), tabs, "and the revisit added no history");
+        assert!(b.history.get("https://a.example/x").is_some());
         // Ads found during a revisit are recorded like any others.
         public(&mut b, &mut rig, "https://b.example/", true);
         ads_on(
@@ -3569,23 +3606,48 @@ mod tests {
     }
 
     #[test]
-    fn noise_13_no_revisit_while_off_and_a_page_on_a_local_address_is_dropped() {
+    fn noise_13_paused_never_clicked_and_local_sites_are_not_revisited() {
+        let (mut b, mut rig) = revisiting();
+        let mut settings = b.settings().clone();
+        settings.paused_hosts.insert("paused.example".into());
+        settings.noise.never_click = vec!["never.example".into()];
+        b.set_settings(settings);
+        for url in [
+            "https://paused.example/",
+            "https://www.never.example/",
+            "http://192.168.0.1/",
+            "http://localhost:8080/",
+            "https://ok.example/",
+        ] {
+            visited(&mut b, &rig, url);
+        }
+        rig.clock.advance(DAY * 2);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.public_checks, ["https://ok.example/"]);
+    }
+
+    #[test]
+    fn noise_13_the_revisit_page_setting_picks_the_page_loaded() {
+        let (mut b, mut rig) = revisiting();
+        let mut settings = b.settings().clone();
+        settings.noise.revisit_page = crate::noise::RevisitPick::LatestNoQuery;
+        b.set_settings(settings);
+        visited(&mut b, &rig, "https://a.example/news");
+        rig.clock.advance(Duration::from_secs(1));
+        visited(&mut b, &rig, "https://a.example/logout?token=1");
+        rig.clock.advance(DAY);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.public_checks, ["https://a.example/news"]);
+    }
+    #[test]
+    fn noise_13_no_revisit_while_off_and_a_site_refused_as_local_waits_its_days() {
         let (mut b, mut rig) = revisiting();
         let mut settings = b.settings().clone();
         settings.noise.revisit = false;
         b.set_settings(settings);
-        ads_on(
-            &mut b,
-            &mut rig,
-            "https://a.example/",
-            &["https://ads.example/1"],
-        );
-        ads_on(
-            &mut b,
-            &mut rig,
-            "https://b.example/",
-            &["https://ads.example/2"],
-        );
+        visited(&mut b, &rig, "https://a.example/");
+        rig.clock.advance(Duration::from_secs(1));
+        visited(&mut b, &rig, "https://b.example/");
         rig.clock.advance(DAY * 30);
         b.handle(AppEvent::Tick, &mut rig.ports());
         assert!(rig.jobs.public_checks.is_empty(), "revisits off");
@@ -3596,29 +3658,24 @@ mod tests {
         assert_eq!(rig.jobs.public_checks, ["https://a.example/"]);
         public(&mut b, &mut rig, "https://a.example/", false);
         assert!(revisit_views(&rig).is_empty(), "never opened");
-        assert!(
-            !b.vault().pages().contains_key("https://a.example/"),
-            "dropped"
+        assert_eq!(
+            b.vault().revisits()["a.example"],
+            crate::ports::Clock::unix_ms(&rig.clock),
+            "tried again after its days"
         );
         assert_eq!(
             rig.jobs.public_checks[1], "https://b.example/",
             "the next is tried"
         );
     }
-
     #[test]
     fn noise_14_only_when_idle_waits_for_2_minutes_without_input() {
         let (mut b, mut rig) = revisiting();
         let mut settings = b.settings().clone();
         settings.noise.idle_only = true;
         b.set_settings(settings);
-        ads_on(
-            &mut b,
-            &mut rig,
-            "https://a.example/",
-            &["https://ads.example/1"],
-        );
-        rig.clock.advance(DAY * 8);
+        visited(&mut b, &rig, "https://a.example/");
+        rig.clock.advance(DAY * 2);
         rig.shell.idle_ms = 119_999;
         b.handle(AppEvent::Tick, &mut rig.ports());
         assert!(rig.jobs.public_checks.is_empty(), "in use");
@@ -3626,32 +3683,42 @@ mod tests {
         b.handle(AppEvent::Tick, &mut rig.ports());
         assert_eq!(rig.jobs.public_checks, ["https://a.example/"], "idle");
     }
-
     #[test]
     fn noise_15_a_revisit_cut_short_by_closing_stays_due_at_the_next_start() {
         let (mut b, mut rig) = revisiting();
+        visited(&mut b, &rig, "https://a.example/");
+        rig.clock.advance(DAY * 2);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        public(&mut b, &mut rig, "https://a.example/", true);
+        rig.clock.advance(Duration::from_secs(5));
+        // The revisit finds an ad, which saves the vault mid-revisit.
         ads_on(
             &mut b,
             &mut rig,
             "https://a.example/",
             &["https://ads.example/1"],
         );
-        rig.clock.advance(DAY * 8);
-        b.handle(AppEvent::Tick, &mut rig.ports());
-        public(&mut b, &mut rig, "https://a.example/", true);
-        rig.clock.advance(Duration::from_secs(20));
+        rig.clock.advance(Duration::from_secs(15));
         b.handle(AppEvent::Tick, &mut rig.ports());
         assert_eq!(revisit_views(&rig).len(), 1);
         // The browser closes here: what was saved is what the next start reads.
         let saved: crate::noise::Vault =
             serde_json::from_value(rig.storage.json("vault.json")).expect("vault");
+        assert!(saved.revisits().is_empty(), "not stamped mid-revisit");
         let (mut again, mut rig2) = revisiting();
         again.set_vault(saved);
-        rig2.clock.advance(DAY * 8 + Duration::from_secs(20));
+        visited(&mut again, &rig2, "https://a.example/");
+        rig2.clock.advance(DAY * 2);
         again.handle(AppEvent::Tick, &mut rig2.ports());
         assert_eq!(rig2.jobs.public_checks, ["https://a.example/"], "still due");
+        // A revisit that completes stamps it.
+        rig.clock.advance(Duration::from_secs(40));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(
+            b.vault().revisits()["a.example"],
+            crate::ports::Clock::unix_ms(&rig.clock)
+        );
     }
-
     #[test]
     fn noise_10_the_ad_vault_opens_from_the_menu_and_lists_ads_newest_first_with_their_state() {
         let (mut b, mut rig) = started();
@@ -3726,7 +3793,7 @@ mod tests {
     }
 
     #[test]
-    fn noise_12_clear_vault_asks_first_then_empties_it_and_its_revisits() {
+    fn noise_12_clear_vault_asks_first_then_removes_every_ad_and_keeps_revisit_dates() {
         let (mut b, mut rig) = started();
         ads_on(
             &mut b,
@@ -3734,6 +3801,8 @@ mod tests {
             "https://news.example/",
             &["https://ads.example/1"],
         );
+        visited(&mut b, &rig, "https://news.example/");
+        b.vault.revisited("news.example", 7, &|_| true);
         act(&mut b, &mut rig, Action::OpenPage(Page::Vault));
         rig.shell.confirm_answer = false;
         ipc(
@@ -3742,7 +3811,10 @@ mod tests {
             &Page::Vault.serve_url(),
             r#"{"cmd":"clearVault"}"#,
         );
-        assert_eq!(rig.shell.confirms.len(), 1);
+        assert_eq!(
+            rig.shell.confirms,
+            ["Remove every collected ad from the vault? Revisits keep their dates."]
+        );
         assert_eq!(b.vault().ads().len(), 1, "kept when not confirmed");
         rig.shell.confirm_answer = true;
         let view = ipc(
@@ -3751,67 +3823,68 @@ mod tests {
             &Page::Vault.serve_url(),
             r#"{"cmd":"clearVault"}"#,
         );
-        assert!(b.vault().ads().is_empty() && b.vault().pages().is_empty());
+        assert!(b.vault().ads().is_empty());
         assert_eq!(last_reply(&rig, view)["rows"], serde_json::json!([]));
         let saved = rig.storage.json("vault.json");
         assert_eq!(
-            (saved["ads"].clone(), saved["pages"].clone()),
-            (serde_json::json!([]), serde_json::json!({}))
+            (saved["ads"].clone(), saved["revisited"].clone()),
+            (
+                serde_json::json!([]),
+                serde_json::json!({"news.example": 7})
+            )
         );
     }
 
     #[test]
-    fn noise_15_ads_found_during_a_revisit_cut_short_do_not_stamp_its_page() {
-        let (mut b, mut rig) = revisiting();
+    fn noise_21_the_vault_lists_ads_waiting_to_be_clicked_and_sites_to_revisit() {
+        let (mut b, mut rig) = started();
         ads_on(
             &mut b,
             &mut rig,
-            "https://a.example/",
-            &["https://ads.example/1"],
+            "https://news.example/",
+            &["https://ads.example/1", "https://ads.example/2"],
         );
-        let stamped = b.vault().pages()["https://a.example/"];
-        rig.clock.advance(DAY * 8);
-        b.handle(AppEvent::Tick, &mut rig.ports());
-        public(&mut b, &mut rig, "https://a.example/", true);
-        // The revisit finds the ad again (a day later, so it is recorded), and the vault is saved.
-        rig.clock.advance(Duration::from_secs(5));
-        ads_on(
+        visited(&mut b, &rig, "https://news.example/a");
+        rig.clock.advance(Duration::from_secs(1));
+        visited(&mut b, &rig, "https://shop.example/");
+        act(&mut b, &mut rig, Action::OpenPage(Page::Vault));
+        let view = ipc(
             &mut b,
             &mut rig,
-            "https://a.example/",
-            &["https://ads.example/1"],
+            &Page::Vault.serve_url(),
+            r#"{"cmd":"getVault"}"#,
         );
-        assert_eq!(b.vault().ads().len(), 2, "recorded like any other");
-        rig.clock.advance(Duration::from_secs(15));
-        b.handle(AppEvent::Tick, &mut rig.ports());
-        let saved: crate::noise::Vault =
-            serde_json::from_value(rig.storage.json("vault.json")).expect("vault");
+        let reply = last_reply(&rig, view);
+        let waiting: Vec<&str> = reply["waiting"]
+            .as_array()
+            .expect("waiting")
+            .iter()
+            .map(|r| r["link"].as_str().unwrap_or(""))
+            .collect();
+        // The first ad's click is in flight; the second waits for the next turn.
+        assert_eq!(waiting, ["https://ads.example/1", "https://ads.example/2"]);
+        assert!(reply["nextClickAt"].as_i64().is_some());
+        let at = crate::fakes::FAKE_EPOCH_MS;
         assert_eq!(
-            saved.pages()["https://a.example/"],
-            stamped,
-            "not stamped mid-revisit"
+            reply["due"],
+            serde_json::json!([
+                {"site": "news.example", "page": "https://news.example/a", "dueAt": at + DAY.as_millis() as i64},
+                {"site": "shop.example", "page": "https://shop.example/", "dueAt": at + 1_000 + DAY.as_millis() as i64},
+            ])
         );
-        // Closed here: the next start finds it still due.
-        let (mut again, mut rig2) = revisiting();
-        again.set_vault(saved);
-        rig2.clock.advance(DAY * 8 + Duration::from_secs(20));
-        again.handle(AppEvent::Tick, &mut rig2.ports());
-        assert_eq!(rig2.jobs.public_checks, ["https://a.example/"]);
-        // A revisit that completes stamps it, and a normal load afterwards does too.
-        rig.clock.advance(Duration::from_secs(40));
-        b.handle(AppEvent::Tick, &mut rig.ports());
-        let done = crate::ports::Clock::unix_ms(&rig.clock);
-        assert_eq!(b.vault().pages()["https://a.example/"], done);
-        rig.clock.advance(DAY * 2);
-        ads_on(
+        assert_eq!(reply["revisitsOn"], true);
+        let mut settings = b.settings().clone();
+        settings.noise.click = false;
+        b.set_settings(settings);
+        let view = ipc(
             &mut b,
             &mut rig,
-            "https://a.example/",
-            &["https://ads.example/1"],
+            &Page::Vault.serve_url(),
+            r#"{"cmd":"getVault"}"#,
         );
         assert_eq!(
-            b.vault().pages()["https://a.example/"],
-            crate::ports::Clock::unix_ms(&rig.clock)
+            last_reply(&rig, view)["nextClickAt"],
+            serde_json::Value::Null
         );
     }
 
@@ -3891,7 +3964,7 @@ mod tests {
             reply["settings"],
             serde_json::json!({
                 "click": true, "interval_secs": 30, "share_percent": 100, "never_click": [],
-                "revisit": true, "revisit_days": 7, "revisit_secs": 60, "idle_only": false
+                "revisit": true, "revisit_every_days": 1, "revisit_secs": 60, "revisit_page": "latest", "idle_only": false
             })
         );
         ipc(

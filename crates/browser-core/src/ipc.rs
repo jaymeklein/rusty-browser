@@ -68,6 +68,15 @@ pub struct VaultRow {
     pub clicked_at: Option<i64>,
 }
 
+/// One site due for a revisit, as the vault lists it (NOISE-21).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DueRow {
+    pub site: String,
+    pub page: String,
+    pub due_at: i64,
+}
+
 /// One installed extension as the extensions page shows it (EXTM-01).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExtensionRow {
@@ -149,13 +158,21 @@ pub enum Reply {
         /// The last save was applied.
         saved: bool,
     },
-    /// The Ad Vault page (NOISE-10, NOISE-11).
+    /// The Ad Vault page (NOISE-10, NOISE-11, NOISE-21).
+    #[serde(rename_all = "camelCase")]
     Vault {
         rows: Vec<VaultRow>,
         /// The three ASCII maps.
         maps: Vec<String>,
         clicked: usize,
         sites: usize,
+        /// "Waiting to be clicked", in click order (NOISE-21).
+        waiting: Vec<VaultRow>,
+        /// When the next click is due; `None` while clicking is off.
+        next_click_at: Option<i64>,
+        /// "Sites to revisit", soonest first (NOISE-21).
+        due: Vec<DueRow>,
+        revisits_on: bool,
     },
     /// The "Ad noise" section of the settings page (NOISE-17).
     Noise {

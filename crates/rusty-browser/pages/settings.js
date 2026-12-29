@@ -79,7 +79,8 @@
     field('share').value = String(s.share_percent);
     if (document.activeElement !== field('never')) field('never').value = s.never_click.join('\n');
     field('revisit').checked = s.revisit;
-    field('days').value = String(s.revisit_days);
+    field('days').value = String(s.revisit_every_days);
+    field('revisitPage').value = s.revisit_page;
     field('revisitSecs').value = String(s.revisit_secs);
     field('idle').checked = s.idle_only;
     noiseResult.className = reply.error ? 'error' : '';

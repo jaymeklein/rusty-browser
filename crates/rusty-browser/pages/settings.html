@@ -48,9 +48,15 @@
   <input id="noise-days" data-key="days" inputmode="numeric" autocomplete="off">
   <label for="noise-revisit-secs">Seconds per revisit</label>
   <input id="noise-revisit-secs" data-key="revisitSecs" inputmode="numeric" autocomplete="off">
+  <label for="noise-revisit-page">Revisit page</label>
+  <select id="noise-revisit-page" data-key="revisitPage">
+    <option value="latest">Latest page</option>
+    <option value="latestNoQuery">Latest page without query</option>
+    <option value="home">Home page</option>
+  </select>
   <label for="noise-idle">Only when idle</label>
   <input id="noise-idle" data-key="idle" type="checkbox">
-  <p class="hint">Revisits reopen a page where ads were found, hidden and muted, to collect and click its new ads. "Only when idle" waits for 2 minutes without input.</p>
+  <p class="hint">Revisits reopen a page of each site you visited, hidden and muted, to collect and click its ads. "Only when idle" waits for 2 minutes without input.</p>
   <span id="noise-result" role="status"></span>
 </div>
 </body>
