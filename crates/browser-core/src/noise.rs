@@ -655,7 +655,12 @@ pub fn local_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return local_ip(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
+            let seg = v6.segments();
+            let first = seg[0];
+            // ::a.b.c.d (IPv4-compatible, deprecated) reaches IPv4 on some stacks.
+            if seg[..6].iter().all(|&x| x == 0) && !v6.is_loopback() && !v6.is_unspecified() {
+                return true;
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -664,6 +669,12 @@ pub fn local_ip(ip: IpAddr) -> bool {
                 || (first & 0xffc0) == 0xfec0
                 || first == 0x2001 && v6.segments()[1] == 0x0db8
                 || first == 0x0064 && v6.segments()[1] == 0xff9b
+                // 6to4 (2002::/16) and Teredo (2001::/32) tunnel to an embedded IPv4 address.
+                || first == 0x2002
+                // IETF protocol assignments (2001::/23), Teredo included.
+                || first == 0x2001 && seg[1] < 0x0200
+                // Discard-only (100::/64).
+                || first == 0x0100 && seg[1..4].iter().all(|&x| x == 0)
         }
     }
 }
@@ -937,6 +948,11 @@ mod tests {
             "http://[fd00::1]/",
             "http://[fe80::1]/",
             "http://[::ffff:192.168.1.1]/",
+            "http://[::127.0.0.1]/",
+            "http://[::7f00:1]/",
+            "http://[2002:7f00:1::1]/",
+            "http://[2001:0:4136:e378::1]/",
+            "http://[100::1]/",
             "ftp://ads.example/",
             "javascript:alert(1)",
             "file:///C:/Windows",
@@ -947,6 +963,7 @@ mod tests {
             "https://ads.example/c?id=1",
             "http://8.8.8.8/",
             "https://[2606:4700::1111]/",
+            "https://[2001:4860:4860::8888]/",
         ] {
             assert!(click_url_ok(url), "{url}");
         }

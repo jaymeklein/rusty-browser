@@ -175,7 +175,7 @@ mod windows_only {
                 c2_online,
             ),
             (
-                "FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked, and YouTube plays no ad on a loaded or clicked video",
+                "FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked, and YouTube plays no ad on a loaded or clicked video (weather.com's ad-blocker message is printed)",
                 flt_online,
             ),
         ];
@@ -2338,7 +2338,38 @@ mod windows_only {
         // and which plays an ad without the blocker. The ad fields are printed, not asserted:
         // YouTube's responses vary between runs while no ad plays.
         let clean = ads.contains(" | click /watch") && !ads.contains("ad-showing=true");
+        // weather.com: printed, not asserted. Its Admiral loader shows an "ad blocker" message
+        // when its servers are blocked, and Admiral itself detects blocked ads when they are not;
+        // a known limitation, not a FLT-19 trace (2026-12-29 diagnosis).
+        engine.navigate(view, "https://weather.com/");
+        wait_for(&rx, view, "weather.com", |e| {
+            matches!(e, EngineEvent::LoadFinished { .. })
+        })?;
+        let walls = ad_block_walls(&page_text(&mut engine, &rx, view, 20)?);
+        println!("    weather.com ad-blocker messages: {walls:?}");
         expect(clean.to_string(), "true")
+    }
+
+    /// The lines of a page's text that ask about an ad blocker.
+    fn ad_block_walls(text: &str) -> Vec<String> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| {
+                let l = l.to_lowercase();
+                [
+                    "ad block",
+                    "adblock",
+                    "ad-block",
+                    "ad blocker",
+                    "disable your ad",
+                    "allowlist",
+                    "whitelist",
+                ]
+                .iter()
+                .any(|k| l.contains(k))
+            })
+            .map(|l| l.chars().take(160).collect())
+            .collect()
     }
 
     const YOUTUBE: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
