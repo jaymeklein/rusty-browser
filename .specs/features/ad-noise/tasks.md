@@ -1,6 +1,6 @@
 # Ad Noise Tasks
 
-**Approved**: pending
+**Approved**: 2026-12-28 - user: "Approve the tasks"
 **Slice gate**: `bash scripts/test-ids.sh --workspace`
 **Run core**: `bash scripts/test-ids.sh -p crx -p browser-core`
 **Run app**: `bash scripts/test-ids.sh -p rusty-browser`
