@@ -615,6 +615,7 @@ impl Browser {
                     let secs = self.settings.noise.revisit_secs;
                     let view = ViewId(self.next_id());
                     out.engine.create(view, ViewKind::Revisit, &url);
+                    self.vault.set_revisiting(Some(url.clone()));
                     self.revisit = Some((view, url, now));
                     self.revisit_at = now + i64::from(secs) * 1000;
                     out.shell.wake_in(secs * 1000);
@@ -901,6 +902,7 @@ impl Browser {
             }
             out.engine.destroy(view);
             self.revisit = None;
+            self.vault.set_revisiting(None);
             if noise.revisit {
                 self.vault.revisited(&page, now);
                 self.dirty.insert(StoreId::Vault);
@@ -3755,6 +3757,124 @@ mod tests {
         assert_eq!(
             (saved["ads"].clone(), saved["pages"].clone()),
             (serde_json::json!([]), serde_json::json!({}))
+        );
+    }
+
+    #[test]
+    fn noise_15_ads_found_during_a_revisit_cut_short_do_not_stamp_its_page() {
+        let (mut b, mut rig) = revisiting();
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://a.example/",
+            &["https://ads.example/1"],
+        );
+        let stamped = b.vault().pages()["https://a.example/"];
+        rig.clock.advance(DAY * 8);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        public(&mut b, &mut rig, "https://a.example/", true);
+        // The revisit finds the ad again (a day later, so it is recorded), and the vault is saved.
+        rig.clock.advance(Duration::from_secs(5));
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://a.example/",
+            &["https://ads.example/1"],
+        );
+        assert_eq!(b.vault().ads().len(), 2, "recorded like any other");
+        rig.clock.advance(Duration::from_secs(15));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        let saved: crate::noise::Vault =
+            serde_json::from_value(rig.storage.json("vault.json")).expect("vault");
+        assert_eq!(
+            saved.pages()["https://a.example/"],
+            stamped,
+            "not stamped mid-revisit"
+        );
+        // Closed here: the next start finds it still due.
+        let (mut again, mut rig2) = revisiting();
+        again.set_vault(saved);
+        rig2.clock.advance(DAY * 8 + Duration::from_secs(20));
+        again.handle(AppEvent::Tick, &mut rig2.ports());
+        assert_eq!(rig2.jobs.public_checks, ["https://a.example/"]);
+        // A revisit that completes stamps it, and a normal load afterwards does too.
+        rig.clock.advance(Duration::from_secs(40));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        let done = crate::ports::Clock::unix_ms(&rig.clock);
+        assert_eq!(b.vault().pages()["https://a.example/"], done);
+        rig.clock.advance(DAY * 2);
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://a.example/",
+            &["https://ads.example/1"],
+        );
+        assert_eq!(b.vault().pages()["https://a.example/"], crate::ports::Clock::unix_ms(&rig.clock));
+    }
+
+    #[test]
+    fn noise_03_noise_10_a_failed_click_keeps_the_vault_in_found_order() {
+        let (mut b, mut rig) = started();
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/old"],
+        );
+        rig.clock.advance(Duration::from_secs(1));
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/new"],
+        );
+        let old = rig.jobs.clicks[0].0;
+        clicked(
+            &mut b,
+            &mut rig,
+            old,
+            Err(crate::noise::ClickError::Failed("HTTP 503".into())),
+        );
+        let links: Vec<&str> = b.vault().ads().iter().map(|a| a.link.as_str()).collect();
+        assert_eq!(
+            links,
+            ["https://ads.example/old", "https://ads.example/new"]
+        );
+        act(&mut b, &mut rig, Action::OpenPage(Page::Vault));
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            &Page::Vault.serve_url(),
+            r#"{"cmd":"getVault"}"#,
+        );
+        let listed: Vec<String> = last_reply(&rig, view)["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| r["link"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(
+            listed,
+            ["https://ads.example/new", "https://ads.example/old"],
+            "newest first"
+        );
+        // The cap drops the oldest, not the newer one.
+        let mut settings = b.settings().clone();
+        settings.noise.click = false;
+        b.set_settings(settings);
+        for i in 0..999 {
+            ads_on(
+                &mut b,
+                &mut rig,
+                "https://news.example/",
+                &[&format!("https://ads.example/{i}")],
+            );
+        }
+        let links: Vec<&str> = b.vault().ads().iter().map(|a| a.link.as_str()).collect();
+        assert_eq!(links.len(), 1000);
+        assert!(
+            !links.contains(&"https://ads.example/old")
+                && links.contains(&"https://ads.example/new")
         );
     }
 

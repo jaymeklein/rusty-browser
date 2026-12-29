@@ -189,6 +189,10 @@ pub struct Vault {
     ads: Vec<Ad>,
     /// Each page ads came from, with when it was last loaded or revisited.
     pages: BTreeMap<String, i64>,
+    /// The page whose revisit is open: ads found there do not stamp it, so a revisit cut short
+    /// leaves it due (NOISE-15, design R2). Not saved.
+    #[serde(skip)]
+    revisiting: Option<String>,
 }
 
 fn web(url: &str) -> bool {
@@ -284,7 +288,7 @@ impl Vault {
             });
             added += 1;
         }
-        if added > 0 {
+        if added > 0 && self.revisiting.as_deref() != Some(page) {
             self.pages.insert(page.to_owned(), now);
         }
         added
@@ -314,11 +318,19 @@ impl Vault {
     }
 
     /// The oldest ad waiting for its click (NOISE-05).
+    /// Ads keep the order they were found in; one that failed waits behind those with fewer
+    /// attempts (NOISE-18), so retrying never reorders the vault (NOISE-03, NOISE-10).
     pub fn next_click(&self) -> Option<(u64, String)> {
         self.ads
             .iter()
-            .find(|a| a.state == State::Waiting)
+            .filter(|a| a.state == State::Waiting)
+            .min_by_key(|a| a.attempts)
             .map(|a| (a.id, a.link.clone()))
+    }
+
+    /// The revisit of `page` opened, or (`None`) closed (NOISE-15).
+    pub fn set_revisiting(&mut self, page: Option<String>) {
+        self.revisiting = page;
     }
 
     /// Mark a refused click as skipped without trying it (NOISE-08).
@@ -344,9 +356,6 @@ impl Vault {
                 ad.attempts += 1;
                 if ad.attempts >= MAX_ATTEMPTS {
                     ad.state = State::Failed;
-                } else {
-                    let ad = self.ads.remove(at);
-                    self.ads.push(ad);
                 }
             }
         }
