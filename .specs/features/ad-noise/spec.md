@@ -1,6 +1,6 @@
 # Ad Noise Specification
 
-**Approved**: 2026-12-28 - user: "Approve the spec"
+**Approved**: 2026-12-29 - user: "Approve the spec" (reopened for Q17-Q27; first approved 2026-12-28 - user: "Approve the spec")
 
 ## Problem Statement
 
@@ -12,7 +12,9 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 
 - [ ] Collecting ads adds no process: it runs in the hidden companion extension's existing script and worker (filter-lists FLT-18), and clicks run in the shell's own code with no renderer.
 - [ ] The shell process stays at or below 30 MB private bytes with one blank tab and a full vault (1,000 ads), the browser-mvp budget.
-- [ ] On the six pages of `scripts/compare-with-brave.ps1`, the process tree's private memory with ad noise on stays within 5% of the built-in blocker without it.
+- [ ] On the six pages of `scripts/compare-with-brave.ps1`, the process tree's private memory with ad noise on stays within 5% of the built-in blocker without it while no revisit is open: tabs block everything as before (Q26).
+- [ ] While a revisit is open (one page, its ads loading hidden), the process tree grows by at most 300 MB, and returns to within 5% of before once it closes. The measured cost of ads loading hidden was about 155 MB per page (Q26).
+- [ ] The shield widget costs nothing while closed: its page exists only while it is open.
 
 ## Out of Scope
 
@@ -22,16 +24,20 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 | Ad images: storing or loading them | Q9: "Dont store images" |
 | AdNauseam's malware blocklist, vault import and export, notifications, and its own settings | Q2: only the parts chosen are rebuilt |
 | The AdNauseam extension | Q5: "Stop installing it, remove it (Recommended)" |
+| Loading ads in the tabs the user browses | Q26: "Only in the background window (Recommended)" |
+| An estimate of what the clicks cost advertisers | Q25: "Drop the cost estimate" |
+| An icon drawn inside web pages | Q22: the widget opens from the toolbar shield, so pages see nothing |
 
 ## Must never
 
 | # | Must never | Criterion |
 | --- | --- | --- |
-| N1 | A click or a revisit reaches a loopback, private, link-local, carrier-grade NAT, multicast or reserved address, or a local-only hostname | NOISE-08 |
+| N1 | A click or a revisit reaches a loopback, private, link-local, carrier-grade NAT, multicast or reserved address, or a local-only hostname | NOISE-08, NOISE-20 |
 | N2 | A web page records, reads or deletes vault entries, or sees that ads are collected: no element, attribute, global, message or request it can observe | NOISE-01, NOISE-04 |
 | N3 | The vault holds an image or page content: only the text fields NOISE-01 names | NOISE-01 |
 | N4 | Rusty makes an ad click to anything but a recorded ad's link and its redirects, or makes any while clicking is off | NOISE-05, NOISE-09 |
 | N5 | A revisit is seen or heard: no visible window, no tab, no sound | NOISE-13 |
+| N6 | A tab the user browses loads an ad request the lists block, because of ad noise | NOISE-19 |
 
 ## External behavior
 
@@ -48,7 +54,9 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 | Assumption / decision | Chosen default | Rationale | Confirmed? |
 | --- | --- | --- | --- |
 | Clicking defaults | On, every collected ad, at most one click every 30 s; each is a setting | Q6 | y - Q6 |
-| Revisit defaults | On, after 7 days, any time (not only when idle), each page kept open 60 s, one page at a time | Q12, Q13, Q14 | y - Q12, Q13, Q14 |
+| Revisit defaults | On, each visited site at most once a day, any time (not only when idle), each page kept open 60 s, one page at a time | Q12, Q13, Q14, Q27 | y - Q12, Q13, Q14, Q27 |
+| Which page of a site is revisited | The site's most recently visited page in history | Q27's option: "Each site you visited (its last page)" | y - Q27 |
+| "Blocked" on the shield and widget | Requests the lists block in the user's tabs (ads and trackers), not in revisits, where nothing ad-related is blocked | Q20 asks for "how many ads were blocked" | y - Q20, Q26 |
 | A repeated ad | The same ad link on the same page is recorded and clicked at most once in 24 hours | Q15 | y - Q15 |
 | "Ad network" on the maps | The registrable domain of the ad's link (e.g. `doubleclick.net`) | Q16 | y - Q16 |
 | What AdNauseam had collected | Lost when its extension is removed; Rusty's vault starts empty | Q5's option said its collected ads and settings are lost | y - Q5 |
@@ -73,6 +81,17 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 - Q14 Revisit length: "60s, configurable, one original link per 60s" - NOISE-13, NOISE-17
 - Q15 Duplicates: "Once per page per day (Recommended)" - NOISE-02
 - Q16 Network name: "The ad link's domain (Recommended)" - NOISE-11
+- Q17 Same-site links (asked after a live run collected one hidden cnn.com link to cnn.com/affiliates and no ad): "Ignore same-site links (Recommended)" - NOISE-01
+- Q18 Where ads come from (asked after the same run: blocked ad requests never put a click-through link on the page). First answer: "clicking the blocked or load hidden (and then click) make any real difference for who's using or the owner of the ads? If not, click the blocked". After the difference was explained (a real click-through is counted and often charged; a replayed blocked request is at most a stale view): "Load ads hidden, then click" - NOISE-19
+- Q19 Request: "in the advault, list the saved links for future clicks." - NOISE-21
+- Q20 Request: "in the page, show an icon that opens a widget that shows information about the ad blocking + noising, and a counter with how many ads were blocked and how many were clicked." - NOISE-22, NOISE-23, NOISE-24
+- Q21 Future links on rusty://vault: "Ads waiting to be clicked, Pages to revisit" - NOISE-21
+- Q22 Icon place: "Toolbar, merged with 🛡 (Recommended)" - NOISE-22, NOISE-23
+- Q23 Counters: "This page, Today, All time, "Estimate cost of clicks (montly update, getting from official websites)"" - NOISE-24 (the cost estimate: Q25)
+- Q24 Widget contents: "Top blocked domains, Noise status, Quick switches, Filter lists in use" - NOISE-23
+- Q25 Click cost (no ad network publishes its prices; only third-party yearly benchmarks exist): "Drop the cost estimate" - the Q23 cost estimate is out of scope
+- Q26 Where ads load hidden (measured on six sites: blocking 1 ad and 1,039 MB; ads loaded hidden in every tab 9 ads and 1,973 MB): "Only in the background window (Recommended)" - tabs keep blocking everything; Q18 applies to the hidden background view only; NOISE-19, NOISE-13
+- Q27 Which pages the background window reopens: "Visited sites, each once a day (Recommended)" - NOISE-13, NOISE-17
 
 ## User Stories
 
@@ -84,7 +103,7 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 
 **Acceptance Criteria**:
 
-1. **NOISE-01** WHEN Rusty's hiding (site-specific or generic, filter-lists FLT-18, FLT-19) hides an element that is a link, sits inside one, or contains one, whose address is `http` or `https` THEN the system SHALL record one ad in the vault: the page's address, the page's site (registrable domain), the ad's link, the ad's text (at most 200 characters) or else its image's address, and the time found. No image or other page content is stored, and the page observes nothing: no element, attribute, global, message or request.
+1. **NOISE-01** WHEN Rusty's hiding (site-specific or generic, filter-lists FLT-18, FLT-19) hides an element that is a link, sits inside one, or contains one, whose address is `http` or `https` and whose site (registrable domain) is not the page's site THEN the system SHALL record one ad in the vault: the page's address, the page's site (registrable domain), the ad's link, the ad's text (at most 200 characters) or else its image's address, and the time found. No image or other page content is stored, and the page observes nothing: no element, attribute, global, message or request.
 2. **NOISE-02** WHEN an ad with the same link was recorded for the same page less than 24 hours ago THEN the system SHALL not record it again.
 3. **NOISE-03** WHEN recording an ad would put more than 1,000 ads in the vault THEN the system SHALL first drop the oldest ad.
 4. **NOISE-04** WHEN a message claiming to be collected ads reaches the shell without the secret the shell gave the companion extension THEN the system SHALL ignore it.
@@ -120,19 +139,21 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 
 **Independent Test**: Start with AdNauseam in the profile: it is gone from the Extensions menu, the shield works, and an ad request is blocked by Rusty.
 
-### P2: Pages with ads are revisited
+### P2: Visited sites are revisited with their ads
 
-**User Story**: As a user, I want the pages ads came from reopened later out of sight, so their new ads are collected and clicked too.
+**User Story**: As a user, I want the sites I visit reopened out of sight with their ads allowed to load, so real ads are collected and clicked while my tabs stay blocked and light.
 
-**Why P2**: Q7, Q11, Q12.
+**Why P2**: Q7, Q11, Q12, Q18, Q26, Q27.
 
 **Acceptance Criteria**:
 
-1. **NOISE-13** WHILE revisits are on (the default) and a page in the vault was last loaded or revisited at least D days ago (the "Days before revisit" setting, 7 by default) THEN the system SHALL load that page in a hidden, muted web view with no tab, keep it open for S seconds (the "Seconds per revisit" setting, 60 by default), and then close it. One page at a time, oldest due first, starting no more than one page per S seconds. Ads found during the revisit are recorded and clicked like any others.
+1. **NOISE-13** WHILE revisits are on (the default) and a site the user visited (its most recently visited `http(s)` page in history) was last visited or revisited at least D days ago (the "Days before revisit" setting, 1 by default) THEN the system SHALL load that page in a hidden, muted web view with no tab, keep it open for S seconds (the "Seconds per revisit" setting, 60 by default), and then close it. One page at a time, oldest due first, starting no more than one page per S seconds. Sites in "Sites never clicked", sites paused with the shield, and local addresses (NOISE-08) are not revisited. Ads found during the revisit are recorded and clicked like any others.
 2. **NOISE-14** WHILE "Only when idle" is checked (unchecked by default) THEN the system SHALL start a revisit only after 2 minutes with no keyboard or mouse input in Rusty.
 3. **NOISE-15** WHEN the browser closes during a revisit THEN the system SHALL drop it, and the page stays due for the next start.
+4. **NOISE-19** WHILE a revisit view is open THEN the system SHALL let its requests load that the lists would block, while hiding stays on and ads are collected, and SHALL keep blocking them in every tab the user browses.
+5. **NOISE-20** WHEN a request in a revisit view (the page, a redirect, a frame or a resource) is not `http(s)`, names a local-only hostname, or resolves to a local address (the NOISE-08 rules) THEN the system SHALL fail it without contacting it.
 
-**Independent Test**: With revisits due "now" on a local page, see the page requested again from a web view no tab shows, closed after the set seconds, and a new ad from it recorded.
+**Independent Test**: With a visited site due "now" and a test resolver, see its page requested again from a web view no tab shows, an ad request the lists block loaded there and its ad recorded, the same request still blocked in a tab, a request to a local address failed, and the view closed after the set seconds.
 
 ### P2: The Ad Vault
 
@@ -145,8 +166,23 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 1. **NOISE-10** WHEN the user chooses "Ad Vault" in the ☰ menu THEN the system SHALL open `rusty://vault`, listing the vault's ads newest first, each with its site, text or image address, link, time found, and its state: "clicked <time>", "waiting", "not clicked", "failed" or "skipped: local address".
 2. **NOISE-11** WHEN `rusty://vault` opens THEN the system SHALL draw three ASCII maps of clicked ads, the network being the registrable domain of an ad's link: (A) one box per network, its area by its share of clicks, labelled with its name and count when they fit; (B) a 12-week calendar, one cell per day, marked by that day's clicks (`.` 1-5, `:` 6-20, `#` 21-50, `@` 51 or more, blank for none); (C) each site, with one bar per network clicked from it and the count. Each map shows the totals: ads clicked and sites.
 3. **NOISE-12** WHEN the user presses "Clear vault" and confirms THEN the system SHALL empty the vault and its revisit list.
+4. **NOISE-21** WHEN `rusty://vault` opens THEN the system SHALL list, under "Waiting to be clicked", the ads not yet clicked in the order they will be clicked, with when the next click is due (or "clicking is off"), and under "Sites to revisit", each site's page with the date its next revisit is due (or "revisits are off").
 
 **Independent Test**: Seed the vault with clicked ads on known days and networks: see the list and the three maps with the expected boxes, cells and bars; clear it: the page shows an empty vault.
+
+### P2: The shield widget
+
+**User Story**: As a user, I want the shield to show how much is blocked and to open a small panel about blocking and noise, without anything drawn in the page.
+
+**Why P2**: Q20, Q22, Q23, Q24.
+
+**Acceptance Criteria**:
+
+1. **NOISE-22** WHILE a tab shows an `http(s)` page THEN the system SHALL show on the 🛡 shield the number of requests blocked on that page since it started loading ("99+" above 99), counted again from zero on each navigation, and nothing while the site is paused.
+2. **NOISE-23** WHEN the user clicks the 🛡 shield THEN the system SHALL open a widget under it, in place of the one-click pause (browser-mvp ADB-08 moves into the widget), showing: the counters (NOISE-24); the five domains blocked most on this page with their counts; noise status ("Clicking on" or "off", ads waiting, the next click's time, sites due for a revisit); the switches "Pause on this site" (ADB-08's behavior) and "Click ads" (the NOISE-17 setting); links "Ad Vault" and "Settings"; and the enabled filter lists with their last update. It closes on Esc, on a click outside it, and when it opens a page.
+3. **NOISE-24** WHEN the widget opens THEN the system SHALL show requests blocked and ads clicked for "This page", "Today" (since local midnight) and "All time" (since install, kept across restarts), where "This page" clicked counts the ads collected from that page that were clicked.
+
+**Independent Test**: Load a local page whose two requests the lists block: the shield shows 2; open the widget: its counters, the blocked domains and the lists are right; switch "Pause on this site": the page reloads unblocked and the shield shows nothing; restart: "All time" is kept.
 
 ### P2: Settings
 
@@ -156,7 +192,7 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 
 **Acceptance Criteria**:
 
-1. **NOISE-17** WHEN the user opens `rusty://settings` THEN the system SHALL show an "Ad noise" section with: "Click ads" (on), "Seconds between clicks" (30; 5 to 3600), "Share of ads clicked" (100%; 0 to 100), "Sites never clicked" (empty; one site per line), "Revisit pages" (on), "Days before revisit" (7; 1 to 365), "Seconds per revisit" (60; 10 to 600) and "Only when idle" (off). A change applies at once and survives restarts; a value outside its range is refused with "<setting> must be between <min> and <max>" and the old value kept.
+1. **NOISE-17** WHEN the user opens `rusty://settings` THEN the system SHALL show an "Ad noise" section with: "Click ads" (on), "Seconds between clicks" (30; 5 to 3600), "Share of ads clicked" (100%; 0 to 100), "Sites never clicked" (empty; one site per line), "Revisit pages" (on), "Days before revisit" (1; 1 to 365), "Seconds per revisit" (60; 10 to 600) and "Only when idle" (off). A change applies at once and survives restarts; a value outside its range is refused with "<setting> must be between <min> and <max>" and the old value kept.
 
 **Independent Test**: Change each setting, restart: each is kept; enter 2 seconds between clicks: the message shows and 30 stays.
 
@@ -181,12 +217,18 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 | NOISE-09 | P1: Collected ads are clicked | Pending |
 | NOISE-18 | P1: Collected ads are clicked | Pending |
 | NOISE-16 | P1: The AdNauseam extension goes away | Pending |
-| NOISE-13 | P2: Pages with ads are revisited | Pending |
-| NOISE-14 | P2: Pages with ads are revisited | Pending |
-| NOISE-15 | P2: Pages with ads are revisited | Pending |
+| NOISE-13 | P2: Visited sites are revisited with their ads | Pending |
+| NOISE-14 | P2: Visited sites are revisited with their ads | Pending |
+| NOISE-15 | P2: Visited sites are revisited with their ads | Pending |
+| NOISE-19 | P2: Visited sites are revisited with their ads | Pending |
+| NOISE-20 | P2: Visited sites are revisited with their ads | Pending |
 | NOISE-10 | P2: The Ad Vault | Pending |
 | NOISE-11 | P2: The Ad Vault | Pending |
 | NOISE-12 | P2: The Ad Vault | Pending |
+| NOISE-21 | P2: The Ad Vault | Pending |
+| NOISE-22 | P2: The shield widget | Pending |
+| NOISE-23 | P2: The shield widget | Pending |
+| NOISE-24 | P2: The shield widget | Pending |
 | NOISE-17 | P2: Settings | Pending |
 
 ## Success Criteria
