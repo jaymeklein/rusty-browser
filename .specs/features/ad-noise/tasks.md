@@ -1,6 +1,6 @@
 # Ad Noise Tasks
 
-**Approved**: 2026-12-28 - user: "Approve the tasks"
+**Approved**: pending (S7-S10 added for the reopened spec; S1-S6 approved 2026-12-28 - user: "Approve the tasks")
 **Slice gate**: `bash scripts/test-ids.sh --workspace`
 **Run core**: `bash scripts/test-ids.sh -p crx -p browser-core`
 **Run app**: `bash scripts/test-ids.sh -p rusty-browser`
@@ -22,6 +22,14 @@ Testing follows STATE.md `## Testing`. Rules are tested in browser-core with fak
   Where: `noise.rs` `due_revisit`, `revisited`, `drop_page`; `ports.rs` `ViewKind::Revisit`, `Shell::idle_ms`, `Jobs::check_public`; `browser.rs` revisit turn; `engine/mod.rs` hidden muted view; `win/mod.rs` idle; `tests/engine.rs` a due page reloaded with no tab and closed
 - [x] **S6** The Ad Vault: the list, the three ASCII maps, Clear, the ☰ entry - NOISE-10, NOISE-11, NOISE-12
   Where: `noise.rs` `maps`; `internal.rs` `Page::Vault`; `ipc.rs` `GetVault`, `ClearVault`, `Reply::Vault`; `browser.rs` pages menu; `pages/vault.*`; `scripts/measure-shell-memory.ps1 -SeedVault` writes a 1,000-ad vault into its temporary profile (C1)
+- [ ] **S7** History revisits and the vault queues: same-site links dropped, revisits per host from history with the "Revisit page" pick and the renamed days setting, Clear keeps revisit dates, "Waiting to be clicked" and "Sites to revisit" on the vault - NOISE-01, NOISE-12, NOISE-13, NOISE-17, NOISE-21
+  Where: `noise.rs` `record` (same site), `revisited` per host (alias `pages`), `revisit_page`, `due_revisits`, `waiting`, `clear`; `settings.rs` `revisit_every_days`, `revisit_page`; `browser.rs` revisit turn over history with `skip`, `Public { ok: false }` stamps, `Reply::Vault` queues, Clear confirm text; `pages/vault.*`, `pages/settings.*`
+- [ ] **S8** The revisit environment behind the Rusty proxy: ads load in the revisit view, every connection checked at connect time, cookies copied in and out, prompts and downloads cancelled - NOISE-14, NOISE-15, NOISE-19, NOISE-20
+  Where: `rusty-browser/proxy.rs` (CONNECT and absolute-form, `PublicOnly` resolve, connect to the checked address, limits); `engine/mod.rs` second `WebContext` on `Profile-revisit` with proxy arguments and the companion, cookie copy, no blocker in revisit views, worker requests always blocked in tabs, N5 handlers; `tests/engine.rs` a revisit page whose ad a tab blocks is collected, while a local target server sees nothing from a revisit (fetch, image, iframe, WebSocket, redirect) and a tab still reaches it
+- [ ] **S9** The shield's count and the counters: per-tab blocked count reset on each navigation, today and all-time counts kept in `stats.json` - NOISE-22, NOISE-24
+  Where: `ports.rs` `EngineEvent::Blocked`, `Shell::set_shield_count`, `Clock::local_day`; `browser.rs` per-tab counts, `Stats` store; `engine/mod.rs` coalesced deltas flushed before `LoadStarted`; `win/mod.rs` shield text
+- [ ] **S10** The shield widget: counters, top blocked domains, noise status, switches, links, lists; replaces the one-click pause - NOISE-23
+  Where: `ports.rs` `ViewKind::Widget`; `internal.rs` `Page::Shield`; `ipc.rs` `GetShield`, `TogglePause`, `CloseWidget`; `browser.rs` `ToggleShield` opens and closes the widget; `engine/mod.rs` widget build; `win/popup.rs` anchor; `pages/shield.*`
 
 ## Checks
 
@@ -31,8 +39,15 @@ Proof: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell
 **C2** - On the six pages of `scripts/compare-with-brave.ps1`, the process tree's private memory with ad noise on is within 5% of the built-in blocker without it, and no new process appears (Goals)
 Proof: walk
 
+**C3** - With a revisit open, the whole process tree uses at most 300 MB more private memory than with none open, and within 60 s of the revisit closing it is back within 5% of before (Goals)
+Proof: walk
+
+**C4** - C1 and C2 again after S10: the shell at or below 30 MB with a full vault and the widget closed, and six tabs within 5% with ad noise on and no revisit open (Goals)
+Proof: walk
+
 ## Handoff
 
 **Settled mid-build:** push each slice commit to GitHub - user (browser-mvp): "Start commiting to github: https://github.com/jaymeklein/rusty-browser"; keep build output small - user: "remember to clear the build files, the folder has more than 6gb alreadt"; mute test audio - user: "please mute yours test videos?"
-**Dispatched:** Verifier at the commit that adds this line (the code of d3901a4 plus the `-SeedVault` read check in `scripts/measure-shell-memory.ps1`), diff c5c1f5d^..that commit, 2026-12-28
+**Reopened 2026-12-29:** S7-S10 for NOISE-19..24 and the amended NOISE-01, -12, -13, -17, -20. Tests and live runs use their own profiles; the user's own vault is never cleared or replaced - user: "While testing, dont remove the ads from my vault. I wanna see it".
+**Dispatched (round 1):** Verifier at the commit that adds this line (the code of d3901a4 plus the `-SeedVault` read check in `scripts/measure-shell-memory.ps1`), diff c5c1f5d^..that commit, 2026-12-28
 **Walked:** 2026-12-28 at d3901a4, release build. C1: `measure-shell-memory.ps1 -SeedVault`, a 1,000-ad vault seeded and read (no `vault.json.corrupt-*`), one blank tab, filter engine and companion built: 25.8 MB private bytes (an earlier run without the read check: 26.2 MB) - passes at most 30 MB. C2: the six pages of `scripts/compare-with-brave.ps1`, minimized with warmed profiles, three alternating runs, process-tree private bytes over the last 10 of 90 s. Ad noise off (`settings.json` click and revisit off) 1,093.1 / 717.0 / 719.6 MB, median 719.6; ad noise on (defaults) 1,071.9 / 729.5 / 706.8 MB, median 729.5: +1.4% - passes within 5%. 15 processes in both (16 in each first run), so no new process. The run collected 3 ads and clicked all 3 with ad noise on, and collected 6 and clicked none with it off.

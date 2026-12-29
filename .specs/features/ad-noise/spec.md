@@ -1,6 +1,6 @@
 # Ad Noise Specification
 
-**Approved**: 2026-12-29 - user: "Approve the spec" (reopened for Q17-Q27; first approved 2026-12-28 - user: "Approve the spec")
+**Approved**: pending (amended for Q28-Q30; approved 2026-12-29 - user: "Approve the spec" for Q17-Q27; first approved 2026-12-28 - user: "Approve the spec")
 
 ## Problem Statement
 
@@ -48,6 +48,8 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 | `WebResourceRequested`, even with `COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL`, does not see requests from an extension's service worker, so the worker cannot use a hooked URL as its channel | sandbox | 2026-12-28 spike: the worker's `fetch('https://rusty-adn.invalid/collect')` never reached the handler, while the loopback fetch arrived |
 | Content scripts run in a hidden web view, so collecting works during a hidden revisit | sandbox | 2026-12-28 spike: the window was created with `with_visible(false)` and the content script's message arrived |
 | `WebResourceRequested` fires for every request of a view, including an iframe's document, its resources and each redirect target, and a request held with `GetDeferral` can be failed later on the UI thread (`SetUri` to the blocked address, then `Complete`) without the server seeing it | sandbox | 2026-12-29 spike, hidden window, WebView2 159, local server on 0.0.0.0: an image on 127.0.0.3, an iframe on 127.0.0.2 and a 302 target on 127.0.0.4 each fired the event, were held 300 ms and failed; the server saw only the page, `/redir` and the favicon |
+| A WebSocket's upgrade request does not raise `WebResourceRequested`, yet reaches its server; a service worker's requests raise it with source kind `SERVICE_WORKER` in the handler of the view that registered it | sandbox | 2026-12-29 spike, WebView2 159: the server logged `/ws (upgrade)` with no handler event, and `/sw.js`, `/sw`, `/sw2` arrived in view A's handler with source 4; view B saw none. Chromium's local-network protection did not block a page marked public (`--ip-address-space-overrides`) from reaching 127.0.0.1 |
+| Two WebView2 environments with different data folders and arguments run in one process; one started with `--proxy-server=http://127.0.0.1:<port> --proxy-bypass-list=<-loopback>` sends every request through the proxy, loopback and WebSockets (as `CONNECT`) included, while the other goes direct; `GetCookies("")` returns all of a profile's cookies and `AddOrUpdateCookie` writes them into the other profile, which then sends them | sandbox | 2026-12-29 spike: the proxy logged `GET /page`, refused `CONNECT 127.0.0.1:<p2>` (the WebSocket) and `/img`, `/fetch`; the target server saw nothing from environment B; B's `/echo` showed `adnet=7` copied from A |
 | Cancelling `NavigationStarting` (a redirect) or `FrameNavigationStarting` (an iframe) does not stop the request: the server still receives it | sandbox | same spike: with both cancelled, the server saw `127.0.0.2/frame` and `127.0.0.4/target` |
 | `ICoreWebView2BrowserExtension::Remove` removes an extension and its data (`chrome.storage`) | sandbox | 2026-12-28 adnauseam spike: after `Remove`, then `AddBrowserExtension`, the stored value read back `probe=undefined` |
 
@@ -94,6 +96,9 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 - Q25 Click cost (no ad network publishes its prices; only third-party yearly benchmarks exist): "Drop the cost estimate" - the Q23 cost estimate is out of scope
 - Q26 Where ads load hidden (measured on six sites: blocking 1 ad and 1,039 MB; ads loaded hidden in every tab 9 ads and 1,973 MB): "Only in the background window (Recommended)" - tabs keep blocking everything; Q18 applies to the hidden background view only; NOISE-19, NOISE-13
 - Q27 Which pages the background window reopens: "Visited sites, each once a day (Recommended)" - NOISE-13, NOISE-17
+- Q28 Revisit pages run ads, and the per-request check misses WebSockets and DNS rebinding (2026-12-29 spike; review-2 R6, R7): "rusty proxy" - NOISE-20
+- Q29 Which page of a site is revisited, since history holds logout and confirm links (review-2 R10): "configurable, defaults to the latest page" - NOISE-13, NOISE-17
+- Q30 What "Clear vault" does to revisits (review-2 R5): "clear only collected ads. While testing, dont remove the ads from my vault. I wanna see it" - NOISE-12; tests and probes never touch the user's own vault
 
 ## User Stories
 
@@ -149,11 +154,11 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 
 **Acceptance Criteria**:
 
-1. **NOISE-13** WHILE revisits are on (the default) and a site the user visited (its most recently visited `http(s)` page in history) was last visited or revisited at least D days ago (the "Days before revisit" setting, 1 by default) THEN the system SHALL load that page in a hidden, muted web view with no tab, keep it open for S seconds (the "Seconds per revisit" setting, 60 by default), and then close it. One page at a time, oldest due first, starting no more than one page per S seconds. Sites in "Sites never clicked", sites paused with the shield, and local addresses (NOISE-08) are not revisited. Ads found during the revisit are recorded and clicked like any others.
+1. **NOISE-13** WHILE revisits are on (the default) and a site the user visited (the page the "Revisit page" setting picks from that site's `http(s)` history entries: "Latest page", the default, is the most recent one; "Latest page without query" is the most recent one with no `?` in its address, else the site's home page; "Home page" is `https://<host>/` of the most recent one) was last visited or revisited at least D days ago (the "Days before revisit" setting, 1 by default) THEN the system SHALL load that page in a hidden, muted web view with no tab, keep it open for S seconds (the "Seconds per revisit" setting, 60 by default), and then close it. One page at a time, oldest due first, starting no more than one page per S seconds. Sites in "Sites never clicked", sites paused with the shield, and local addresses (NOISE-08) are not revisited. Ads found during the revisit are recorded and clicked like any others.
 2. **NOISE-14** WHILE "Only when idle" is checked (unchecked by default) THEN the system SHALL start a revisit only after 2 minutes with no keyboard or mouse input in Rusty.
 3. **NOISE-15** WHEN the browser closes during a revisit THEN the system SHALL drop it, and the page stays due for the next start.
 4. **NOISE-19** WHILE a revisit view is open THEN the system SHALL let its requests load that the lists would block, while hiding stays on and ads are collected, and SHALL keep blocking them in every tab the user browses.
-5. **NOISE-20** WHEN a request in a revisit view (the page, a redirect, a frame or a resource) is not `http(s)`, names a local-only hostname, or resolves to a local address (the NOISE-08 rules) THEN the system SHALL fail it without contacting it.
+5. **NOISE-20** WHEN a request in a revisit view (the page, a redirect, a frame or a resource) is not `http(s)`, names a local-only hostname, or resolves to a local address (the NOISE-08 rules) THEN the system SHALL fail it without contacting it. This holds for every connection the revisit view makes, WebSockets included, and is decided on the address actually connected to (Q28: a Rusty proxy), so a name that resolves to a public address first and a local one later is still refused.
 
 **Independent Test**: With a visited site due "now" and a test resolver, see its page requested again from a web view no tab shows, an ad request the lists block loaded there and its ad recorded, the same request still blocked in a tab, a request to a local address failed, and the view closed after the set seconds.
 
@@ -167,7 +172,7 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 
 1. **NOISE-10** WHEN the user chooses "Ad Vault" in the ☰ menu THEN the system SHALL open `rusty://vault`, listing the vault's ads newest first, each with its site, text or image address, link, time found, and its state: "clicked <time>", "waiting", "not clicked", "failed" or "skipped: local address".
 2. **NOISE-11** WHEN `rusty://vault` opens THEN the system SHALL draw three ASCII maps of clicked ads, the network being the registrable domain of an ad's link: (A) one box per network, its area by its share of clicks, labelled with its name and count when they fit; (B) a 12-week calendar, one cell per day, marked by that day's clicks (`.` 1-5, `:` 6-20, `#` 21-50, `@` 51 or more, blank for none); (C) each site, with one bar per network clicked from it and the count. Each map shows the totals: ads clicked and sites.
-3. **NOISE-12** WHEN the user presses "Clear vault" and confirms THEN the system SHALL empty the vault and its revisit list.
+3. **NOISE-12** WHEN the user presses "Clear vault" and confirms THEN the system SHALL remove every collected ad and its click history, and leave revisit due dates unchanged.
 4. **NOISE-21** WHEN `rusty://vault` opens THEN the system SHALL list, under "Waiting to be clicked", the ads not yet clicked in the order they will be clicked, with when the next click is due (or "clicking is off"), and under "Sites to revisit", each site's page with the date its next revisit is due (or "revisits are off").
 
 **Independent Test**: Seed the vault with clicked ads on known days and networks: see the list and the three maps with the expected boxes, cells and bars; clear it: the page shows an empty vault.
@@ -194,7 +199,7 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 
 **Acceptance Criteria**:
 
-1. **NOISE-17** WHEN the user opens `rusty://settings` THEN the system SHALL show an "Ad noise" section with: "Click ads" (on), "Seconds between clicks" (30; 5 to 3600), "Share of ads clicked" (100%; 0 to 100), "Sites never clicked" (empty; one site per line), "Revisit pages" (on), "Days before revisit" (1; 1 to 365), "Seconds per revisit" (60; 10 to 600) and "Only when idle" (off). A change applies at once and survives restarts; a value outside its range is refused with "<setting> must be between <min> and <max>" and the old value kept.
+1. **NOISE-17** WHEN the user opens `rusty://settings` THEN the system SHALL show an "Ad noise" section with: "Click ads" (on), "Seconds between clicks" (30; 5 to 3600), "Share of ads clicked" (100%; 0 to 100), "Sites never clicked" (empty; one site per line), "Revisit pages" (on), "Days before revisit" (1; 1 to 365), "Seconds per revisit" (60; 10 to 600), "Revisit page" ("Latest page"; or "Latest page without query", or "Home page") and "Only when idle" (off). A change applies at once and survives restarts; a value outside its range is refused with "<setting> must be between <min> and <max>" and the old value kept.
 
 **Independent Test**: Change each setting, restart: each is kept; enter 2 seconds between clicks: the message shows and 30 stays.
 
