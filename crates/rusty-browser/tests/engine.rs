@@ -39,7 +39,11 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 25] = [
+        let scenarios: [Scenario; 26] = [
+            (
+                "NOISE-01 NOISE-02 an ad in a frame counts for the top-level page, and a link that arrives after the slot is hidden is still collected, once",
+                noise_01_frames,
+            ),
             (
                 "NOISE-01 NOISE-04 an ad behind a hidden element reaches the vault through the companion and the secret channel; a forged post does not",
                 noise_01,
@@ -1657,6 +1661,99 @@ mod windows_only {
         expect(
             seen.join(" "),
             "site:none|none|block|1 quiet:block|block|block|undefined nohide:block|block|block|undefined paused:block|block|block|undefined",
+        )
+    }
+
+    /// A window, engine and profile with a companion hiding `.ad-slot`, wired to a fresh
+    /// noise channel; one blank tab is open (`ViewId(1)`).
+    fn noise_rig(
+        dir: &std::path::Path,
+    ) -> Result<
+        (
+            WebEngine,
+            Receiver<Msg>,
+            rusty_browser::noise_server::Channel,
+            rusty_browser::engine::profile::Profile,
+        ),
+        String,
+    > {
+        use browser_core::{JobResult, ProfileOps};
+        use rusty_browser::engine::profile::Profile;
+        let (tx, rx) = mpsc::channel();
+        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
+        let environment =
+            engine::create_muted_environment(&dir.join("Profile")).map_err(|e| e.to_string())?;
+        let sink = EventSink::new(tx, controls.main);
+        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+        engine.set_bounds(win::content_rect(&controls));
+        let mut profile = Profile::new(engine.shared_profile(), sink.clone());
+        let channel = rusty_browser::noise_server::start(dir, sink).map_err(|e| e.to_string())?;
+        let rules = "##.ad-slot\n";
+        let blocker = browser_core::adblock::AdBlocker::from_default_rules(rules);
+        let keys = browser_core::companion::keys([rules]);
+        let generic = browser_core::companion::generic([rules]);
+        let code = |url: &str| blocker.host_code(url);
+        let paused = std::collections::BTreeSet::new();
+        let adblock_dir = dir.join("adblock");
+        std::fs::create_dir_all(&adblock_dir).map_err(|e| e.to_string())?;
+        let generated = browser_core::companion::write(
+            &adblock_dir,
+            &browser_core::companion::Input {
+                keys: &keys,
+                code: &code,
+                paused: &paused,
+                generic: &generic,
+                library: &|n| blocker.scriptlet_library(n),
+            },
+        )?;
+        std::fs::write(
+            generated.join(browser_core::noise::CHANNEL_FILE),
+            channel.json(),
+        )
+        .map_err(|e| e.to_string())?;
+        engine.create(ViewId(1), ViewKind::Tab, "about:blank");
+        profile.add(&browser_core::companion::id(), &generated);
+        match wait_job(&rx, "the companion", |j| {
+            matches!(j, JobResult::Added { .. })
+        })? {
+            JobResult::Added { result: Ok(()), .. } => {}
+            other => return Err(format!("companion add: {other:?}")),
+        }
+
+        Ok((engine, rx, channel, profile))
+    }
+
+    fn noise_01_frames() -> Outcome {
+        use browser_core::JobResult;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx, _channel, _profile) = noise_rig(dir.path())?;
+        let top = r#"<!doctype html><body><iframe src="/frame"></iframe><div class="ad-slot" id="late"></div><div class="ad-slot"><a href="https://ads.example/twice">Same</a></div><div class="ad-slot"><a href="https://ads.example/twice">Same</a></div><script>setTimeout(() => { const a = document.createElement('a'); a.href = 'https://ads.example/late'; a.textContent = 'Late'; document.getElementById('late').appendChild(a); }, 1500);</script></body>"#;
+        let frame = r#"<!doctype html><body><div class="ad-slot"><a href="https://ads.example/framed">In a frame</a></div></body>"#;
+        let port = serve_pages(vec![("/story", top), ("/frame", frame)])?;
+        let url = format!("http://news.localhost:{port}/story");
+        engine.navigate(ViewId(1), &url);
+        let mut seen = std::collections::BTreeMap::new();
+        while seen.len() < 3 {
+            let JobResult::AdsFound { page, ads } = wait_job(&rx, "collected ads", |j| {
+                matches!(j, JobResult::AdsFound { .. })
+            })?
+            else {
+                continue;
+            };
+            for ad in ads {
+                *seen
+                    .entry(format!(
+                        "{} on {}",
+                        ad.link,
+                        if page == url { "top" } else { &page }
+                    ))
+                    .or_insert(0) += 1;
+            }
+        }
+        let shown: Vec<String> = seen.iter().map(|(k, n)| format!("{k} x{n}")).collect();
+        expect(
+            shown.join(", "),
+            "https://ads.example/framed on top x1, https://ads.example/late on top x1, https://ads.example/twice on top x1",
         )
     }
 

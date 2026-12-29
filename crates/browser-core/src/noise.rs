@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// The most ads the vault keeps (NOISE-03).
+pub const MAX_ADS: usize = 1_000;
+/// An ad seen again on the same page within this time is not recorded again (NOISE-02).
+pub const REPEAT_MS: i64 = 24 * 60 * 60 * 1000;
 /// The longest ad text kept (NOISE-01).
 pub const TEXT_MAX: usize = 200;
 /// The file the companion's worker reads to reach the shell (design: Companion).
@@ -100,6 +104,18 @@ impl Vault {
             if !web(&f.link) {
                 continue;
             }
+            // Once per page per day (NOISE-02).
+            if self
+                .ads
+                .iter()
+                .any(|a| a.page == page && a.link == f.link && now - a.found_at < REPEAT_MS)
+            {
+                continue;
+            }
+            // Room for one more: the oldest goes first (NOISE-03).
+            while self.ads.len() >= MAX_ADS {
+                self.drop_oldest();
+            }
             let text = clipped(f.text);
             let image = if text.is_none() {
                 f.image.filter(|i| web(i))
@@ -124,6 +140,17 @@ impl Vault {
             self.pages.insert(page.to_owned(), now);
         }
         added
+    }
+
+    /// Drop the oldest ad, and its page when no other ad came from it (design R9).
+    fn drop_oldest(&mut self) {
+        if self.ads.is_empty() {
+            return;
+        }
+        let gone = self.ads.remove(0);
+        if !self.ads.iter().any(|a| a.page == gone.page) {
+            self.pages.remove(&gone.page);
+        }
     }
 }
 
@@ -220,6 +247,71 @@ mod tests {
             0
         );
         assert_eq!(v.ads().len(), 1);
+    }
+
+    #[test]
+    fn noise_02_the_same_ad_on_the_same_page_is_recorded_once_per_day() {
+        let mut v = Vault::default();
+        let ad = || vec![found("https://ads.example/c?1", Some("ad"), None)];
+        assert_eq!(v.record("https://news.example/a", ad(), 0), 1);
+        assert_eq!(
+            v.record("https://news.example/a", ad(), REPEAT_MS - 1),
+            0,
+            "within a day"
+        );
+        assert_eq!(
+            v.record("https://news.example/b", ad(), 10),
+            1,
+            "another page"
+        );
+        assert_eq!(
+            v.record(
+                "https://news.example/a",
+                vec![
+                    found("https://ads.example/c?1", Some("ad"), None),
+                    found("https://ads.example/c?1", Some("ad"), None)
+                ],
+                REPEAT_MS
+            ),
+            1,
+            "a day later, once"
+        );
+        assert_eq!(v.ads().len(), 3);
+    }
+
+    #[test]
+    fn noise_03_past_1000_ads_the_oldest_goes_and_its_page_with_it() {
+        let mut v = Vault::default();
+        v.record(
+            "https://old.example/",
+            vec![found("https://ads.example/old", None, None)],
+            0,
+        );
+        for i in 0..MAX_ADS - 1 {
+            v.record(
+                "https://news.example/",
+                vec![found(&format!("https://ads.example/{i}"), None, None)],
+                1,
+            );
+        }
+        assert_eq!(v.ads().len(), MAX_ADS);
+        assert!(v.pages().contains_key("https://old.example/"));
+        v.record(
+            "https://news.example/",
+            vec![found("https://ads.example/new", None, None)],
+            2,
+        );
+        assert_eq!(v.ads().len(), MAX_ADS);
+        assert_eq!(v.ads()[0].link, "https://ads.example/0", "the oldest went");
+        assert_eq!(
+            v.ads().last().map(|a| a.link.as_str()),
+            Some("https://ads.example/new")
+        );
+        assert!(
+            !v.pages().contains_key("https://old.example/"),
+            "its page went with it"
+        );
+        assert_eq!(v.pages().len(), 1);
     }
 
     #[test]
