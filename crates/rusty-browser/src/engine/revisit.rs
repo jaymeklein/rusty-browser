@@ -38,11 +38,12 @@ pub(super) struct RevisitEnv {
 }
 
 /// Start the proxy and the environment that routes every connection through it, loopback
-/// included (External behavior: `--proxy-bypass-list=<-loopback>`).
+/// included (External behavior: `--proxy-bypass-list=<-loopback>`). The page is never shown,
+/// so it gets no GPU process: about 70 MB less while a revisit is open (check C3).
 pub(super) fn start(setup: &RevisitSetup) -> anyhow::Result<RevisitEnv> {
     let proxy = Proxy::start(Arc::clone(&setup.policy))?;
     let arguments = format!(
-        "{} --mute-audio --proxy-server=http://127.0.0.1:{} --proxy-bypass-list=<-loopback>",
+        "{} --mute-audio --disable-gpu --proxy-server=http://127.0.0.1:{} --proxy-bypass-list=<-loopback>",
         super::BROWSER_ARGUMENTS,
         proxy.port()
     );

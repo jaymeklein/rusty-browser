@@ -200,6 +200,8 @@ fn serve(client: TcpStream, policy: &Policy) {
         };
         (host.to_owned(), url.port().unwrap_or(80), path)
     };
+    // Page addresses are logged at debug level only (OBS-01).
+    tracing::debug!("revisit proxy: {method} {host}:{port}");
     let addr = match policy.resolve(&host, port) {
         Ok(a) => a,
         Err(Refusal::Local) => {
