@@ -39,7 +39,11 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 29] = [
+        let scenarios: [Scenario; 30] = [
+            (
+                "NOISE-10 NOISE-11 NOISE-12 the Ad Vault page shows the totals, the three maps and the ads, and sends Clear",
+                noise_10,
+            ),
             (
                 "NOISE-13 a revisit view is hidden and muted, has no tab, and its hidden ads are still collected",
                 noise_13,
@@ -555,6 +559,52 @@ mod windows_only {
         engine.eval(view, "document.getElementById('noise-idle').click()");
         let (_, sent) = wait_ipc(&rx, view, "the idle change")?;
         expect(sent, r#"{"cmd":"setNoise","key":"idle","value":"true"}"#)
+    }
+
+    fn noise_10() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::Vault.serve_url());
+        let (_, query) = wait_ipc(&rx, view, "the vault query")?;
+        expect(query, r#"{"cmd":"getVault"}"#)?;
+        let row = |link: &str, state: &str, clicked_at| ipc::VaultRow {
+            site: "news.example".into(),
+            text: Some("Buy now".into()),
+            image: None,
+            link: link.into(),
+            found_at: 1_700_000_000_000,
+            state: state.into(),
+            clicked_at,
+        };
+        let reply = ipc::Reply::Vault {
+            rows: vec![
+                row("https://ads.example/2", "skipped: local address", None),
+                row("https://ads.example/1", "clicked", Some(1_700_000_060_000)),
+            ],
+            maps: vec![
+                "A <map>\n+--+".into(),
+                "B\nMon .".into(),
+                "C\nnews.example".into(),
+            ],
+            clicked: 1,
+            sites: 1,
+        };
+        engine.eval(view, &ipc::reply_script(&reply));
+        engine.eval(
+            view,
+            "window.ipc.postMessage([totals.textContent, ...[...document.querySelectorAll('pre.map')].map(p => p.textContent), ...[...rows.children].map(li => [...li.children].slice(1).map(c => c.textContent.replace(/^clicked .+/, 'clicked <time>')).join(' / '))].join('|'))",
+        );
+        let (_, shown) = wait_ipc(&rx, view, "the shown vault")?;
+        expect(
+            shown,
+            "1 ad clicked on 1 site|A <map>\n+--+|B\nMon .|C\nnews.example\
+             |news.example / Buy now / https://ads.example/2 / skipped: local address\
+             |news.example / Buy now / https://ads.example/1 / clicked <time>",
+        )?;
+        engine.eval(view, "document.getElementById('clear').click()");
+        let (_, sent) = wait_ipc(&rx, view, "the clear command")?;
+        expect(sent, r#"{"cmd":"clearVault"}"#)
     }
 
     fn flt_01() -> Outcome {

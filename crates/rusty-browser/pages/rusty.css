@@ -22,3 +22,4 @@ ul.rows .name { font-weight: 600; }
 ul.rows li.off .name { color: GrayText; }
 form.add { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
 form.add input { font: inherit; padding: 4px 8px; flex: 0 1 32em; }
+pre.map { font: 12px/1.3 Consolas, "Cascadia Mono", monospace; overflow-x: auto; margin: 8px 0 16px; }

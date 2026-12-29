@@ -145,9 +145,10 @@ pub const MENU_INSTALL: &str = "Install from Chrome Web Store…";
 pub const MENU_MANAGE: &str = "Manage extensions";
 pub const MENU_ADD_THIS: &str = "Add to Rusty Browser";
 /// The ☰ menu: each internal page with the text it is listed under, in this order.
-pub const PAGES_MENU: [(Page, &str); 4] = [
+pub const PAGES_MENU: [(Page, &str); 5] = [
     (Page::History, "History\tCtrl+H"),
     (Page::Bookmarks, "Bookmarks"),
+    (Page::Vault, "Ad Vault"),
     (Page::Extensions, "Extensions"),
     (Page::Settings, "Settings"),
 ];
@@ -1069,6 +1070,18 @@ impl Browser {
                 self.history_reply(String::new())
             }
             Command::ListBookmarks => self.bookmarks_reply(),
+            Command::GetVault => self.vault_reply(out.clock.unix_ms()),
+            Command::ClearVault => {
+                if out
+                    .shell
+                    .confirm("Clear the Ad Vault? Its ads and the pages to revisit are removed.")
+                {
+                    self.vault.clear();
+                    self.dirty.insert(StoreId::Vault);
+                    self.flush(out);
+                }
+                self.vault_reply(out.clock.unix_ms())
+            }
             Command::RemoveBookmark { url } => {
                 if self.bookmarks.remove(&url) {
                     self.dirty.insert(StoreId::Bookmarks);
@@ -1302,6 +1315,43 @@ impl Browser {
         }
         self.filters.tick_check_at = now;
         self.filter_job(adblock::Fetch::Due, false, out);
+    }
+
+    /// The Ad Vault page: newest first, with the maps and totals (NOISE-10, NOISE-11).
+    fn vault_reply(&self, now: i64) -> Reply {
+        use crate::noise::State;
+        let rows = self
+            .vault
+            .ads()
+            .iter()
+            .rev()
+            .map(|a| ipc::VaultRow {
+                site: a.site.clone(),
+                text: a.text.clone(),
+                image: a.image.clone(),
+                link: a.link.clone(),
+                found_at: a.found_at,
+                state: match a.state {
+                    State::Clicked(_) => "clicked",
+                    State::Waiting => "waiting",
+                    State::NotSelected | State::Excluded => "not clicked",
+                    State::Failed => "failed",
+                    State::Skipped => "skipped: local address",
+                }
+                .to_owned(),
+                clicked_at: match a.state {
+                    State::Clicked(at) => Some(at),
+                    _ => None,
+                },
+            })
+            .collect();
+        let (clicked, sites) = self.vault.totals();
+        Reply::Vault {
+            rows,
+            maps: self.vault.maps(now).to_vec(),
+            clicked,
+            sites,
+        }
     }
 
     fn settings_reply(&self, error: Option<&str>, saved: bool) -> Reply {
@@ -3103,7 +3153,13 @@ mod tests {
         let shown: Vec<_> = rig.shell.menu.iter().map(|i| i.text.clone()).collect();
         assert_eq!(
             shown,
-            vec!["History\tCtrl+H", "Bookmarks", "Extensions", "Settings"]
+            vec![
+                "History\tCtrl+H",
+                "Bookmarks",
+                "Ad Vault",
+                "Extensions",
+                "Settings"
+            ]
         );
         assert_eq!(rig.shell.tabs.len(), 1, "closing the menu opens nothing");
         let pages: Vec<_> = PAGES_MENU.iter().map(|(p, _)| *p).collect();
@@ -3123,7 +3179,7 @@ mod tests {
         assert_eq!(rig.shell.address, "rusty://bookmarks");
         assert_eq!(
             rig.shell.tabs.len(),
-            5,
+            PAGES_MENU.len() + 1,
             "an open page is selected, not opened twice"
         );
         act(&mut b, &mut rig, Action::OpenExtensionsMenu);
@@ -3592,6 +3648,114 @@ mod tests {
         rig2.clock.advance(DAY * 8 + Duration::from_secs(20));
         again.handle(AppEvent::Tick, &mut rig2.ports());
         assert_eq!(rig2.jobs.public_checks, ["https://a.example/"], "still due");
+    }
+
+    #[test]
+    fn noise_10_the_ad_vault_opens_from_the_menu_and_lists_ads_newest_first_with_their_state() {
+        let (mut b, mut rig) = started();
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/1", "http://192.168.0.1/x"],
+        );
+        let first = rig.jobs.clicks[0].0;
+        rig.clock.advance(Duration::from_secs(5));
+        clicked(&mut b, &mut rig, first, Ok(()));
+        // The local link's turn comes 30 s later; it is skipped without a request.
+        rig.clock.advance(Duration::from_secs(30));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.clicks.len(), 1);
+        let mut settings = b.settings().clone();
+        settings.noise.share_percent = 0;
+        b.set_settings(settings);
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://shop.example/",
+            &["https://ads.example/2"],
+        );
+        rig.shell.menu_pick = Some("Ad Vault".into());
+        act(&mut b, &mut rig, Action::OpenPagesMenu);
+        assert_eq!(rig.shell.address, "rusty://vault");
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            &Page::Vault.serve_url(),
+            r#"{"cmd":"getVault"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        let rows: Vec<String> = reply["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {} {} {}",
+                    r["site"].as_str().unwrap_or(""),
+                    r["link"].as_str().unwrap_or(""),
+                    r["state"].as_str().unwrap_or(""),
+                    r["clickedAt"]
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "shop.example https://ads.example/2 not clicked null",
+                "news.example http://192.168.0.1/x skipped: local address null",
+                &format!(
+                    "news.example https://ads.example/1 clicked {}",
+                    crate::fakes::FAKE_EPOCH_MS + 5_000
+                ),
+            ]
+        );
+        assert_eq!(
+            (reply["clicked"].clone(), reply["sites"].clone()),
+            (1.into(), 1.into())
+        );
+        assert_eq!(reply["maps"].as_array().map(Vec::len), Some(3));
+        assert!(
+            reply["maps"][2]
+                .as_str()
+                .unwrap_or("")
+                .contains("news.example\n  ads.example #")
+        );
+    }
+
+    #[test]
+    fn noise_12_clear_vault_asks_first_then_empties_it_and_its_revisits() {
+        let (mut b, mut rig) = started();
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/1"],
+        );
+        act(&mut b, &mut rig, Action::OpenPage(Page::Vault));
+        rig.shell.confirm_answer = false;
+        ipc(
+            &mut b,
+            &mut rig,
+            &Page::Vault.serve_url(),
+            r#"{"cmd":"clearVault"}"#,
+        );
+        assert_eq!(rig.shell.confirms.len(), 1);
+        assert_eq!(b.vault().ads().len(), 1, "kept when not confirmed");
+        rig.shell.confirm_answer = true;
+        let view = ipc(
+            &mut b,
+            &mut rig,
+            &Page::Vault.serve_url(),
+            r#"{"cmd":"clearVault"}"#,
+        );
+        assert!(b.vault().ads().is_empty() && b.vault().pages().is_empty());
+        assert_eq!(last_reply(&rig, view)["rows"], serde_json::json!([]));
+        let saved = rig.storage.json("vault.json");
+        assert_eq!(
+            (saved["ads"].clone(), saved["pages"].clone()),
+            (serde_json::json!([]), serde_json::json!({}))
+        );
     }
 
     #[test]

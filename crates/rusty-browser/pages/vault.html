@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ad Vault</title>
+<link rel="stylesheet" href="rusty.css">
+<script src="rusty.js" defer></script>
+<script src="vault.js" defer></script>
+</head>
+<body>
+<h1>Ad Vault</h1>
+<div class="bar">
+  <span id="totals" role="status"></span>
+  <button id="clear" type="button">Clear vault</button>
+</div>
+<p class="hint">Ads the blocker hid, collected and clicked in the background. How it works is set in <a href="settings">Settings</a>.</p>
+<h2>Networks</h2>
+<pre id="map-networks" class="map"></pre>
+<h2>Last 12 weeks</h2>
+<pre id="map-calendar" class="map"></pre>
+<h2>Sites</h2>
+<pre id="map-sites" class="map"></pre>
+<h2>Ads</h2>
+<p id="message" class="message" hidden>No ads collected yet</p>
+<ul id="rows" class="rows"></ul>
+</body>
+</html>

@@ -14,14 +14,17 @@ pub enum Page {
     Bookmarks,
     Settings,
     Extensions,
+    /// The Ad Vault (NOISE-10).
+    Vault,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [
+    pub const ALL: [Page; 5] = [
         Page::History,
         Page::Bookmarks,
         Page::Settings,
         Page::Extensions,
+        Page::Vault,
     ];
 
     pub fn name(self) -> &'static str {
@@ -30,6 +33,7 @@ impl Page {
             Page::Bookmarks => "bookmarks",
             Page::Settings => "settings",
             Page::Extensions => "extensions",
+            Page::Vault => "vault",
         }
     }
 

@@ -26,6 +26,10 @@ pub enum Command {
     GetSettings,
     /// Save the tab memory times as typed; the browser validates them (MEM-08, MEM-09).
     SaveSettings { suspend: String, discard: String },
+    /// The Ad Vault (NOISE-10, NOISE-11).
+    GetVault,
+    /// Empty the Ad Vault after the user confirms (NOISE-12).
+    ClearVault,
     /// The ad noise settings (NOISE-17).
     GetNoise,
     /// Change one ad noise setting, as typed or ticked (NOISE-17).
@@ -48,6 +52,20 @@ pub enum Command {
     SetExtensionEnabled { id: String, enabled: bool },
     /// Remove an extension; the browser asks the user to confirm (EXTM-04).
     RemoveExtension { id: String },
+}
+
+/// One ad as the Ad Vault lists it (NOISE-10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultRow {
+    pub site: String,
+    pub text: Option<String>,
+    pub image: Option<String>,
+    pub link: String,
+    pub found_at: i64,
+    /// "clicked", "waiting", "not clicked", "failed" or "skipped: local address".
+    pub state: String,
+    pub clicked_at: Option<i64>,
 }
 
 /// One installed extension as the extensions page shows it (EXTM-01).
@@ -130,6 +148,14 @@ pub enum Reply {
         error: Option<String>,
         /// The last save was applied.
         saved: bool,
+    },
+    /// The Ad Vault page (NOISE-10, NOISE-11).
+    Vault {
+        rows: Vec<VaultRow>,
+        /// The three ASCII maps.
+        maps: Vec<String>,
+        clicked: usize,
+        sites: usize,
     },
     /// The "Ad noise" section of the settings page (NOISE-17).
     Noise {

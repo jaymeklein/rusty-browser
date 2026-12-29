@@ -20,7 +20,7 @@ Testing follows STATE.md `## Testing`. Rules are tested in browser-core with fak
   Where: `settings.rs` `NoiseSettings`; `ipc.rs` `SetNoise`; `browser.rs`; `pages/settings.*`
 - [x] **S5** Revisits: hidden muted view, S seconds, one at a time, idle-only, the public check, a close mid-revisit - NOISE-13, NOISE-14, NOISE-15
   Where: `noise.rs` `due_revisit`, `revisited`, `drop_page`; `ports.rs` `ViewKind::Revisit`, `Shell::idle_ms`, `Jobs::check_public`; `browser.rs` revisit turn; `engine/mod.rs` hidden muted view; `win/mod.rs` idle; `tests/engine.rs` a due page reloaded with no tab and closed
-- [ ] **S6** The Ad Vault: the list, the three ASCII maps, Clear, the ☰ entry - NOISE-10, NOISE-11, NOISE-12
+- [x] **S6** The Ad Vault: the list, the three ASCII maps, Clear, the ☰ entry - NOISE-10, NOISE-11, NOISE-12
   Where: `noise.rs` `maps`; `internal.rs` `Page::Vault`; `ipc.rs` `GetVault`, `ClearVault`, `Reply::Vault`; `browser.rs` pages menu; `pages/vault.*`; `scripts/measure-shell-memory.ps1 -SeedVault` writes a 1,000-ad vault into its temporary profile (C1)
 
 ## Checks

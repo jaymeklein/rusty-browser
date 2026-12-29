@@ -364,6 +364,239 @@ impl Vault {
     }
 }
 
+/// Width and height of the network map (NOISE-11).
+const TREE_W: usize = 64;
+const TREE_H: usize = 14;
+/// Longest bar of the site map.
+const BAR_MAX: usize = 30;
+
+impl Vault {
+    /// Clicked ads as (site, network, unix ms), the network being the link's registrable
+    /// domain (NOISE-11).
+    fn clicks(&self) -> Vec<(String, String, i64)> {
+        self.ads
+            .iter()
+            .filter_map(|a| match a.state {
+                State::Clicked(at) => Some((a.site.clone(), site(&a.link), at)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ads clicked, and the sites they came from (NOISE-11).
+    pub fn totals(&self) -> (usize, usize) {
+        let clicks = self.clicks();
+        let sites: std::collections::BTreeSet<&str> = clicks.iter().map(|c| c.0.as_str()).collect();
+        (clicks.len(), sites.len())
+    }
+
+    /// The three ASCII maps of clicked ads (NOISE-11): (A) networks by share, (B) a 12-week
+    /// calendar ending on `now`'s day (UTC), (C) each site's networks. Each starts with the totals.
+    pub fn maps(&self, now: i64) -> [String; 3] {
+        let clicks = self.clicks();
+        let (clicked, sites) = self.totals();
+        let head = format!(
+            "{clicked} {} clicked on {sites} {}\n",
+            if clicked == 1 { "ad" } else { "ads" },
+            if sites == 1 { "site" } else { "sites" }
+        );
+        if clicks.is_empty() {
+            let none = format!("{head}No ads clicked yet.\n");
+            return [none.clone(), none.clone(), none];
+        }
+        [
+            head.clone() + &network_map(&clicks),
+            head.clone() + &calendar(&clicks, now),
+            head + &site_map(&clicks),
+        ]
+    }
+
+    /// Empty the vault and its revisit list (NOISE-12).
+    pub fn clear(&mut self) {
+        self.ads.clear();
+        self.pages.clear();
+    }
+}
+
+/// Counts per key, most first, then by name.
+fn ranked<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<(String, usize)> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for k in keys {
+        *counts.entry(k).or_default() += 1;
+    }
+    let mut v: Vec<(String, usize)> = counts.into_iter().map(|(k, n)| (k.to_owned(), n)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
+/// (A): one box per network, its area by its share of clicks; boxes share their borders.
+fn network_map(clicks: &[(String, String, i64)]) -> String {
+    let networks = ranked(clicks.iter().map(|c| c.1.as_str()));
+    let mut grid = vec![vec![' '; TREE_W + 1]; TREE_H + 1];
+    let mut boxes = Vec::new();
+    split(&networks, (0, 0, TREE_W, TREE_H), &mut boxes);
+    // Corners are '+'; where a border crosses another, it becomes '+' too.
+    let mut put = |row: usize, col: usize, ch: char| {
+        let cell: &mut char = &mut grid[row][col];
+        *cell = match (*cell, ch) {
+            (' ', c) => c,
+            (old, c) if old == c => c,
+            _ => '+',
+        };
+    };
+    for &(x, y, w, h, _) in &boxes {
+        for col in x + 1..x + w {
+            put(y, col, '-');
+            put(y + h, col, '-');
+        }
+        for row in y + 1..y + h {
+            put(row, x, '|');
+            put(row, x + w, '|');
+        }
+        for (row, col) in [(y, x), (y, x + w), (y + h, x), (y + h, x + w)] {
+            put(row, col, '+');
+        }
+    }
+    for &(x, y, w, h, i) in &boxes {
+        let (name, n) = &networks[i];
+        let label = format!("{name} {n}");
+        // Labelled only when name and count fit inside the box.
+        if h >= 2 && label.chars().count() < w {
+            for (k, ch) in label.chars().enumerate() {
+                grid[y + 1][x + 1 + k] = ch;
+            }
+        }
+    }
+    let mut out: String = grid
+        .iter()
+        .map(|r| r.iter().collect::<String>().trim_end().to_owned() + "\n")
+        .collect();
+    let hidden: Vec<String> = networks
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !boxes.iter().any(|b| b.4 == *i && b.2 > 0))
+        .map(|(_, (name, n))| format!("{name} {n}"))
+        .collect();
+    if !hidden.is_empty() {
+        out += &format!("Too small to draw: {}\n", hidden.join(", "));
+    }
+    out
+}
+
+/// Lay `items` (indices into the ranked list, all of them) out in the rectangle, splitting the
+/// longer side between two groups of near-equal clicks.
+fn split(
+    items: &[(String, usize)],
+    rect: (usize, usize, usize, usize),
+    out: &mut Vec<(usize, usize, usize, usize, usize)>,
+) {
+    fn go(
+        items: &[(String, usize)],
+        from: usize,
+        to: usize,
+        (x, y, w, h): (usize, usize, usize, usize),
+        out: &mut Vec<(usize, usize, usize, usize, usize)>,
+    ) {
+        if from >= to {
+            return;
+        }
+        let wide = w >= h * 2;
+        let side = if wide { w } else { h };
+        if to - from == 1 || side < 4 {
+            // One network, or no room to split: the rest are too small to draw.
+            out.push((x, y, w, h, from));
+            return;
+        }
+        let total: usize = items[from..to].iter().map(|i| i.1).sum();
+        let mut first = 0;
+        let mut cut = from;
+        while cut < to - 1 && (first + items[cut].1) * 2 <= total.max(1) {
+            first += items[cut].1;
+            cut += 1;
+        }
+        if cut == from {
+            first = items[from].1;
+            cut = from + 1;
+        }
+        let part = ((side as f64) * first as f64 / total as f64).round() as usize;
+        let part = part.clamp(2, side - 2);
+        if wide {
+            go(items, from, cut, (x, y, part, h), out);
+            go(items, cut, to, (x + part, y, w - part, h), out);
+        } else {
+            go(items, from, cut, (x, y, w, part), out);
+            go(items, cut, to, (x, y + part, w, h - part), out);
+        }
+    }
+    go(items, 0, items.len(), rect, out);
+}
+
+/// (B): the last 12 weeks, Monday to Sunday down, one column per week, the last being `now`'s.
+fn calendar(clicks: &[(String, String, i64)], now: i64) -> String {
+    let today = now.div_euclid(DAY_MS);
+    // 1970-01-01 was a Thursday; Monday is 0.
+    let weekday = (today + 3).rem_euclid(7);
+    let start = today - weekday - 11 * 7;
+    let mut days = [0usize; 12 * 7];
+    for (_, _, at) in clicks {
+        let d = at.div_euclid(DAY_MS);
+        if (start..=today).contains(&d) {
+            days[(d - start) as usize] += 1;
+        }
+    }
+    let mark = |n: usize| match n {
+        0 => ' ',
+        1..=5 => '.',
+        6..=20 => ':',
+        21..=50 => '#',
+        _ => '@',
+    };
+    let mut out = String::from("    12 weeks, oldest left\n");
+    for (row, name) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        .iter()
+        .enumerate()
+    {
+        let cells: String = (0..12)
+            .map(|week| {
+                let i = week * 7 + row;
+                let d = start + i as i64;
+                if d > today { ' ' } else { mark(days[i]) }
+            })
+            .flat_map(|c| [c, ' '])
+            .collect();
+        out += &format!("{name} {}\n", cells.trim_end());
+    }
+    out + ". 1-5   : 6-20   # 21-50   @ 51+\n"
+}
+
+/// (C): each site, most clicked first, with one bar per network clicked from it.
+fn site_map(clicks: &[(String, String, i64)]) -> String {
+    let max = ranked(clicks.iter().map(|c| c.0.as_str()));
+    let most = clicks.iter().map(|c| (c.0.as_str(), c.1.as_str())).fold(
+        BTreeMap::<(&str, &str), usize>::new(),
+        |mut m, k| {
+            *m.entry(k).or_default() += 1;
+            m
+        },
+    );
+    let top = most.values().copied().max().unwrap_or(1);
+    let mut out = String::new();
+    for (site, _) in &max {
+        out += &format!("{site}\n");
+        let networks = ranked(clicks.iter().filter(|c| &c.0 == site).map(|c| c.1.as_str()));
+        let width = networks
+            .iter()
+            .map(|n| n.0.chars().count())
+            .max()
+            .unwrap_or(0);
+        for (network, n) in networks {
+            let bar = (n * BAR_MAX).div_ceil(top).max(1);
+            out += &format!("  {network:<width$} {} {n}\n", "#".repeat(bar));
+        }
+    }
+    out
+}
+
 /// A hostname only a local network knows (NOISE-08).
 pub fn local_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -846,6 +1079,140 @@ mod tests {
             NoiseSettings::default(),
             "a file from before ad noise has it on"
         );
+    }
+
+    /// A vault with `n` ads from `page` to `network`, clicked at `at`.
+    fn clicked_ads(v: &mut Vault, page: &str, network: &str, n: usize, at: i64) {
+        for i in 0..n {
+            let link = format!("https://click.{network}/{page}/{at}/{i}");
+            record(v, page, vec![found(&link, Some("ad"), None)], at);
+            let id = v.ads().last().map(|a| a.id).expect("recorded");
+            v.clicked(id, Ok(()), at);
+        }
+    }
+
+    /// 2026-03-11, a Wednesday, noon UTC.
+    const WED: i64 = 1_773_230_400_000;
+
+    fn sample() -> Vault {
+        let mut v = Vault::default();
+        clicked_ads(&mut v, "https://news.example/a", "doubleclick.net", 30, WED);
+        clicked_ads(
+            &mut v,
+            "https://news.example/b",
+            "taboola.com",
+            10,
+            WED - DAY_MS,
+        );
+        clicked_ads(
+            &mut v,
+            "https://shop.example/",
+            "doubleclick.net",
+            6,
+            WED - 8 * DAY_MS,
+        );
+        clicked_ads(
+            &mut v,
+            "https://shop.example/",
+            "criteo.com",
+            2,
+            WED - 90 * DAY_MS,
+        );
+        // Not clicked: left out of every map.
+        record(
+            &mut v,
+            "https://blog.example/",
+            vec![found("https://ads.example/x", None, None)],
+            WED,
+        );
+        v
+    }
+
+    #[test]
+    fn noise_11_the_network_map_sizes_boxes_by_share_and_labels_those_that_fit() {
+        let [a, _, _] = sample().maps(WED);
+        println!("{a}");
+        assert!(a.starts_with("48 ads clicked on 2 sites\n"), "totals");
+        assert!(a.contains("doubleclick.net 36"));
+        assert!(a.contains("taboola.com 10"));
+        let width = |label: &str| {
+            let line = a.lines().find(|l| l.contains(label)).expect("drawn");
+            let at = line.find(label).expect("label");
+            let left = line[..at].rfind('|').expect("left border");
+            let right = at + line[at..].find('|').expect("right border");
+            right - left
+        };
+        assert!(
+            width("doubleclick.net") > width("taboola.com"),
+            "bigger share, bigger box"
+        );
+        assert!(!a.contains("ads.example"), "only clicked ads");
+    }
+
+    #[test]
+    fn noise_11_the_calendar_marks_12_weeks_of_days_by_clicks() {
+        let [_, b, _] = sample().maps(WED);
+        println!("{b}");
+        let row = |day: &str| {
+            b.lines()
+                .find(|l| l.starts_with(day))
+                .map(|l| l[4..].to_owned())
+                .expect("row")
+        };
+        // The last column is this week: Wednesday 30 clicks, Tuesday 10.
+        assert_eq!(row("Wed").chars().nth(22), Some('#'));
+        assert_eq!(row("Tue").chars().nth(22), Some(':'));
+        // Last week's Tuesday: 6 clicks.
+        assert_eq!(row("Tue").chars().nth(20), Some(':'));
+        // Days after today are blank, and 90 days ago is off the map.
+        assert_eq!(row("Thu").chars().nth(22), None);
+        let marks: usize = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+            .iter()
+            .map(|d| row(d).chars().filter(|c| !c.is_whitespace()).count())
+            .sum();
+        assert_eq!(marks, 3, "three days with clicks in the 12 weeks");
+        assert!(b.contains(". 1-5   : 6-20   # 21-50   @ 51+"));
+        assert!(b.starts_with("48 ads clicked on 2 sites\n"));
+    }
+
+    #[test]
+    fn noise_11_the_site_map_has_a_bar_per_network_with_its_count() {
+        let [_, _, c] = sample().maps(WED);
+        println!("{c}");
+        let lines: Vec<&str> = c.lines().collect();
+        assert_eq!(lines[0], "48 ads clicked on 2 sites");
+        assert_eq!(lines[1], "news.example");
+        assert!(
+            lines[2].starts_with("  doubleclick.net #") && lines[2].ends_with(" 30"),
+            "{}",
+            lines[2]
+        );
+        assert!(
+            lines[3].starts_with("  taboola.com     #") && lines[3].ends_with(" 10"),
+            "{}",
+            lines[3]
+        );
+        assert_eq!(lines[4], "shop.example");
+        assert!(lines[5].ends_with(" 6") && lines[6].ends_with(" 2"));
+        let bar = |l: &str| l.matches('#').count();
+        assert_eq!(bar(lines[2]), 30);
+        assert_eq!(bar(lines[3]), 10);
+    }
+
+    #[test]
+    fn noise_11_with_nothing_clicked_each_map_says_so() {
+        let maps = Vault::default().maps(WED);
+        for m in maps {
+            assert_eq!(m, "0 ads clicked on 0 sites\nNo ads clicked yet.\n");
+        }
+    }
+
+    #[test]
+    fn noise_12_clear_empties_the_vault_and_its_revisit_list() {
+        let mut v = sample();
+        v.clear();
+        assert!(v.ads().is_empty() && v.pages().is_empty());
+        assert_eq!(v.due_revisit(i64::MAX / 2, 1), None);
     }
 
     #[test]

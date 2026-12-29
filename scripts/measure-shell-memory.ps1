@@ -2,9 +2,11 @@
 # Builds the release binary, starts it with a throwaway profile, waits for the filter engine and
 # companion to be built and the shell to settle, reads the shell's private bytes (WebView2 child processes are not counted), and
 # stops only the process it started.
+# -SeedVault writes a full Ad Vault (1,000 ads, ad-noise check C1) into the profile first.
 param(
     [int]$BudgetMB = 30,
-    [int]$SettleSeconds = 15
+    [int]$SettleSeconds = 15,
+    [switch]$SeedVault
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -45,6 +47,24 @@ public static class Launcher {
 
 $profileRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("rusty-mem-" + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $profileRoot | Out-Null
+if ($SeedVault) {
+    # 1,000 clicked ads from 100 sites to 20 networks over the last 90 days, text at its 200-char
+    # limit, so the vault is as large as it gets.
+    $data = Join-Path $profileRoot 'RustyBrowser\data'
+    New-Item -ItemType Directory -Path $data -Force | Out-Null
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $text = 'x' * 200
+    $ads = for ($i = 0; $i -lt 1000; $i++) {
+        $at = $now - ($i * 7776000L)
+        @{ id = $i + 1; page = "https://site$($i % 100).example/page$i"; site = "site$($i % 100).example";
+           link = "https://click.network$($i % 20).example/c?id=$i"; text = $text; image = $null;
+           found_at = $at; state = @{ Clicked = $at }; attempts = 0 }
+    }
+    $pages = @{}
+    foreach ($ad in $ads) { $pages[$ad.page] = $ad.found_at }
+    $vault = @{ next_id = 1001; ads = @($ads); pages = $pages } | ConvertTo-Json -Depth 5 -Compress
+    [System.IO.File]::WriteAllText((Join-Path $data 'vault.json'), $vault)
+}
 $previous = $env:LOCALAPPDATA
 $env:LOCALAPPDATA = $profileRoot
 try {
