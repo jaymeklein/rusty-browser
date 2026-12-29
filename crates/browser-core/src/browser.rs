@@ -1041,6 +1041,27 @@ impl Browser {
                 return;
             }
             Command::GetSettings => self.settings_reply(None, false),
+            Command::GetNoise => Reply::Noise {
+                settings: self.settings.noise.clone(),
+                error: None,
+            },
+            Command::SetNoise { key, value } => {
+                let was_clicking = self.settings.noise.click;
+                let error = self.settings.noise.set(&key, &value).err();
+                if error.is_none() {
+                    self.dirty.insert(StoreId::Settings);
+                    self.flush(out);
+                    if was_clicking && !self.settings.noise.click {
+                        // Nothing more is sent once clicking is off (NOISE-09).
+                        out.jobs.stop_clicks();
+                    }
+                    self.click_next(out);
+                }
+                Reply::Noise {
+                    settings: self.settings.noise.clone(),
+                    error,
+                }
+            }
             Command::SaveSettings { suspend, discard } => {
                 let result = self.settings.apply_minutes(&suspend, &discard);
                 self.dirty.insert(StoreId::Settings);
@@ -3318,6 +3339,104 @@ mod tests {
             last_reply(&rig, view)["message"],
             "No bookmarks yet - use the star in the toolbar"
         );
+    }
+
+    #[test]
+    fn noise_17_the_ad_noise_section_shows_the_defaults_applies_changes_and_keeps_them() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        let view = ipc(&mut b, &mut rig, INTERNAL_SETTINGS, r#"{"cmd":"getNoise"}"#);
+        let reply = last_reply(&rig, view);
+        assert_eq!(
+            reply["settings"],
+            serde_json::json!({
+                "click": true, "interval_secs": 30, "share_percent": 100, "never_click": [],
+                "revisit": true, "revisit_days": 7, "revisit_secs": 60, "idle_only": false
+            })
+        );
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"setNoise","key":"interval","value":"3601"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(
+            reply["error"],
+            "Seconds between clicks must be between 5 and 3600"
+        );
+        assert_eq!(reply["settings"]["interval_secs"], 30, "the old value kept");
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"setNoise","key":"interval","value":"60"}"#,
+        );
+        let reply = last_reply(&rig, view);
+        assert_eq!(reply["error"], serde_json::Value::Null);
+        assert_eq!(
+            rig.storage.json("settings.json")["noise"]["interval_secs"],
+            60,
+            "saved at once"
+        );
+        // Applies at once: the next click waits 60 s now.
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/1", "https://ads.example/2"],
+        );
+        let first = rig.jobs.clicks[0].0;
+        clicked(&mut b, &mut rig, first, Ok(()));
+        rig.clock.advance(Duration::from_secs(30));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.clicks.len(), 1);
+        rig.clock.advance(Duration::from_secs(30));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.clicks.len(), 2);
+        // Survives a restart.
+        let mut again = Browser::new();
+        again.set_settings(
+            serde_json::from_value(rig.storage.json("settings.json")).expect("settings"),
+        );
+        assert_eq!(again.settings().noise.interval_secs, 60);
+    }
+
+    #[test]
+    fn noise_09_switching_clicking_off_stops_the_click_in_flight() {
+        let (mut b, mut rig) = started();
+        act(&mut b, &mut rig, Action::OpenPage(Page::Settings));
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/1", "https://ads.example/2"],
+        );
+        assert_eq!(rig.jobs.clicks.len(), 1, "one in flight");
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"setNoise","key":"click","value":"false"}"#,
+        );
+        assert_eq!(rig.jobs.stops, 1);
+        let id = rig.jobs.clicks[0].0;
+        clicked(&mut b, &mut rig, id, Err(crate::noise::ClickError::Stopped));
+        rig.clock.advance(Duration::from_secs(600));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.clicks.len(), 1, "nothing more is sent");
+        ipc(
+            &mut b,
+            &mut rig,
+            INTERNAL_SETTINGS,
+            r#"{"cmd":"setNoise","key":"click","value":"true"}"#,
+        );
+        assert_eq!(
+            rig.jobs.clicks.len(),
+            2,
+            "on again: the stopped one, still waiting"
+        );
+        assert_eq!(rig.jobs.clicks[1].0, id);
     }
 
     #[test]

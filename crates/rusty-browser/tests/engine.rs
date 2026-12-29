@@ -39,7 +39,11 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 27] = [
+        let scenarios: [Scenario; 28] = [
+            (
+                "NOISE-17 the settings page shows the ad noise settings and sends each change at once",
+                noise_17,
+            ),
             (
                 "NOISE-05 a click follows the redirect with the browser's cookies and User-Agent, and stores the cookies a response sets",
                 noise_05,
@@ -480,6 +484,7 @@ mod windows_only {
         expect(first, r#"{"cmd":"getSettings"}"#)?;
         let (_, second) = wait_ipc(&rx, view, "the filter lists query")?;
         expect(second, r#"{"cmd":"listFilters"}"#)?;
+        wait_ipc(&rx, view, "the ad noise query")?;
         let reply = ipc::Reply::Settings {
             suspend: 7,
             discard: 20,
@@ -507,6 +512,47 @@ mod windows_only {
         )
     }
 
+    fn noise_17() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx) = engine_with_events(dir.path())?;
+        let view = ViewId(1);
+        engine.create(view, ViewKind::Tab, &Page::Settings.serve_url());
+        wait_ipc(&rx, view, "the settings query")?;
+        wait_ipc(&rx, view, "the filter lists query")?;
+        let (_, query) = wait_ipc(&rx, view, "the ad noise query")?;
+        expect(query, r#"{"cmd":"getNoise"}"#)?;
+        let settings = browser_core::noise::NoiseSettings {
+            never_click: vec!["news.example".into(), "shop.example".into()],
+            ..Default::default()
+        };
+        engine.eval(
+            view,
+            &ipc::reply_script(&ipc::Reply::Noise {
+                settings,
+                error: Some("Seconds between clicks must be between 5 and 3600".into()),
+            }),
+        );
+        engine.eval(
+            view,
+            "window.ipc.postMessage([...document.querySelectorAll('#noise [data-key]')].map(i => i.dataset.key + '=' + (i.type === 'checkbox' ? i.checked : i.value.replace(/\\n/g, ','))).concat(document.getElementById('noise-result').textContent).join('|'))",
+        );
+        let (_, shown) = wait_ipc(&rx, view, "the shown ad noise settings")?;
+        expect(
+            shown,
+            "click=true|interval=30|share=100|never=news.example,shop.example|revisit=true|days=7|revisitSecs=60|idle=false\
+             |Seconds between clicks must be between 5 and 3600",
+        )?;
+        engine.eval(
+            view,
+            "const i = document.getElementById('noise-interval'); i.value = '45'; i.dispatchEvent(new Event('change', { bubbles: true }))",
+        );
+        let (_, sent) = wait_ipc(&rx, view, "the interval change")?;
+        expect(sent, r#"{"cmd":"setNoise","key":"interval","value":"45"}"#)?;
+        engine.eval(view, "document.getElementById('noise-idle').click()");
+        let (_, sent) = wait_ipc(&rx, view, "the idle change")?;
+        expect(sent, r#"{"cmd":"setNoise","key":"idle","value":"true"}"#)
+    }
+
     fn flt_01() -> Outcome {
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
         let (mut engine, rx) = engine_with_events(dir.path())?;
@@ -514,6 +560,7 @@ mod windows_only {
         engine.create(view, ViewKind::Tab, &Page::Settings.serve_url());
         wait_ipc(&rx, view, "the settings query")?;
         wait_ipc(&rx, view, "the filter lists query")?;
+        wait_ipc(&rx, view, "the ad noise query")?;
         let row = |title: &str, rules, updated_at, error: Option<&str>| {
             browser_core::adblock::ListStatus {
                 url: format!("https://lists.example/{title}.txt"),

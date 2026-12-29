@@ -26,6 +26,10 @@ pub enum Command {
     GetSettings,
     /// Save the tab memory times as typed; the browser validates them (MEM-08, MEM-09).
     SaveSettings { suspend: String, discard: String },
+    /// The ad noise settings (NOISE-17).
+    GetNoise,
+    /// Change one ad noise setting, as typed or ticked (NOISE-17).
+    SetNoise { key: String, value: String },
     /// The filter lists and their state (FLT-01).
     ListFilters,
     /// Add a filter list by the URL the user typed (FLT-03).
@@ -126,6 +130,12 @@ pub enum Reply {
         error: Option<String>,
         /// The last save was applied.
         saved: bool,
+    },
+    /// The "Ad noise" section of the settings page (NOISE-17).
+    Noise {
+        settings: crate::noise::NoiseSettings,
+        /// Why the last change was refused; the shown values are the kept ones.
+        error: Option<String>,
     },
     /// The filter lists section of the settings page (FLT-01).
     #[serde(rename_all = "camelCase")]

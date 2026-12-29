@@ -67,6 +67,32 @@
     rusty.send({ cmd: 'addFilterList', url: url.value });
   });
 
+  // Ad noise: each change applies at once; a refused value shows why and the kept one returns
+  // (NOISE-17).
+  const noise = document.getElementById('noise');
+  const noiseResult = document.getElementById('noise-result');
+  const field = (key) => noise.querySelector(`[data-key="${key}"]`);
+  rusty.on('noise', (reply) => {
+    const s = reply.settings;
+    field('click').checked = s.click;
+    field('interval').value = String(s.interval_secs);
+    field('share').value = String(s.share_percent);
+    if (document.activeElement !== field('never')) field('never').value = s.never_click.join('\n');
+    field('revisit').checked = s.revisit;
+    field('days').value = String(s.revisit_days);
+    field('revisitSecs').value = String(s.revisit_secs);
+    field('idle').checked = s.idle_only;
+    noiseResult.className = reply.error ? 'error' : '';
+    noiseResult.textContent = reply.error || '';
+  });
+  noise.addEventListener('change', (event) => {
+    const input = event.target;
+    if (!input.dataset.key) return;
+    const value = input.type === 'checkbox' ? String(input.checked) : input.value;
+    rusty.send({ cmd: 'setNoise', key: input.dataset.key, value });
+  });
+
   rusty.send({ cmd: 'getSettings' });
   rusty.send({ cmd: 'listFilters' });
+  rusty.send({ cmd: 'getNoise' });
 })();

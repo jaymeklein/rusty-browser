@@ -31,5 +31,27 @@
   <button type="submit">Add</button>
   <span id="added" role="status"></span>
 </form>
+<h2>Ad noise</h2>
+<p>Ads the blocker hides are collected in the Ad Vault and clicked in the background with your cookies, so trackers learn nothing true about you. Nothing is shown or played.</p>
+<div id="noise" class="settings">
+  <label for="noise-click">Click ads</label>
+  <input id="noise-click" data-key="click" type="checkbox">
+  <label for="noise-interval">Seconds between clicks</label>
+  <input id="noise-interval" data-key="interval" inputmode="numeric" autocomplete="off">
+  <label for="noise-share">Share of ads clicked (%)</label>
+  <input id="noise-share" data-key="share" inputmode="numeric" autocomplete="off">
+  <label for="noise-never">Sites never clicked (one per line)</label>
+  <textarea id="noise-never" data-key="never" rows="3" autocomplete="off" spellcheck="false"></textarea>
+  <label for="noise-revisit">Revisit pages</label>
+  <input id="noise-revisit" data-key="revisit" type="checkbox">
+  <label for="noise-days">Days before revisit</label>
+  <input id="noise-days" data-key="days" inputmode="numeric" autocomplete="off">
+  <label for="noise-revisit-secs">Seconds per revisit</label>
+  <input id="noise-revisit-secs" data-key="revisitSecs" inputmode="numeric" autocomplete="off">
+  <label for="noise-idle">Only when idle</label>
+  <input id="noise-idle" data-key="idle" type="checkbox">
+  <p class="hint">Revisits reopen a page where ads were found, hidden and muted, to collect and click its new ads. "Only when idle" waits for 2 minutes without input.</p>
+  <span id="noise-result" role="status"></span>
+</div>
 </body>
 </html>

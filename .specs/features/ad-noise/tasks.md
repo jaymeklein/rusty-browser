@@ -16,7 +16,7 @@ Testing follows STATE.md `## Testing`. Rules are tested in browser-core with fak
   Where: `noise.rs` dedupe, cap and page pruning; `sw.js` `sender.tab.url`; `cs.js` re-pass after mutations; engine scenario with an ad iframe and a late link
 - [x] **S3** Clicking: the click turn, share and never-click sites, the clicker with cookies and redirects, local-address refusal, retries, stop - NOISE-05, NOISE-06, NOISE-07, NOISE-08, NOISE-09, NOISE-18
   Where: `noise.rs` `next_click`, `clicked`, `local_host`, `local_ip`, `click_url_ok`, `parse_set_cookie`; `ports.rs` `Jobs::click`, `stop_clicks`, `Clock::roll`; `browser.rs` click turn; `rusty-browser/clicker.rs` (hop loop, cookie manager, User-Agent, resolver, `proxy(None)`); `engine` exposes the cookie manager; `tests/engine.rs` local ad server sees the cookie, sets one back, redirect, stop
-- [ ] **S4** Settings: the "Ad noise" section with ranges, defaults for old settings files - NOISE-17
+- [x] **S4** Settings: the "Ad noise" section with ranges, defaults for old settings files - NOISE-17
   Where: `settings.rs` `NoiseSettings`; `ipc.rs` `SetNoise`; `browser.rs`; `pages/settings.*`
 - [ ] **S5** Revisits: hidden muted view, S seconds, one at a time, idle-only, the public check, a close mid-revisit - NOISE-13, NOISE-14, NOISE-15
   Where: `noise.rs` `due_revisit`, `revisited`, `drop_page`; `ports.rs` `ViewKind::Revisit`, `Shell::idle_ms`, `Jobs::check_public`; `browser.rs` revisit turn; `engine/mod.rs` hidden muted view; `win/mod.rs` idle; `tests/engine.rs` a due page reloaded with no tab and closed

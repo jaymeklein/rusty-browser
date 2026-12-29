@@ -79,6 +79,46 @@ impl NoiseSettings {
         self
     }
 
+    /// Apply one change from the settings page (NOISE-17). `key` names the setting, `value` is
+    /// what the user typed or ticked. A value outside its range is refused with
+    /// "<setting> must be between <min> and <max>", and nothing changes.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let number = |name: &str, (lo, hi): (u32, u32)| -> Result<u32, String> {
+            value
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|v| (lo..=hi).contains(v))
+                .ok_or_else(|| format!("{name} must be between {lo} and {hi}"))
+        };
+        let flag = || value == "true";
+        match key {
+            "click" => self.click = flag(),
+            "interval" => self.interval_secs = number("Seconds between clicks", INTERVAL_RANGE)?,
+            "share" => {
+                self.share_percent = number("Share of ads clicked", SHARE_RANGE)? as u8;
+            }
+            "never" => {
+                let mut sites: Vec<String> = Vec::new();
+                for line in value.lines() {
+                    let site = line.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if !site.is_empty() && !sites.contains(&site) {
+                        sites.push(site);
+                    }
+                }
+                self.never_click = sites;
+            }
+            "revisit" => self.revisit = flag(),
+            "days" => self.revisit_days = number("Days before revisit", DAYS_RANGE)?,
+            "revisitSecs" => {
+                self.revisit_secs = number("Seconds per revisit", REVISIT_SECS_RANGE)?;
+            }
+            "idle" => self.idle_only = flag(),
+            _ => return Err(format!("Unknown setting {key}")),
+        }
+        Ok(())
+    }
+
     /// `host` is a listed site or under one (NOISE-07).
     pub fn never(&self, host: &str) -> bool {
         self.never_click.iter().any(|s| {
@@ -688,6 +728,77 @@ mod tests {
         assert!(parse_set_cookie("x=1; Domain=co.uk", "https://ads.co.uk/", now).is_none());
         assert!(parse_set_cookie("x=1; Secure", "http://ads.example/", now).is_none());
         assert!(parse_set_cookie("=1", "https://ads.example/", now).is_none());
+    }
+
+    #[test]
+    fn noise_17_a_setting_out_of_range_is_refused_and_the_old_value_kept() {
+        let mut n = NoiseSettings::default();
+        for (key, bad, message) in [
+            (
+                "interval",
+                "4",
+                "Seconds between clicks must be between 5 and 3600",
+            ),
+            (
+                "interval",
+                "3601",
+                "Seconds between clicks must be between 5 and 3600",
+            ),
+            (
+                "interval",
+                "ten",
+                "Seconds between clicks must be between 5 and 3600",
+            ),
+            (
+                "share",
+                "101",
+                "Share of ads clicked must be between 0 and 100",
+            ),
+            ("days", "0", "Days before revisit must be between 1 and 365"),
+            (
+                "days",
+                "366",
+                "Days before revisit must be between 1 and 365",
+            ),
+            (
+                "revisitSecs",
+                "9",
+                "Seconds per revisit must be between 10 and 600",
+            ),
+            (
+                "revisitSecs",
+                "601",
+                "Seconds per revisit must be between 10 and 600",
+            ),
+        ] {
+            assert_eq!(n.set(key, bad), Err(message.to_owned()), "{key}={bad}");
+        }
+        assert_eq!(n, NoiseSettings::default(), "nothing changed");
+        for (key, good) in [
+            ("click", "false"),
+            ("interval", "5"),
+            ("share", "0"),
+            ("never", "News.example\n\n .shop.example \nnews.example"),
+            ("revisit", "false"),
+            ("days", "365"),
+            ("revisitSecs", "600"),
+            ("idle", "true"),
+        ] {
+            assert_eq!(n.set(key, good), Ok(()), "{key}={good}");
+        }
+        assert_eq!(
+            n,
+            NoiseSettings {
+                click: false,
+                interval_secs: 5,
+                share_percent: 0,
+                never_click: vec!["news.example".into(), "shop.example".into()],
+                revisit: false,
+                revisit_days: 365,
+                revisit_secs: 600,
+                idle_only: true,
+            }
+        );
     }
 
     #[test]
