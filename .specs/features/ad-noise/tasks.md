@@ -34,5 +34,5 @@ Proof: walk
 ## Handoff
 
 **Settled mid-build:** push each slice commit to GitHub - user (browser-mvp): "Start commiting to github: https://github.com/jaymeklein/rusty-browser"; keep build output small - user: "remember to clear the build files, the folder has more than 6gb alreadt"; mute test audio - user: "please mute yours test videos?"
-**Dispatched:** none
-**Walked:** none
+**Dispatched:** Verifier at the commit that adds this line (the code of d3901a4 plus the `-SeedVault` read check in `scripts/measure-shell-memory.ps1`), diff c5c1f5d^..that commit, 2026-12-28
+**Walked:** 2026-12-28 at d3901a4, release build. C1: `measure-shell-memory.ps1 -SeedVault`, a 1,000-ad vault seeded and read (no `vault.json.corrupt-*`), one blank tab, filter engine and companion built: 25.8 MB private bytes (an earlier run without the read check: 26.2 MB) - passes at most 30 MB. C2: the six pages of `scripts/compare-with-brave.ps1`, minimized with warmed profiles, three alternating runs, process-tree private bytes over the last 10 of 90 s. Ad noise off (`settings.json` click and revisit off) 1,093.1 / 717.0 / 719.6 MB, median 719.6; ad noise on (defaults) 1,071.9 / 729.5 / 706.8 MB, median 729.5: +1.4% - passes within 5%. 15 processes in both (16 in each first run), so no new process. The run collected 3 ads and clicked all 3 with ad noise on, and collected 6 and clicked none with it off.

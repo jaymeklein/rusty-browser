@@ -88,6 +88,15 @@ try {
     if ($process.HasExited) { throw "rusty-browser exited early with code $($process.ExitCode)" }
     $mb = [math]::Round($process.PrivateMemorySize64 / 1MB, 1)
     Write-Output "rusty-browser.exe private bytes: $mb MB (budget $BudgetMB MB)"
+    if ($SeedVault) {
+        # An unreadable store is renamed <name>.corrupt-<time> (DATA-02): then the vault measured
+        # would have been empty.
+        $aside = Get-ChildItem -Path (Join-Path $profileRoot 'RustyBrowser\data') -Filter 'vault.json.corrupt-*' -ErrorAction SilentlyContinue
+        if ($aside -or -not (Test-Path (Join-Path $profileRoot 'RustyBrowser\data\vault.json'))) {
+            throw "the seeded vault was not read"
+        }
+        Write-Output "seeded vault: 1,000 ads, read"
+    }
 } finally {
     if (-not $process.HasExited) { Stop-Process -Id $process.Id -Confirm:$false }
     Start-Sleep -Seconds 2
