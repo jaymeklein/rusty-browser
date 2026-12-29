@@ -52,8 +52,47 @@
     }
     if (ads.length) chrome.runtime.sendMessage({ ads }).catch(() => {});
   };
+  // Ads in frames (NOISE-25): in a subframe, its cross-site links, each once, with the
+  // frame's address; the shell files them only for a revisit, and only for ad frames.
+  const sub = window !== window.top;
+  const frame = () => {
+    const own = location.href;
+    if (/^https?:/.test(own)) return own;
+    const up = location.ancestorOrigins;
+    return up && up.length ? up[0] + '/' : '';
+  };
+  let host = '';
+  try {
+    host = new URL(frame()).hostname;
+  } catch (e) {}
+  const tail = (h) => h.split('.').slice(-2).join('.');
+  let framed = 0;
+  const collectFrame = () => {
+    const ads = [];
+    for (const a of document.querySelectorAll('a[href]')) {
+      if (framed >= 20 || ads.length >= 20) break;
+      if (!/^https?:/.test(a.href) || links.has(a.href)) continue;
+      let to = '';
+      try {
+        to = new URL(a.href).hostname;
+      } catch (e) {
+        continue;
+      }
+      if (host && tail(to) === tail(host)) continue;
+      links.add(a.href);
+      framed++;
+      const text = (a.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+      const img = a.querySelector('img');
+      ads.push(text ? { link: a.href, text } : { link: a.href, image: img ? img.currentSrc || img.src : null });
+    }
+    if (ads.length) chrome.runtime.sendMessage({ ads, frame: frame() }).catch(() => {});
+  };
   const later = () => {
-    if (hidden.size && !timer) timer = setTimeout(collect, 1000);
+    if ((hidden.size || sub) && !timer)
+      timer = setTimeout(() => {
+        collect();
+        if (sub) collectFrame();
+      }, 1000);
   };
   const send = (first) => {
     if (!first && !c.length && !i.length) return;
@@ -70,6 +109,7 @@
   };
   if (document.documentElement) scan(document.documentElement);
   send(true);
+  if (sub) later();
   new MutationObserver((records) => {
     for (const r of records) {
       if (r.type === 'attributes') add(r.target);

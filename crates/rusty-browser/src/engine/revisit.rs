@@ -16,7 +16,14 @@ use webview2_com::{
     GetCookiesCompletedHandler, PermissionRequestedEventHandler,
     ProfileAddBrowserExtensionCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
-use windows_core::{HSTRING, Interface, PWSTR, w};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SetTimer, ShowWindow, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
+};
+use windows_core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
 use crate::proxy::{Policy, Proxy};
 
@@ -31,25 +38,171 @@ pub struct RevisitSetup {
     pub policy: Arc<Policy>,
 }
 
-/// A running revisit environment and its proxy.
+/// The size of the revisit page, as a common desktop window (physical pixels).
+pub(super) const BOUNDS: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: 1280,
+    bottom: 900,
+};
+
+/// A running revisit environment, its proxy and the off-screen window its page is shown in.
 pub(super) struct RevisitEnv {
     pub environment: ICoreWebView2Environment,
+    pub window: HWND,
     _proxy: Proxy,
+}
+
+impl Drop for RevisitEnv {
+    fn drop(&mut self) {
+        // SAFETY: destroying our own window; its web view was dropped first.
+        unsafe {
+            let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+unsafe extern "system" fn revisit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: default handling for every message.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// How long a closed revisit's engine is kept for the next revisit. WebView2 refuses a new
+/// environment on the revisit profile while the last one's browser is still exiting
+/// (`0x8007139F`), so back-to-back revisits reuse it; past this it is shut down (check C3).
+const PARK_MS: u32 = 20_000;
+
+thread_local! {
+    static PARKED: std::cell::RefCell<Option<(usize, PathBuf, RevisitEnv)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Keep `env`, made for `profile`, for [`PARK_MS`], for the next revisit.
+pub(super) fn park(profile: &Path, env: RevisitEnv) {
+    drop(take_parked());
+    // SAFETY: a thread timer with no window; this thread's message loop dispatches it.
+    let id = unsafe { SetTimer(None, 0, PARK_MS, Some(park_expired)) };
+    PARKED.with_borrow_mut(|p| *p = Some((id, profile.to_owned(), env)));
+}
+
+/// The parked engine made for `profile`, if it is still kept; another profile's is shut down.
+pub(super) fn unpark(profile: &Path) -> Option<RevisitEnv> {
+    let (made_for, env) = take_parked()?;
+    (made_for == profile).then_some(env)
+}
+
+fn take_parked() -> Option<(PathBuf, RevisitEnv)> {
+    let (id, profile, env) = PARKED.with_borrow_mut(Option::take)?;
+    // SAFETY: killing our own thread timer.
+    unsafe {
+        let _ = KillTimer(None, id);
+    }
+    Some((profile, env))
+}
+
+/// Shut down a parked engine now.
+pub(super) fn shut_parked() {
+    drop(take_parked());
+}
+
+unsafe extern "system" fn park_expired(_: HWND, _: u32, _: usize, _: u32) {
+    shut_parked();
+}
+
+/// How often the revisit page is scrolled down by most of a screen, as a reader would: ad
+/// slots below the first screen load only when scrolled near (NOISE-25).
+const SCROLL_MS: u32 = 2_500;
+
+thread_local! {
+    static SCROLLING: std::cell::RefCell<Option<(usize, ICoreWebView2)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Scroll `core`'s page down a screen every [`SCROLL_MS`] until [`stop_scrolling`].
+pub(super) fn scroll(core: &ICoreWebView2) {
+    stop_scrolling();
+    // SAFETY: a thread timer with no window; this thread's message loop dispatches it.
+    let id = unsafe { SetTimer(None, 0, SCROLL_MS, Some(scroll_step)) };
+    SCROLLING.with_borrow_mut(|s| *s = Some((id, core.clone())));
+}
+
+pub(super) fn stop_scrolling() {
+    if let Some((id, _)) = SCROLLING.with_borrow_mut(Option::take) {
+        // SAFETY: killing our own thread timer.
+        unsafe {
+            let _ = KillTimer(None, id);
+        }
+    }
+}
+
+unsafe extern "system" fn scroll_step(_: HWND, _: u32, _: usize, _: u32) {
+    SCROLLING.with_borrow(|s| {
+        if let Some((_, core)) = s {
+            // SAFETY: a script run on a live web view, its result not awaited.
+            let _ = unsafe {
+                core.ExecuteScript(
+                    w!("window.scrollBy(0, Math.round(innerHeight * 0.8))"),
+                    None::<&webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2ExecuteScriptCompletedHandler>,
+                )
+            };
+        }
+    });
+}
+
+/// A window far off every screen, never activated and with no taskbar button: the revisit page
+/// is shown in it, so it renders its ads, and nobody sees it (NOISE-13, NOISE-25).
+fn offscreen_window(owner: HWND) -> anyhow::Result<HWND> {
+    const CLASS: PCWSTR = w!("RustyBrowserRevisit");
+    // SAFETY: plain Win32 calls on the UI thread; the window is destroyed with the environment.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(revisit_proc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CLASS,
+            w!("Revisit"),
+            WS_POPUP | WS_CLIPCHILDREN,
+            -32000,
+            -32000,
+            BOUNDS.right,
+            BOUNDS.bottom,
+            Some(owner),
+            None,
+            Some(instance),
+            None,
+        )?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Ok(hwnd)
+    }
 }
 
 /// Start the proxy and the environment that routes every connection through it, loopback
 /// included (External behavior: `--proxy-bypass-list=<-loopback>`). The page is never shown,
 /// so it gets no GPU process: about 70 MB less while a revisit is open (check C3).
-pub(super) fn start(setup: &RevisitSetup) -> anyhow::Result<RevisitEnv> {
+pub(super) fn start(setup: &RevisitSetup, owner: HWND) -> anyhow::Result<RevisitEnv> {
     let proxy = Proxy::start(Arc::clone(&setup.policy))?;
     let arguments = format!(
-        "{} --mute-audio --disable-gpu --proxy-server=http://127.0.0.1:{} --proxy-bypass-list=<-loopback>",
+        "{} --mute-audio --disable-gpu --disable-features=CalculateNativeWinOcclusion --proxy-server=http://127.0.0.1:{} --proxy-bypass-list=<-loopback>",
         super::BROWSER_ARGUMENTS,
         proxy.port()
     );
     let environment = super::environment(&setup.profile, &arguments)?;
+    let window = offscreen_window(owner)?;
     Ok(RevisitEnv {
         environment,
+        window,
         _proxy: proxy,
     })
 }

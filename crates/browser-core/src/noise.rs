@@ -178,6 +178,9 @@ pub struct Found {
     pub text: Option<String>,
     #[serde(default)]
     pub image: Option<String>,
+    /// The address of the frame the link was read in, for a link from a subframe (NOISE-25).
+    #[serde(default)]
+    pub frame: Option<String>,
 }
 
 /// Where an ad stands.
@@ -928,6 +931,7 @@ mod tests {
             link: link.into(),
             text: text.map(str::to_owned),
             image: image.map(str::to_owned),
+            frame: None,
         }
     }
 

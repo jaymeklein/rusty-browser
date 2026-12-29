@@ -202,14 +202,24 @@ impl WebEngine {
             anyhow::bail!("revisits are not set up");
         };
         if self.revisit_env.is_none() {
-            self.revisit_env = Some(revisit::start(&setup)?);
+            self.revisit_env = revisit::unpark(&setup.profile);
+        }
+        if self.revisit_env.is_none() {
+            self.revisit_env = Some(revisit::start(&setup, self.parent)?);
         }
         let environment = self
             .revisit_env
             .as_ref()
             .map(|e| e.environment.clone())
             .ok_or_else(|| anyhow::anyhow!("no revisit environment"))?;
-        let webview = self.build_in(view, "about:blank", false, &environment, true)?;
+        let window = self
+            .revisit_env
+            .as_ref()
+            .map(|e| e.window)
+            .ok_or_else(|| anyhow::anyhow!("no revisit window"))?;
+        // Shown, in a window off every screen nobody sees: ad scripts render their ads only on
+        // a visible page, and a hidden web view gets none (NOISE-13, NOISE-25).
+        let webview = self.build_in(view, "about:blank", true, &environment, Some(window))?;
         let core = webview.webview();
         // SAFETY: an interface query and a property write on a live web view.
         unsafe { core.cast::<ICoreWebView2_8>()?.SetIsMuted(true)? };
@@ -225,6 +235,7 @@ impl WebEngine {
             }
         }
         webview.load_url(url)?;
+        revisit::scroll(&core);
         self.views.insert(view, webview);
         self.revisit_view = Some(view);
         Ok(())
@@ -236,6 +247,7 @@ impl WebEngine {
         let Some(view) = self.revisit_view.take() else {
             return;
         };
+        revisit::stop_scrolling();
         if let (Some(webview), Some(main)) = (self.views.get(&view), self.cookies.borrow().as_ref())
         {
             let copied = revisit::cookies_of(&webview.webview())
@@ -247,7 +259,9 @@ impl WebEngine {
         }
         self.views.remove(&view);
         self.navigating.borrow_mut().remove(&view);
-        self.revisit_env = None;
+        if let (Some(env), Some(setup)) = (self.revisit_env.take(), self.revisit_setup.as_ref()) {
+            revisit::park(&setup.profile, env);
+        }
     }
 
     /// Share the controller's ad blocker; call before the first view is created.
@@ -302,13 +316,20 @@ impl WebEngine {
         }
     }
 
-    /// Whether `view` is shown and whether it is muted (NOISE-13).
+    /// Whether `view` is on a screen the user sees (shown, in a window on some monitor), and
+    /// whether it is muted (NOISE-13).
     pub fn shown_and_muted(&self, view: ViewId) -> Option<(bool, bool)> {
+        use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromWindow};
         let webview = self.views.get(&view)?;
         let (mut shown, mut muted) = (BOOL::default(), BOOL::default());
+        let mut window = HWND::default();
         // SAFETY: valid out-pointers on a live controller and web view.
         unsafe {
             webview.controller().IsVisible(&mut shown).ok()?;
+            webview.controller().ParentWindow(&mut window).ok()?;
+            if MonitorFromWindow(window, MONITOR_DEFAULTTONULL).is_invalid() {
+                shown = BOOL::from(false);
+            }
             webview
                 .webview()
                 .cast::<ICoreWebView2_8>()
@@ -409,26 +430,31 @@ impl WebEngine {
     }
 
     fn build(&self, view: ViewId, url: &str, visible: bool) -> wry::Result<WebView> {
-        self.build_in(view, url, visible, &self.environment, false)
+        self.build_in(view, url, visible, &self.environment, None)
     }
 
-    /// A web view in `environment`. A revisit view is not given to the ad blocker, and gets
-    /// the revisit guard instead (NOISE-19, ad-noise N5).
+    /// A web view in `environment`. A revisit view lives in its own off-screen window, is not
+    /// given to the ad blocker, and gets the revisit guard instead (NOISE-19, ad-noise N5).
     fn build_in(
         &self,
         view: ViewId,
         url: &str,
         visible: bool,
         environment: &ICoreWebView2Environment,
-        revisit_view: bool,
+        revisit_window: Option<HWND>,
     ) -> wry::Result<WebView> {
+        let revisit_view = revisit_window.is_some();
+        let (parent, bounds) = match revisit_window {
+            Some(window) => (window, revisit::BOUNDS),
+            None => (self.parent, self.bounds),
+        };
         let titles = self.sink.clone();
         let popups = self.sink.clone();
         let commands = self.sink.clone();
         let webview = WebViewBuilder::new()
             .with_url(url)
             .with_visible(visible)
-            .with_bounds(wry_rect(self.bounds))
+            .with_bounds(wry_rect(bounds))
             .with_document_title_changed_handler(move |title| {
                 titles.core(AppEvent::Engine(view, EngineEvent::TitleChanged(title)));
             })
@@ -449,7 +475,7 @@ impl WebEngine {
                 commands.core(AppEvent::Ipc { view, source, body });
             })
             .with_environment(environment.clone())
-            .build_as_child(&Parent(self.parent))?;
+            .build_as_child(&Parent(parent))?;
         if let Err(e) = self.watch(view, &webview) {
             tracing::error!("registering web view handlers failed: {e}");
         }
@@ -708,6 +734,13 @@ fn source(webview: &ICoreWebView2) -> windows_core::Result<String> {
 fn check(what: &str, result: windows_core::Result<()>) {
     if let Err(e) = result {
         tracing::error!("{what} failed: {e}");
+    }
+}
+
+impl Drop for WebEngine {
+    fn drop(&mut self) {
+        // A parked revisit engine goes with the engine that made it.
+        revisit::shut_parked();
     }
 }
 

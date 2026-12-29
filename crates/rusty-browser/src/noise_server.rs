@@ -59,6 +59,14 @@ pub fn start(data_dir: &Path, sink: EventSink) -> std::io::Result<Channel> {
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 if let Some((page, ads)) = serve(stream, &secret) {
+                    // Page and ad addresses are logged at debug level only (OBS-01).
+                    tracing::debug!(
+                        "noise channel: {} ads from {page}: {:?}",
+                        ads.len(),
+                        ads.iter()
+                            .map(|a| format!("{} <- {}", a.link, a.frame.as_deref().unwrap_or("-")))
+                            .collect::<Vec<_>>()
+                    );
                     sink.core(AppEvent::Job(JobResult::AdsFound { page, ads }));
                 }
             }

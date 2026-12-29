@@ -1,6 +1,6 @@
 # Ad Noise Specification
 
-**Approved**: 2026-12-29 - user: "Approve the spec" (amended for Q28-Q30; earlier approvals 2026-12-29 and 2026-12-28 - user: "Approve the spec")
+**Approved**: 2026-12-29 - user: "yes, reopen it and keep going. I wanna see it working" (amended for Q31: NOISE-25 and the 400 MB revisit limit; earlier approvals 2026-12-29 and 2026-12-28 - user: "Approve the spec")
 
 ## Problem Statement
 
@@ -13,7 +13,7 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 - [ ] Collecting ads adds no process: it runs in the hidden companion extension's existing script and worker (filter-lists FLT-18), and clicks run in the shell's own code with no renderer.
 - [ ] The shell process stays at or below 30 MB private bytes with one blank tab and a full vault (1,000 ads), the browser-mvp budget.
 - [ ] On the six pages of `scripts/compare-with-brave.ps1`, the process tree's private memory with ad noise on stays within 5% of the built-in blocker without it while no revisit is open: tabs block everything as before (Q26).
-- [ ] While a revisit is open (one page, its ads loading hidden), the process tree grows by at most 300 MB, and returns to within 5% of before once it closes. The measured cost of ads loading hidden was about 155 MB per page (Q26).
+- [ ] While a revisit is open (one page, its ads loading hidden), the process tree grows by at most 400 MB (Q31), and returns to within 5% of before once it closes. The measured cost of ads loading hidden was about 155 MB per page (Q26).
 - [ ] The shield widget costs nothing while closed: its page exists only while it is open.
 
 ## Out of Scope
@@ -98,6 +98,7 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 - Q27 Which pages the background window reopens: "Visited sites, each once a day (Recommended)" - NOISE-13, NOISE-17
 - Q28 Revisit pages run ads, and the per-request check misses WebSockets and DNS rebinding (2026-12-29 spike; review-2 R6, R7): "rusty proxy" - NOISE-20
 - Q29 Which page of a site is revisited, since history holds logout and confirm links (review-2 R10): "configurable, defaults to the latest page" - NOISE-13, NOISE-17
+- Q31 Revisits collected 0 ads on edition.cnn.com, www.accuweather.com and www.dailymail.co.uk, because a real ad is a cross-site frame whose click-through link lives in the ad network's document; and a CNN revisit costs +341 MB against the 300 MB limit. Proposed: during a revisit, read the click-through links from each ad frame, and raise the revisit limit to 400 MB: "yes, reopen it and keep going. I wanna see it working" - NOISE-25, Goals
 - Q30 What "Clear vault" does to revisits (review-2 R5): "clear only collected ads. While testing, dont remove the ads from my vault. I wanna see it" - NOISE-12; tests and probes never touch the user's own vault
 
 ## User Stories
@@ -157,7 +158,8 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 1. **NOISE-13** WHILE revisits are on (the default) and a site the user visited (the page the "Revisit page" setting picks from that site's `http(s)` history entries: "Latest page", the default, is the most recent one; "Latest page without query" is the most recent one with no `?` in its address, else the site's home page; "Home page" is `https://<host>/` of the most recent one) was last visited or revisited at least D days ago (the "Days before revisit" setting, 1 by default) THEN the system SHALL load that page in a hidden, muted web view with no tab, keep it open for S seconds (the "Seconds per revisit" setting, 60 by default), and then close it. One page at a time, oldest due first, starting no more than one page per S seconds. Sites in "Sites never clicked", sites paused with the shield, and local addresses (NOISE-08) are not revisited. Ads found during the revisit are recorded and clicked like any others.
 2. **NOISE-14** WHILE "Only when idle" is checked (unchecked by default) THEN the system SHALL start a revisit only after 2 minutes with no keyboard or mouse input in Rusty.
 3. **NOISE-15** WHEN the browser closes during a revisit THEN the system SHALL drop it, and the page stays due for the next start.
-4. **NOISE-19** WHILE a revisit view is open THEN the system SHALL let its requests load that the lists would block, while hiding stays on and ads are collected, and SHALL keep blocking them in every tab the user browses.
+4. **NOISE-25** WHILE a revisit view is open, WHEN a frame inside its page holds a link whose address is `http` or `https` and whose site is not the page's site, and the lists would block that frame's address or the link's address in a tab THEN the system SHALL record one ad in the vault as NOISE-01 does, with the link's text or image; links found in frames of the pages the user browses, and in frames the lists would not block, are never recorded. NOISE-02 applies.
+5. **NOISE-19** WHILE a revisit view is open THEN the system SHALL let its requests load that the lists would block, while hiding stays on and ads are collected, and SHALL keep blocking them in every tab the user browses.
 5. **NOISE-20** WHEN a request in a revisit view (the page, a redirect, a frame or a resource) is not `http(s)`, names a local-only hostname, or resolves to a local address (the NOISE-08 rules) THEN the system SHALL fail it without contacting it. This holds for every connection the revisit view makes, WebSockets included, and is decided on the address actually connected to (Q28: a Rusty proxy), so a name that resolves to a public address first and a local one later is still refused.
 
 **Independent Test**: With a visited site due "now" and a test resolver, see its page requested again from a web view no tab shows, an ad request the lists block loaded there and its ad recorded, the same request still blocked in a tab, a request to a local address failed, and the view closed after the set seconds.
@@ -236,6 +238,7 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 | NOISE-22 | P2: The shield widget | Pending |
 | NOISE-23 | P2: The shield widget | Pending |
 | NOISE-24 | P2: The shield widget | Pending |
+| NOISE-25 | P2: Visited sites are revisited with their ads | Pending |
 | NOISE-17 | P2: Settings | Pending |
 
 ## Success Criteria

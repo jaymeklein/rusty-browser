@@ -306,6 +306,29 @@ pub fn budget_warning(engine_bytes: u64, private_bytes: u64) -> Option<String> {
 /// How often the tick looks for a due weekly check (FLT-10).
 const LIST_CHECK_EVERY_MS: i64 = 60 * 60 * 1000;
 
+/// The ad-disclosure links an ad frame carries beside the ad ("Why this ad?", AdChoices, the
+/// network's help and privacy pages): never an ad, so never recorded nor clicked (NOISE-25).
+fn disclosure(link: &str) -> bool {
+    const HOSTS: [&str; 8] = [
+        "adssettings.google.com",
+        "support.google.com",
+        "policies.google.com",
+        "myadcenter.google.com",
+        "optout.aboutads.info",
+        "youradchoices.com",
+        "youronlinechoices.com",
+        "privacy.us.criteo.com",
+    ];
+    let host = link
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#', ':']).next().unwrap_or(""))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    HOSTS
+        .iter()
+        .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+}
+
 impl Browser {
     pub fn new() -> Self {
         Self::default()
@@ -626,6 +649,7 @@ impl Browser {
                 return;
             }
             JobResult::AdsFound { page, ads } => {
+                let ads = self.ad_frames(&page, ads);
                 if self.vault.record(
                     &page,
                     ads,
@@ -908,6 +932,33 @@ impl Browser {
     /// Start the next click when clicking is on, none is in flight and its time has come;
     /// otherwise arm a wake for that time (NOISE-05, NOISE-09). A link `click_url_ok` refuses is
     /// skipped without a request (NOISE-08).
+    /// NOISE-25: a link read in a frame is kept only while a revisit is open, from a page on the
+    /// revisit's site, and only when the lists would block the frame or the link in a tab.
+    /// Links from the page itself (no frame) pass through unchanged (NOISE-01).
+    fn ad_frames(&self, page: &str, ads: Vec<crate::noise::Found>) -> Vec<crate::noise::Found> {
+        let revisit_site = self
+            .revisit
+            .as_ref()
+            .map(|(_, url, _)| crate::noise::site(url));
+        let on_revisit =
+            revisit_site.is_some_and(|s| !s.is_empty() && s == crate::noise::site(page));
+        let blocker = self.blocker.borrow();
+        let blocked = |url: &str| {
+            !matches!(
+                blocker.check(url, adblock::Source::Document(page), "sub_frame"),
+                adblock::Verdict::Allow
+            )
+        };
+        ads.into_iter()
+            .filter(|f| match &f.frame {
+                None => true,
+                Some(frame) => {
+                    on_revisit && !disclosure(&f.link) && (blocked(frame) || blocked(&f.link))
+                }
+            })
+            .collect()
+    }
+
     fn click_next(&mut self, out: &mut Ports<'_>) {
         let noise = &self.settings.noise;
         if !noise.click || self.clicking.is_some() {
@@ -3017,6 +3068,7 @@ mod tests {
             link: link.into(),
             text: Some("ad".into()),
             image: None,
+            frame: None,
         }
     }
 
@@ -3288,6 +3340,7 @@ mod tests {
                     link: "https://ads.example/click?id=1".into(),
                     text: Some("Buy".into()),
                     image: None,
+                    frame: None,
                 }],
             }),
             &mut rig.ports(),
@@ -3782,6 +3835,74 @@ mod tests {
     }
 
     #[test]
+    fn noise_25_links_in_ad_frames_are_filed_only_during_a_revisit_of_that_site() {
+        let (mut b, mut rig) = revisiting();
+        *b.blocker().borrow_mut() = AdBlocker::from_rules("||adframe.example^\n||adclick.example^");
+        let framed = |link: &str, frame: &str| crate::noise::Found {
+            link: link.into(),
+            text: Some("Buy".into()),
+            image: None,
+            frame: Some(frame.into()),
+        };
+        let post = |b: &mut Browser, rig: &mut Rig, page: &str| {
+            b.handle(
+                AppEvent::Job(JobResult::AdsFound {
+                    page: page.into(),
+                    ads: vec![
+                        // An ad frame (the lists block its address) with a link to an advertiser.
+                        framed(
+                            "https://shop.example/offer",
+                            "https://adframe.example/f.html",
+                        ),
+                        // A frame the lists allow, whose link the lists block: an ad link.
+                        framed("https://adclick.example/c?id=7", "https://embed.example/w"),
+                        // A frame and a link the lists allow: a widget, not an ad.
+                        framed("https://social.example/p", "https://embed.example/w"),
+                        // The ad's "Why this ad?" and help links: disclosures, not ads.
+                        framed(
+                            "https://adssettings.google.com/whythisad?source=display",
+                            "https://adframe.example/f.html",
+                        ),
+                        framed(
+                            "https://support.google.com/adsense/troubleshooter/1631343",
+                            "https://adframe.example/f.html",
+                        ),
+                    ],
+                }),
+                &mut rig.ports(),
+            );
+        };
+        visited(&mut b, &rig, "https://news.example/a");
+        // In a tab the user browses, nothing from frames is filed.
+        post(&mut b, &mut rig, "https://news.example/a");
+        assert!(b.vault().ads().is_empty(), "frames of a browsed page");
+        rig.clock.advance(DAY);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        public(&mut b, &mut rig, "https://news.example/a", true);
+        assert_eq!(revisit_views(&rig).len(), 1);
+        // A post from another site while the revisit is open is not filed either.
+        post(&mut b, &mut rig, "https://other.example/");
+        assert!(b.vault().ads().is_empty(), "frames of another site's page");
+        post(&mut b, &mut rig, "https://www.news.example/a?x=1");
+        let mut links: Vec<_> = b.vault().ads().iter().map(|a| a.link.as_str()).collect();
+        links.sort_unstable();
+        assert_eq!(
+            links,
+            [
+                "https://adclick.example/c?id=7",
+                "https://shop.example/offer"
+            ],
+            "the ad frame's link and the blocked link, not the widget's"
+        );
+        let ad = &b.vault().ads()[0];
+        assert_eq!(ad.site, "news.example");
+        assert_eq!(ad.text.as_deref(), Some("Buy"));
+        // NOISE-02: the same links again are not recorded twice.
+        post(&mut b, &mut rig, "https://www.news.example/a?x=1");
+        assert_eq!(b.vault().ads().len(), 2);
+    }
+
+    #[test]
     fn noise_13_a_visited_site_is_revisited_hidden_for_60_s_a_day_later_one_at_a_time() {
         let (mut b, mut rig) = revisiting();
         visited(&mut b, &rig, "https://a.example/x");
@@ -4249,6 +4370,7 @@ mod tests {
             link: link.into(),
             text: None,
             image: None,
+            frame: None,
         };
         b.handle(
             AppEvent::Job(JobResult::AdsFound {

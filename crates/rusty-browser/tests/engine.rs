@@ -39,13 +39,13 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 33] = [
+        let scenarios: [Scenario; 34] = [
             (
                 "NOISE-10 NOISE-11 NOISE-12 NOISE-21 the Ad Vault page shows the totals, the queues waiting to be clicked and to revisit, the three maps and the ads, and sends Clear",
                 noise_10,
             ),
             (
-                "NOISE-13 NOISE-14 a revisit view is hidden and muted, has no tab, and its hidden ads are still collected",
+                "NOISE-13 NOISE-14 a revisit view is on no screen and muted, has no tab, and its hidden ads are still collected, also by a revisit right after it",
                 noise_13,
             ),
             (
@@ -59,6 +59,10 @@ mod windows_only {
             (
                 "NOISE-15 NOISE-19 NOISE-20 a revisit loads the ads a tab blocks, with the user's cookies in and out, and reaches no local address by fetch, image, frame, WebSocket, redirect or a name that resolves local, while a tab still does",
                 noise_19,
+            ),
+            (
+                "NOISE-25 a revisit reads the advertiser's link inside an ad frame and sends it with the frame's address, while a tab, which blocks the frame, sends nothing",
+                noise_25,
             ),
             (
                 "NOISE-17 the settings page shows the ad noise settings and sends each change at once",
@@ -2079,6 +2083,76 @@ mod windows_only {
         )
     }
 
+    fn noise_25() -> Outcome {
+        use browser_core::JobResult;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx, channel, _profile) = noise_rig(dir.path())?;
+        let (port, _site) = serve_logged(|path, _| match path {
+            "/frame" => (
+                String::new(),
+                "text/html",
+                "<!doctype html><body><a href=\"https://shop.example/offer\">Shop now</a>\
+                 <a href=\"/same\">Same site</a></body>"
+                    .into(),
+            ),
+            "/story" => (
+                String::new(),
+                "text/html",
+                format!(
+                    "<!doctype html><body><p>News</p><iframe width=\"300\" height=\"250\" \
+                     src=\"http://ads.localhost:{p}/frame\"></iframe></body>",
+                    p = PAGE.load(std::sync::atomic::Ordering::SeqCst),
+                ),
+            ),
+            _ => (String::new(), "text/plain", "ok".into()),
+        })?;
+        PAGE.store(port, std::sync::atomic::Ordering::SeqCst);
+        let blocker = browser_core::adblock::AdBlocker::from_default_rules("||ads.localhost^\n");
+        engine.set_blocker(std::rc::Rc::new(std::cell::RefCell::new(blocker)));
+        set_revisits(
+            &mut engine,
+            dir.path(),
+            &channel,
+            &[port],
+            &["news.localhost", "ads.localhost"],
+        );
+        let story = format!("http://news.localhost:{port}/story");
+        // A tab blocks the ad frame, so nothing is read in it.
+        engine.create(ViewId(3), ViewKind::Tab, &story);
+        let settle = Instant::now() + Duration::from_secs(5);
+        pump_until("the tab to settle", || Instant::now() > settle).ok();
+        while let Ok(msg) = rx.try_recv() {
+            if let Msg::Core(AppEvent::Job(job @ JobResult::AdsFound { .. })) = msg {
+                return Err(format!("a tab sent ads: {job:?}"));
+            }
+        }
+        engine.destroy(ViewId(3));
+        let view = ViewId(2);
+        engine.create(view, ViewKind::Revisit, &story);
+        let found = wait_job(&rx, "ads from the revisit's frame", |j| {
+            matches!(j, JobResult::AdsFound { .. })
+        })?;
+        engine.destroy(view);
+        let JobResult::AdsFound { page, ads } = found else {
+            return Err("not an ad".into());
+        };
+        expect(page, &story)?;
+        expect(
+            ads.iter()
+                .map(|a| {
+                    format!(
+                        "{} {} {}",
+                        a.link,
+                        a.text.as_deref().unwrap_or("-"),
+                        a.frame.as_deref().unwrap_or("-")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | "),
+            &format!("https://shop.example/offer Shop now http://ads.localhost:{port}/frame"),
+        )
+    }
+
     static TARGET: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     static PAGE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
@@ -2234,7 +2308,16 @@ mod windows_only {
             "Some((false, true))",
         )?;
         engine.destroy(view);
-        expect(format!("{:?}", engine.shown_and_muted(view)), "None")
+        expect(format!("{:?}", engine.shown_and_muted(view)), "None")?;
+        // The next due site right after: WebView2 refuses a new environment on the revisit
+        // profile while the last one's browser is still exiting, so this one must still load.
+        let next = ViewId(3);
+        engine.create(next, ViewKind::Revisit, &url);
+        wait_job(&rx, "ads from the back-to-back revisit", |j| {
+            matches!(j, JobResult::AdsFound { .. })
+        })?;
+        engine.destroy(next);
+        Ok(())
     }
 
     fn noise_01_frames() -> Outcome {

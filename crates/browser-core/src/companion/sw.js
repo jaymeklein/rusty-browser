@@ -45,7 +45,11 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
   if (!sender.tab || sender.frameId === undefined || !m) return;
   // The tab's top-level page, also for ads in its frames.
   if (Array.isArray(m.ads)) {
-    if (m.ads.length && sender.tab.url) post(sender.tab.url, m.ads.slice(0, 50));
+    if (m.ads.length && sender.tab.url) {
+      const ads = m.ads.slice(0, 50);
+      if (typeof m.frame === 'string') for (const a of ads) a.frame = m.frame;
+      post(sender.tab.url, ads);
+    }
     return;
   }
   load().then((d) => {

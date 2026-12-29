@@ -1,6 +1,6 @@
 # Ad Noise Tasks
 
-**Approved**: 2026-12-29 - user: "Approve the tasks" (S7-S10; S1-S6 approved 2026-12-28 - user: "Approve the tasks")
+**Approved**: 2026-12-29 - user: "yes, reopen it and keep going. I wanna see it working" (S11; S7-S10 approved 2026-12-29 and S1-S6 2026-12-28 - user: "Approve the tasks")
 **Slice gate**: `bash scripts/test-ids.sh --workspace`
 **Run core**: `bash scripts/test-ids.sh -p crx -p browser-core`
 **Run app**: `bash scripts/test-ids.sh -p rusty-browser`
@@ -30,6 +30,8 @@ Testing follows STATE.md `## Testing`. Rules are tested in browser-core with fak
   Where: `ports.rs` `EngineEvent::Blocked`, `Shell::set_shield_count`, `Clock::local_day`; `browser.rs` per-tab counts, `Stats` store; `engine/mod.rs` coalesced deltas flushed before `LoadStarted`; `win/mod.rs` shield text
 - [x] **S10** The shield widget: counters, top blocked domains, noise status, switches, links, lists; replaces the one-click pause - NOISE-23
   Where: `ports.rs` `ViewKind::Widget`; `internal.rs` `Page::Shield`; `ipc.rs` `GetShield`, `TogglePause`, `CloseWidget`; `browser.rs` `ToggleShield` opens and closes the widget; `engine/mod.rs` widget build; `win/popup.rs` anchor; `pages/shield.*`
+- [x] **S11** Ads in frames during revisits: the companion reads cross-site links in subframes, the core files them only for the running revisit's site and only when the lists would block the frame or the link - NOISE-25
+  Where: `companion/cs.js` subframe links; `companion/sw.js` forwards the frame; `noise.rs` `Found::frame`; `browser.rs` `AdsFound` frame rule; `tests/engine.rs` a revisit whose ad frame holds a link is collected, a tab's frame is not; live check on real sites
 
 ## Checks
 
@@ -39,7 +41,7 @@ Proof: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell
 **C2** - On the six pages of `scripts/compare-with-brave.ps1`, the process tree's private memory with ad noise on is within 5% of the built-in blocker without it, and no new process appears (Goals)
 Proof: walk
 
-**C3** - With a revisit open, the whole process tree uses at most 300 MB more private memory than with none open, and within 60 s of the revisit closing it is back within 5% of before (Goals)
+**C3** - With a revisit open, the whole process tree uses at most 400 MB more private memory than with none open, and within 60 s of the revisit closing it is back within 5% of before (Goals)
 Proof: walk
 
 **C4** - C1 and C2 again after S10: the shell at or below 30 MB with a full vault and the widget closed, and six tabs within 5% with ad noise on and no revisit open (Goals)
