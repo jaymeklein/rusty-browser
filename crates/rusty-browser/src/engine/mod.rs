@@ -33,6 +33,7 @@ use wry::{
 };
 
 pub mod profile;
+pub mod revisit;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -148,6 +149,11 @@ pub struct WebEngine {
     /// The URL each tab is navigating its top frame to, from NavigationStarting, so its document
     /// request is checked as `main_frame` (design R6).
     navigating: Rc<RefCell<HashMap<ViewId, String>>>,
+    /// How revisits run; without it no revisit opens (NOISE-13).
+    revisit_setup: Option<revisit::RevisitSetup>,
+    /// The revisit environment and proxy, while a revisit is open (NOISE-20).
+    revisit_env: Option<revisit::RevisitEnv>,
+    revisit_view: Option<ViewId>,
 }
 
 impl std::fmt::Debug for WebEngine {
@@ -172,7 +178,75 @@ impl WebEngine {
             navigating: Rc::default(),
             profile: profile::SharedProfile::default(),
             cookies: crate::clicker::SharedCookies::default(),
+            revisit_setup: None,
+            revisit_env: None,
+            revisit_view: None,
         }
+    }
+
+    /// Where revisits keep their own profile, and which addresses their proxy lets through.
+    pub fn set_revisit(&mut self, setup: revisit::RevisitSetup) {
+        self.revisit_setup = Some(setup);
+    }
+
+    /// Whether the revisit environment is running (tests: it stops when the revisit closes).
+    pub fn revisit_running(&self) -> bool {
+        self.revisit_env.is_some()
+    }
+
+    /// Open a revisit: its own environment behind the proxy, the companion added, the user's
+    /// cookies copied in, then the page (NOISE-13, NOISE-19, NOISE-20).
+    fn open_revisit(&mut self, view: ViewId, url: &str) -> anyhow::Result<()> {
+        let Some(setup) = self.revisit_setup.clone() else {
+            anyhow::bail!("revisits are not set up");
+        };
+        if self.revisit_env.is_none() {
+            self.revisit_env = Some(revisit::start(&setup)?);
+        }
+        let environment = self
+            .revisit_env
+            .as_ref()
+            .map(|e| e.environment.clone())
+            .ok_or_else(|| anyhow::anyhow!("no revisit environment"))?;
+        let webview = self.build_in(view, "about:blank", false, &environment, true)?;
+        let core = webview.webview();
+        // SAFETY: an interface query and a property write on a live web view.
+        unsafe { core.cast::<ICoreWebView2_8>()?.SetIsMuted(true)? };
+        if let Err(e) = revisit::add_companion(&core, &setup.adblock) {
+            tracing::warn!("a revisit runs without page protection: {e}");
+        }
+        if let Some(main) = self.cookies.borrow().as_ref() {
+            let copied = revisit::cookies_of(&core)
+                .map_err(anyhow::Error::from)
+                .and_then(|to| revisit::copy_cookies(main.manager(), &to));
+            if let Err(e) = copied {
+                tracing::warn!("a revisit runs without the user's cookies: {e}");
+            }
+        }
+        webview.load_url(url)?;
+        self.views.insert(view, webview);
+        self.revisit_view = Some(view);
+        Ok(())
+    }
+
+    /// Close the revisit: its cookies go back to the main profile, then the environment and
+    /// its proxy stop.
+    fn close_revisit(&mut self) {
+        let Some(view) = self.revisit_view.take() else {
+            return;
+        };
+        if let (Some(webview), Some(main)) = (self.views.get(&view), self.cookies.borrow().as_ref())
+        {
+            let copied = revisit::cookies_of(&webview.webview())
+                .map_err(anyhow::Error::from)
+                .and_then(|from| revisit::copy_cookies(&from, main.manager()));
+            if let Err(e) = copied {
+                tracing::warn!("a revisit's cookies were not kept: {e}");
+            }
+        }
+        self.views.remove(&view);
+        self.navigating.borrow_mut().remove(&view);
+        self.revisit_env = None;
     }
 
     /// Share the controller's ad blocker; call before the first view is created.
@@ -323,6 +397,19 @@ impl WebEngine {
     }
 
     fn build(&self, view: ViewId, url: &str, visible: bool) -> wry::Result<WebView> {
+        self.build_in(view, url, visible, &self.environment, false)
+    }
+
+    /// A web view in `environment`. A revisit view is not given to the ad blocker, and gets
+    /// the revisit guard instead (NOISE-19, ad-noise N5).
+    fn build_in(
+        &self,
+        view: ViewId,
+        url: &str,
+        visible: bool,
+        environment: &ICoreWebView2Environment,
+        revisit_view: bool,
+    ) -> wry::Result<WebView> {
         let titles = self.sink.clone();
         let popups = self.sink.clone();
         let commands = self.sink.clone();
@@ -349,12 +436,16 @@ impl WebEngine {
                 let body = request.into_body();
                 commands.core(AppEvent::Ipc { view, source, body });
             })
-            .with_environment(self.environment.clone())
+            .with_environment(environment.clone())
             .build_as_child(&Parent(self.parent))?;
         if let Err(e) = self.watch(view, &webview) {
             tracing::error!("registering web view handlers failed: {e}");
         }
-        if let Err(e) = self.filter_requests(view, &webview) {
+        if revisit_view {
+            if let Err(e) = revisit::guard(&webview.webview()) {
+                tracing::error!("the revisit guard could not be set: {e}");
+            }
+        } else if let Err(e) = self.filter_requests(view, &webview) {
             tracing::error!("the ad blocker could not watch requests: {e}");
         }
         Ok(webview)
@@ -606,23 +697,19 @@ impl Engine for WebEngine {
     fn create(&mut self, view: ViewId, kind: ViewKind, url: &str) {
         match kind {
             // Never shown and muted; no tab (NOISE-13, ad-noise N5).
-            ViewKind::Revisit => match self.build(view, url, false) {
-                Ok(webview) => {
-                    // SAFETY: an interface query and a property write on a live web view.
-                    let muted = unsafe {
-                        webview
-                            .webview()
-                            .cast::<ICoreWebView2_8>()
-                            .and_then(|c| c.SetIsMuted(true))
-                    };
-                    if let Err(e) = muted {
-                        tracing::error!("a revisit could not be muted, so it is not opened: {e}");
-                        return;
-                    }
-                    self.views.insert(view, webview);
+            // Never shown and muted; no tab; its own environment behind the proxy (NOISE-13,
+            // NOISE-20, ad-noise N5). A view that fails to open is not opened at all.
+            ViewKind::Revisit => {
+                if self.revisit_view.is_some() {
+                    self.close_revisit();
                 }
-                Err(e) => tracing::error!("creating a revisit view failed: {e}"),
-            },
+                if let Err(e) = self.open_revisit(view, url) {
+                    tracing::error!("opening a revisit failed: {e}");
+                    self.views.remove(&view);
+                    self.revisit_view = None;
+                    self.revisit_env = None;
+                }
+            }
             ViewKind::Tab => match self.build(view, url, true) {
                 Ok(webview) => {
                     if self.profile.borrow().is_none() {
@@ -661,6 +748,9 @@ impl Engine for WebEngine {
     }
 
     fn destroy(&mut self, view: ViewId) {
+        if self.revisit_view == Some(view) {
+            return self.close_revisit();
+        }
         // Dropping the wry web view closes its controller and frees the page.
         self.views.remove(&view);
         self.navigating.borrow_mut().remove(&view);

@@ -209,6 +209,21 @@ fn run_window() -> anyhow::Result<()> {
     let sink = EventSink::new(tx, controls.main);
     let noise_sink = sink.clone();
     let mut engine = WebEngine::new(environment, controls.main, sink.clone());
+    // Collected ads reach the controller through the loopback channel (NOISE-01, NOISE-04).
+    let channel = crate::noise_server::start(&paths.data, noise_sink.clone())
+        .inspect_err(|e| tracing::warn!("ad noise channel unavailable: {e}"))
+        .ok();
+    // Revisits run in their own profile behind the Rusty proxy, which refuses every local
+    // address but the channel's own, so the companion's posts still arrive (NOISE-20, Q28).
+    let mut policy = crate::proxy::Policy::public_only();
+    if let Some(c) = &channel {
+        policy = policy.allowing(std::net::SocketAddr::from(([127, 0, 0, 1], c.port)));
+    }
+    engine.set_revisit(engine::revisit::RevisitSetup {
+        profile: paths.root.join("Profile-revisit"),
+        adblock: paths.adblock.clone(),
+        policy: Arc::new(policy),
+    });
     let recovery = crx::unpack::recover(&paths.extensions);
     if !recovery.restored.is_empty() {
         tracing::warn!(
@@ -262,10 +277,8 @@ fn run_window() -> anyhow::Result<()> {
         let engine_bytes = cached.as_ref().map_or(0, |b| b.len() as u64);
         browser.set_filter_rows(rows, engine_bytes, adblock::fetched_at(&paths.adblock));
         browser.set_companion(browser_core::companion::current(&paths.adblock).map(|(_, dir)| dir));
-        // Collected ads reach the controller through the loopback channel (NOISE-01, NOISE-04).
-        match crate::noise_server::start(&paths.data, noise_sink.clone()) {
-            Ok(channel) => browser.set_noise_channel(channel.json()),
-            Err(e) => tracing::warn!("ad noise channel unavailable: {e}"),
+        if let Some(channel) = &channel {
+            browser.set_noise_channel(channel.json());
         }
         if let Some(resources) = adblock::cached_resources(&paths.adblock) {
             browser.use_resources(&resources);

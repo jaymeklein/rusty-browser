@@ -5,6 +5,7 @@ pub mod log;
 pub mod net;
 pub mod pages;
 pub mod paths;
+pub mod proxy;
 pub mod storage;
 
 #[cfg(windows)]

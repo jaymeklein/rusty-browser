@@ -39,14 +39,18 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 30] = [
+        let scenarios: [Scenario; 31] = [
             (
                 "NOISE-10 NOISE-11 NOISE-12 NOISE-21 the Ad Vault page shows the totals, the queues waiting to be clicked and to revisit, the three maps and the ads, and sends Clear",
                 noise_10,
             ),
             (
-                "NOISE-13 a revisit view is hidden and muted, has no tab, and its hidden ads are still collected",
+                "NOISE-13 NOISE-14 a revisit view is hidden and muted, has no tab, and its hidden ads are still collected",
                 noise_13,
+            ),
+            (
+                "NOISE-15 NOISE-19 NOISE-20 a revisit loads the ads a tab blocks, with the user's cookies in and out, and reaches no local address by fetch, image, frame, WebSocket, redirect or a name that resolves local, while a tab still does",
+                noise_19,
             ),
             (
                 "NOISE-17 the settings page shows the ad noise settings and sends each change at once",
@@ -1854,6 +1858,222 @@ mod windows_only {
         Ok((engine, rx, channel, profile))
     }
 
+    /// Revisits for a test: their own profile under `dir`, and a proxy that lets through only
+    /// the noise channel and the test's own `ports` on 127.0.0.1, where `*.localhost` names
+    /// point. Every other local address is refused, as in the browser.
+    fn set_revisits(
+        engine: &mut WebEngine,
+        dir: &std::path::Path,
+        channel: &rusty_browser::noise_server::Channel,
+        ports: &[u16],
+        names: &[&str],
+    ) {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let names = names.iter().map(|n| ((*n).to_owned(), local)).collect();
+        let allow = ports
+            .iter()
+            .chain(std::iter::once(&channel.port))
+            .map(|p| SocketAddr::new(local, *p))
+            .collect();
+        engine.set_revisit(engine::revisit::RevisitSetup {
+            profile: dir.join("Profile-revisit"),
+            adblock: dir.join("adblock"),
+            policy: std::sync::Arc::new(rusty_browser::proxy::Policy::for_tests(names, allow)),
+        });
+    }
+
+    /// The requests a test server saw, one line each.
+    type RequestLog = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A server that logs each request as `<path> [<cookie>]`, `(upgrade)` for WebSockets, and
+    /// answers with `route(path)`: (extra headers, content type, body).
+    fn serve_logged(
+        route: fn(&str, u16) -> (String, &'static str, String),
+    ) -> Result<(u16, RequestLog), String> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&log);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen = std::sync::Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    let Ok(reader) = stream.try_clone() else {
+                        return;
+                    };
+                    let mut reader = BufReader::new(reader);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let (mut cookie, mut upgrade) = (String::new(), false);
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                            break;
+                        }
+                        let lower = h.to_ascii_lowercase();
+                        if lower.starts_with("cookie:") {
+                            cookie = h[7..].trim().to_owned();
+                        } else if lower.starts_with("upgrade:") {
+                            upgrade = true;
+                        }
+                    }
+                    let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    if path == "/favicon.ico" {
+                        return;
+                    }
+                    seen.lock()
+                        .map(|mut l| {
+                            l.push(if upgrade {
+                                format!("{path} (upgrade)")
+                            } else {
+                                format!("{path} [{cookie}]")
+                            })
+                        })
+                        .ok();
+                    let (headers, kind, body) = route(&path, port);
+                    let mut out = &stream;
+                    let _ = write!(
+                        out,
+                        "HTTP/1.1 {}\r\nContent-Type: {kind}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        if headers.starts_with("Location:") {
+                            "302 Found"
+                        } else {
+                            "200 OK"
+                        },
+                        body.len()
+                    );
+                });
+            }
+        });
+        Ok((port, log))
+    }
+
+    fn noise_19() -> Outcome {
+        use browser_core::JobResult;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx, channel, _profile) = noise_rig(dir.path())?;
+        // A local service the revisit must never reach.
+        let (target, local) =
+            serve_logged(|path, _| (String::new(), "text/plain", format!("local {path}")))?;
+        let (port, site) = serve_logged(|path, _| match path {
+            "/set" => (
+                "Set-Cookie: seen=1; Path=/; Max-Age=3600\r\n".into(),
+                "text/html",
+                "set".into(),
+            ),
+            "/redir" => (
+                format!(
+                    "Location: http://127.0.0.1:{}/redirected\r\n",
+                    TARGET.load(std::sync::atomic::Ordering::SeqCst)
+                ),
+                "text/plain",
+                String::new(),
+            ),
+            "/ad.js" => (
+                String::new(),
+                "text/javascript",
+                "document.title = 'ad ran';".into(),
+            ),
+            "/story" => {
+                let t = TARGET.load(std::sync::atomic::Ordering::SeqCst);
+                (
+                    "Set-Cookie: fromrevisit=1; Path=/; Max-Age=3600\r\n".into(),
+                    "text/html",
+                    format!(
+                        "<!doctype html><body><div class=\"ad-slot\"><a href=\"https://ads.example/r\">Ad</a></div>\
+                         <script src=\"http://ads.localhost:{p}/ad.js\"></script>\
+                         <img src=\"http://127.0.0.1:{t}/img\"><img src=\"/redir\"><img src=\"http://rebind.localhost:{t}/rebind\">\
+                         <iframe src=\"http://127.0.0.1:{t}/frame\"></iframe>\
+                         <script>fetch('http://127.0.0.1:{t}/fetch').catch(() => 0); try {{ new WebSocket('ws://127.0.0.1:{t}/ws'); }} catch (e) {{}}</script></body>",
+                        p = PAGE.load(std::sync::atomic::Ordering::SeqCst),
+                    ),
+                )
+            }
+            _ => (String::new(), "text/plain", "ok".into()),
+        })?;
+        TARGET.store(target, std::sync::atomic::Ordering::SeqCst);
+        PAGE.store(port, std::sync::atomic::Ordering::SeqCst);
+        // Tabs block the ad script; revisits do not ask the blocker (NOISE-19).
+        let blocker =
+            browser_core::adblock::AdBlocker::from_default_rules("||ads.localhost^\n##.ad-slot\n");
+        engine.set_blocker(std::rc::Rc::new(std::cell::RefCell::new(blocker)));
+        set_revisits(
+            &mut engine,
+            dir.path(),
+            &channel,
+            &[port],
+            &["news.localhost", "ads.localhost", "rebind.localhost"],
+        );
+        // The user's own cookie, set in a tab.
+        engine.navigate(ViewId(1), &format!("http://news.localhost:{port}/set"));
+        pump_until("the tab's cookie", || {
+            site.lock()
+                .map(|l| l.iter().any(|e| e.starts_with("/set")))
+                .unwrap_or(false)
+        })?;
+        let view = ViewId(2);
+        let story = format!("http://news.localhost:{port}/story");
+        engine.create(view, ViewKind::Revisit, &story);
+        let found = wait_job(&rx, "ads from the revisit", |j| {
+            matches!(j, JobResult::AdsFound { .. })
+        })?;
+        let JobResult::AdsFound { ads, .. } = found else {
+            return Err("not an ad".into());
+        };
+        expect(ads[0].link.clone(), "https://ads.example/r")?;
+        pump_until("the ad script in the revisit", || {
+            site.lock()
+                .map(|l| l.iter().any(|e| e.starts_with("/ad.js")))
+                .unwrap_or(false)
+        })?;
+        // Give the frame, fetch, WebSocket and redirect time to be tried.
+        let settle = Instant::now() + Duration::from_secs(4);
+        pump_until("the page to settle", || Instant::now() > settle).ok();
+        let revisit_log = site.lock().map_err(|e| e.to_string())?.clone();
+        expect(
+            revisit_log
+                .iter()
+                .find(|e| e.starts_with("/story"))
+                .cloned()
+                .unwrap_or_default(),
+            "/story [seen=1]",
+        )?;
+        expect(local.lock().map_err(|e| e.to_string())?.join(" | "), "")?;
+        engine.destroy(view);
+        expect(engine.revisit_running().to_string(), "false")?;
+        // The revisit's cookie came back; a tab blocks the ad script and still reaches the
+        // local service, which tabs are allowed to.
+        let before = site.lock().map_err(|e| e.to_string())?.len();
+        // A tab made after the blocker was set, so its requests go through it.
+        engine.create(ViewId(3), ViewKind::Tab, &story);
+        pump_until("the tab reaching the local service", || {
+            local
+                .lock()
+                .map(|l| l.iter().any(|e| e.starts_with("/img")))
+                .unwrap_or(false)
+        })?;
+        let tab_log: Vec<String> = site.lock().map_err(|e| e.to_string())?[before..].to_vec();
+        expect(
+            tab_log
+                .iter()
+                .find(|e| e.starts_with("/story"))
+                .cloned()
+                .unwrap_or_default(),
+            "/story [seen=1; fromrevisit=1]",
+        )?;
+        expect(
+            tab_log.iter().any(|e| e.starts_with("/ad.js")).to_string(),
+            "false",
+        )
+    }
+
+    static TARGET: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    static PAGE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
     /// Resolves every name to the test's own server.
     #[derive(Debug)]
     struct ToTestServer(u16);
@@ -1982,6 +2202,13 @@ mod windows_only {
         let page = r#"<!doctype html><body><div class="ad-slot"><a href="https://ads.example/again">Again</a></div></body>"#;
         let port = serve_pages(vec![("/story", page)])?;
         let url = format!("http://news.localhost:{port}/story");
+        set_revisits(
+            &mut engine,
+            dir.path(),
+            &_channel,
+            &[port],
+            &["news.localhost"],
+        );
         let view = ViewId(2);
         engine.create(view, ViewKind::Revisit, &url);
         let found = wait_job(&rx, "ads from the revisit", |j| {

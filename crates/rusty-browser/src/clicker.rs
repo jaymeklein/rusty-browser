@@ -47,6 +47,13 @@ impl std::fmt::Debug for CookieAccess {
     }
 }
 
+impl CookieAccess {
+    /// The main profile's cookie manager; revisits copy cookies through it (NOISE-13).
+    pub fn manager(&self) -> &ICoreWebView2CookieManager {
+        &self.manager
+    }
+}
+
 /// Set by the engine when it creates the first tab; read by the clicker.
 pub type SharedCookies = Rc<RefCell<Option<CookieAccess>>>;
 

@@ -230,7 +230,8 @@ mod tests {
 
     /// The browser's own network requests go through `UreqDownloader` only, and it is used for
     /// extension installs and filter lists only (PRIV-01). The one other is the ad clicker, which
-    /// requests only the link the controller hands it and its redirects (ad-noise N4).
+    /// requests only the link the controller hands it and its redirects (ad-noise N4); the
+    /// revisit proxy only carries a revisit page's own requests (NOISE-20).
     #[test]
     fn priv_01_only_the_downloader_makes_network_requests() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -255,9 +256,21 @@ mod tests {
                 "app.rs: UreqDownloader::",
                 "clicker.rs: ureq::",
                 "helper.rs: UreqDownloader::",
+                "proxy.rs: TcpStream",
             ],
             "unexpected network use"
         );
+        // The revisit proxy connects only where a revisit page asked, to the address its
+        // policy checked (NOISE-20), and to itself to stop.
+        let proxy = read("proxy.rs");
+        assert_eq!(
+            proxy.matches("TcpStream::connect").count(),
+            2,
+            "the proxy connects in two places"
+        );
+        assert!(proxy.contains("let addr = match policy.resolve(&host, port)"));
+        assert!(proxy.contains("TcpStream::connect_timeout(&addr,"));
+        assert!(proxy.contains("TcpStream::connect((\"127.0.0.1\", self.port))"));
         let clicker = read("clicker.rs");
         assert_eq!(
             clicker.matches("agent.get(").count(),
