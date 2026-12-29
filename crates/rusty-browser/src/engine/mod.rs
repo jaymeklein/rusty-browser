@@ -227,6 +227,23 @@ impl WebEngine {
         }
     }
 
+    /// Whether `view` is shown and whether it is muted (NOISE-13).
+    pub fn shown_and_muted(&self, view: ViewId) -> Option<(bool, bool)> {
+        let webview = self.views.get(&view)?;
+        let (mut shown, mut muted) = (BOOL::default(), BOOL::default());
+        // SAFETY: valid out-pointers on a live controller and web view.
+        unsafe {
+            webview.controller().IsVisible(&mut shown).ok()?;
+            webview
+                .webview()
+                .cast::<ICoreWebView2_8>()
+                .ok()?
+                .IsMuted(&mut muted)
+                .ok()?;
+        }
+        Some((shown.as_bool(), muted.as_bool()))
+    }
+
     /// The WebView2 browser process that hosts `view`.
     pub fn browser_process_id(&self, view: ViewId) -> Option<u32> {
         let mut pid = 0u32;
@@ -305,12 +322,13 @@ impl WebEngine {
         Ok(())
     }
 
-    fn build(&self, view: ViewId, url: &str) -> wry::Result<WebView> {
+    fn build(&self, view: ViewId, url: &str, visible: bool) -> wry::Result<WebView> {
         let titles = self.sink.clone();
         let popups = self.sink.clone();
         let commands = self.sink.clone();
         let webview = WebViewBuilder::new()
             .with_url(url)
+            .with_visible(visible)
             .with_bounds(wry_rect(self.bounds))
             .with_document_title_changed_handler(move |title| {
                 titles.core(AppEvent::Engine(view, EngineEvent::TitleChanged(title)));
@@ -587,7 +605,25 @@ fn check(what: &str, result: windows_core::Result<()>) {
 impl Engine for WebEngine {
     fn create(&mut self, view: ViewId, kind: ViewKind, url: &str) {
         match kind {
-            ViewKind::Tab => match self.build(view, url) {
+            // Never shown and muted; no tab (NOISE-13, ad-noise N5).
+            ViewKind::Revisit => match self.build(view, url, false) {
+                Ok(webview) => {
+                    // SAFETY: an interface query and a property write on a live web view.
+                    let muted = unsafe {
+                        webview
+                            .webview()
+                            .cast::<ICoreWebView2_8>()
+                            .and_then(|c| c.SetIsMuted(true))
+                    };
+                    if let Err(e) = muted {
+                        tracing::error!("a revisit could not be muted, so it is not opened: {e}");
+                        return;
+                    }
+                    self.views.insert(view, webview);
+                }
+                Err(e) => tracing::error!("creating a revisit view failed: {e}"),
+            },
+            ViewKind::Tab => match self.build(view, url, true) {
                 Ok(webview) => {
                     if self.profile.borrow().is_none() {
                         *self.profile.borrow_mut() = profile_of(&webview.webview());

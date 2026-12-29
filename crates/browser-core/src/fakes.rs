@@ -35,6 +35,8 @@ pub struct FakeShell {
     pub shield_tip: Option<String>,
     /// Every one-shot wake asked for, in milliseconds.
     pub wakes: Vec<u32>,
+    /// What `idle_ms` returns.
+    pub idle_ms: u64,
     /// The questions asked, and the answer the user gives to the next one.
     pub confirms: Vec<String>,
     pub confirm_answer: bool,
@@ -84,6 +86,9 @@ impl Shell for FakeShell {
     fn set_shield_tip(&mut self, tip: Option<&str>) {
         self.shield_tip = tip.map(str::to_owned);
     }
+    fn idle_ms(&self) -> u64 {
+        self.idle_ms
+    }
     fn wake_in(&mut self, ms: u32) {
         self.wakes.push(ms);
     }
@@ -120,6 +125,8 @@ pub struct FakeJobs {
     /// Clicks started, as (ad id, link) (NOISE-05).
     pub clicks: Vec<(u64, String)>,
     pub stops: usize,
+    /// Revisit pages whose host was checked (design R8).
+    pub public_checks: Vec<String>,
     pub installs: Vec<crx::ExtensionId>,
     /// Pinned installs started (ADN-01).
     pub pinned: Vec<crate::adnauseam::Pin>,
@@ -163,6 +170,9 @@ impl Jobs for FakeJobs {
     }
     fn stop_clicks(&mut self) {
         self.stops += 1;
+    }
+    fn check_public(&mut self, url: String) {
+        self.public_checks.push(url);
     }
 }
 

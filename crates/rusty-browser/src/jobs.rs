@@ -170,4 +170,14 @@ impl Jobs for WorkerJobs {
             clicker.stop();
         }
     }
+
+    fn check_public(&mut self, url: String) {
+        let sink = self.sink.clone();
+        std::thread::spawn(move || {
+            let ok = crate::clicker::resolves_public(&url);
+            sink.core(browser_core::AppEvent::Job(
+                browser_core::JobResult::Public { url, ok },
+            ));
+        });
+    }
 }

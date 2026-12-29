@@ -6,6 +6,10 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// "Only when idle" waits for this long without input (NOISE-14).
+pub const IDLE_MS: u64 = 2 * 60 * 1000;
+
 /// The most ads the vault keeps (NOISE-03).
 pub const MAX_ADS: usize = 1_000;
 /// An ad seen again on the same page within this time is not recorded again (NOISE-02).
@@ -284,6 +288,29 @@ impl Vault {
             self.pages.insert(page.to_owned(), now);
         }
         added
+    }
+
+    /// The page revisited longest ago that is due: last loaded or revisited at least `days`
+    /// days before `now` (NOISE-13).
+    pub fn due_revisit(&self, now: i64, days: u32) -> Option<String> {
+        let wait = i64::from(days) * DAY_MS;
+        self.pages
+            .iter()
+            .filter(|(_, at)| **at + wait <= now)
+            .min_by_key(|(_, at)| **at)
+            .map(|(page, _)| page.clone())
+    }
+
+    /// A revisit of `page` completed (NOISE-13); never called when one starts (design R2).
+    pub fn revisited(&mut self, page: &str, now: i64) {
+        if let Some(at) = self.pages.get_mut(page) {
+            *at = now;
+        }
+    }
+
+    /// Stop revisiting `page`, whose address is local (design R8); its ads stay.
+    pub fn drop_page(&mut self, page: &str) {
+        self.pages.remove(page);
     }
 
     /// The oldest ad waiting for its click (NOISE-05).

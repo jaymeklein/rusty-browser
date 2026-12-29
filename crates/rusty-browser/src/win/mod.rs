@@ -8,12 +8,14 @@ use std::sync::mpsc::Sender;
 
 use browser_core::keys::{self, Key};
 use browser_core::{Action, AppEvent, MenuAt, MenuItem, Shell, TabView};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, ClientToScreen, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HFONT,
     HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Controls::{
     EM_SETSEL, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX,
     InitCommonControlsEx, NMHDR, SB_SETTEXTW, STATUSCLASSNAMEW, TCHITTESTINFO, TCIF_TEXT, TCITEMW,
@@ -25,20 +27,25 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+
+/// When Rusty last stopped being the foreground app, in ticks; 0 is "at boot" (NOISE-14).
+static LEFT_AT: AtomicU64 = AtomicU64::new(0);
+
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu,
     CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, ES_AUTOHSCROLL, GetClientRect,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDYES, IsChild,
-    IsWindowVisible, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_GRAYED,
-    MF_STRING, MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
+    GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
+    IDYES, IsChild, IsWindowVisible, KillTimer, LoadCursorW, MB_DEFBUTTON2, MB_ICONQUESTION,
+    MB_YESNO, MF_GRAYED, MF_STRING, MSG, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_MBUTTONUP, WM_NOTIFY,
-    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE,
+    WM_ACTIVATEAPP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_MBUTTONUP, WM_NOTIFY, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -656,6 +663,15 @@ unsafe extern "system" fn main_proc(
             }
             LRESULT(0)
         }
+        WM_ACTIVATEAPP => {
+            // Rusty stopped being the foreground app: idle counts from here (NOISE-14).
+            if wparam.0 == 0 {
+                // SAFETY: reads the system tick counter.
+                LEFT_AT.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+            }
+            // SAFETY: default handling of a message for our own window.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DESTROY => {
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
@@ -909,6 +925,28 @@ impl Shell for Win32Shell {
                 None,
                 Some(LPARAM(&raw const tool as isize)),
             );
+        }
+    }
+
+    fn idle_ms(&self) -> u64 {
+        // SAFETY: plain reads of the foreground window, the tick counter and the last input
+        // time into a correctly sized struct.
+        unsafe {
+            let now = GetTickCount64();
+            let foreground = GetForegroundWindow();
+            if foreground == self.controls.main || IsChild(self.controls.main, foreground).as_bool()
+            {
+                let mut info = LASTINPUTINFO {
+                    cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+                    dwTime: 0,
+                };
+                if GetLastInputInfo(&mut info).as_bool() {
+                    // dwTime is the low 32 bits of the tick count.
+                    return u64::from((now as u32).wrapping_sub(info.dwTime));
+                }
+                return 0;
+            }
+            now.saturating_sub(LEFT_AT.load(Ordering::Relaxed))
         }
     }
 

@@ -11,6 +11,8 @@ pub enum ViewKind {
     Tab,
     /// An extension's popup in a borderless window below the Extensions button (EXTP-02).
     Popup,
+    /// A page reopened for ad noise: never shown, no tab, muted (NOISE-13).
+    Revisit,
 }
 
 /// One entry of a native menu.
@@ -70,6 +72,9 @@ pub trait Shell {
     fn set_shield_tip(&mut self, tip: Option<&str>);
     /// Deliver one `AppEvent::Tick` after `ms` milliseconds, besides the regular ticks (ADN-03).
     fn wake_in(&mut self, ms: u32);
+    /// Milliseconds since the last keyboard or mouse input in Rusty; while Rusty is not the
+    /// foreground app, since it stopped being so (NOISE-14).
+    fn idle_ms(&self) -> u64;
     /// Ask a yes/no question in a modal dialog; true when the user confirms (EXTM-04).
     fn confirm(&mut self, text: &str) -> bool;
     /// Show `text` in the status bar; an empty text clears it (DATA-02, DATA-04).
@@ -152,6 +157,9 @@ pub trait Jobs {
     fn click(&mut self, id: u64, url: String);
     /// End a click in flight before its next request (NOISE-09).
     fn stop_clicks(&mut self);
+    /// Whether `url`'s host resolves only to public addresses; completes with
+    /// `JobResult::Public` (design R8).
+    fn check_public(&mut self, url: String);
 }
 
 /// Where stores are saved, one file per store (DATA-01).

@@ -39,7 +39,11 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 28] = [
+        let scenarios: [Scenario; 29] = [
+            (
+                "NOISE-13 a revisit view is hidden and muted, has no tab, and its hidden ads are still collected",
+                noise_13,
+            ),
             (
                 "NOISE-17 the settings page shows the ad noise settings and sends each change at once",
                 noise_17,
@@ -1893,6 +1897,33 @@ mod windows_only {
 
     fn return_result(result: Result<(), browser_core::noise::ClickError>) -> Outcome {
         result.map_err(|e| format!("the click failed: {e:?}"))
+    }
+
+    fn noise_13() -> Outcome {
+        use browser_core::JobResult;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx, _channel, _profile) = noise_rig(dir.path())?;
+        let page = r#"<!doctype html><body><div class="ad-slot"><a href="https://ads.example/again">Again</a></div></body>"#;
+        let port = serve_pages(vec![("/story", page)])?;
+        let url = format!("http://news.localhost:{port}/story");
+        let view = ViewId(2);
+        engine.create(view, ViewKind::Revisit, &url);
+        let found = wait_job(&rx, "ads from the revisit", |j| {
+            matches!(j, JobResult::AdsFound { .. })
+        })?;
+        let JobResult::AdsFound { page, ads } = found else {
+            return Err("not an ad".into());
+        };
+        expect(
+            format!("{page} {}", ads[0].link),
+            &format!("{url} https://ads.example/again"),
+        )?;
+        expect(
+            format!("{:?}", engine.shown_and_muted(view)),
+            "Some((false, true))",
+        )?;
+        engine.destroy(view);
+        expect(format!("{:?}", engine.shown_and_muted(view)), "None")
     }
 
     fn noise_01_frames() -> Outcome {

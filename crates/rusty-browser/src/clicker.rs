@@ -110,6 +110,19 @@ impl Resolver for PublicOnly {
     }
 }
 
+/// Whether `url`'s host resolves, and only to public addresses, as the clicker's resolver
+/// sees it; run off the UI thread before a revisit (design R8).
+pub fn resolves_public(url: &str) -> bool {
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let config = ureq::Agent::config_builder().build();
+    // On its own thread, so the system resolver's own timeout bounds it.
+    PublicOnly::default()
+        .resolve(&uri, &config, NextTimeout::default())
+        .is_ok()
+}
+
 /// Runs one click at a time; the controller never starts a second while one is in flight.
 pub struct Clicker {
     cookies: SharedCookies,
@@ -358,5 +371,12 @@ mod tests {
             Some(ClickError::Local)
         );
         assert!(listener.accept().is_err(), "nothing connected");
+    }
+
+    #[test]
+    fn noise_13_a_revisit_page_whose_name_resolves_locally_is_not_public() {
+        assert!(!resolves_public("http://localhost:8080/"));
+        assert!(!resolves_public("http://127.0.0.1/"));
+        assert!(!resolves_public("not a url"));
     }
 }
