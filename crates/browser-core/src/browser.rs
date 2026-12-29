@@ -3809,7 +3809,10 @@ mod tests {
             "https://a.example/",
             &["https://ads.example/1"],
         );
-        assert_eq!(b.vault().pages()["https://a.example/"], crate::ports::Clock::unix_ms(&rig.clock));
+        assert_eq!(
+            b.vault().pages()["https://a.example/"],
+            crate::ports::Clock::unix_ms(&rig.clock)
+        );
     }
 
     #[test]
