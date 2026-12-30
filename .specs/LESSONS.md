@@ -68,6 +68,24 @@ Seen once or not yet corroborated. Tracked, not trusted.
 - evidence: NOISE-13 (cookies)
 - last seen: 2026-12-30T01:09:31Z
 
+### L-010 - A fixture with one instance of a thing proves no selection logic: put two look-alikes (same origin, same kind) on the test page so picking the first one fails.
+- signal: `weak_test` · recurrence: 1 feature(s) · scope: `tests/engine` · harmful: 0
+- features: ad-noise
+- evidence: NOISE-28 engine scenario (tests/engine)
+- last seen: 2026-12-30T12:22:39Z
+
+### L-011 - Behaviour that depends on a third party (an ad network filling a slot) is checked live before a slice is closed; a local fake server only proves our half.
+- signal: `spec_deviation` · recurrence: 1 feature(s) · scope: `live` · harmful: 0
+- features: ad-noise
+- evidence: 612ecdf NOISE-28 (live)
+- last seen: 2026-12-30T12:22:40Z
+
+### L-012 - When a feature compares by site in one place, grep every comparison of the same thing and use the same helper; a host check beside a site check splits the behaviour on www redirects.
+- signal: `ac_gap` · recurrence: 1 feature(s) · harmful: 0
+- features: ad-noise
+- evidence: browser.rs on_revisit
+- last seen: 2026-12-30T12:22:40Z
+
 ## Quarantined (failed when applied - ignore)
 
 A confirmed lesson that recurred alongside failure. Kept for the maintainer to review.

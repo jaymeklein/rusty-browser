@@ -3,7 +3,7 @@
   "promote_threshold": 2,
   "window_days": 45,
   "quarantine_threshold": 2,
-  "next_id": 10,
+  "next_id": 13,
   "lessons": [
     {
       "id": "L-001",
@@ -166,6 +166,60 @@
       ],
       "created": "2026-12-30T01:09:31Z",
       "last_seen": "2026-12-30T01:09:31Z"
+    },
+    {
+      "id": "L-010",
+      "key": "weak_test::a fixture with one instance of a thing proves no selection logic put two look alikes same origin same kind on the test page so picking the first one fails",
+      "text": "A fixture with one instance of a thing proves no selection logic: put two look-alikes (same origin, same kind) on the test page so picking the first one fails.",
+      "signal": "weak_test",
+      "scope": "tests/engine",
+      "status": "candidate",
+      "features": [
+        "ad-noise"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "NOISE-28 engine scenario (tests/engine)"
+      ],
+      "created": "2026-12-30T12:22:39Z",
+      "last_seen": "2026-12-30T12:22:39Z"
+    },
+    {
+      "id": "L-011",
+      "key": "spec_deviation::behaviour that depends on a third party an ad network filling a slot is checked live before a slice is closed a local fake server only proves our half",
+      "text": "Behaviour that depends on a third party (an ad network filling a slot) is checked live before a slice is closed; a local fake server only proves our half.",
+      "signal": "spec_deviation",
+      "scope": "live",
+      "status": "candidate",
+      "features": [
+        "ad-noise"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "612ecdf NOISE-28 (live)"
+      ],
+      "created": "2026-12-30T12:22:40Z",
+      "last_seen": "2026-12-30T12:22:40Z"
+    },
+    {
+      "id": "L-012",
+      "key": "ac_gap::when a feature compares by site in one place grep every comparison of the same thing and use the same helper a host check beside a site check splits the behaviour on www redirects",
+      "text": "When a feature compares by site in one place, grep every comparison of the same thing and use the same helper; a host check beside a site check splits the behaviour on www redirects.",
+      "signal": "ac_gap",
+      "scope": "",
+      "status": "candidate",
+      "features": [
+        "ad-noise"
+      ],
+      "recurrence": 1,
+      "harmful": 0,
+      "evidence": [
+        "browser.rs on_revisit"
+      ],
+      "created": "2026-12-30T12:22:40Z",
+      "last_seen": "2026-12-30T12:22:40Z"
     }
   ]
 }
