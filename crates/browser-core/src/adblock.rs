@@ -2034,6 +2034,19 @@ mod controller_tests {
     }
 
     #[test]
+    fn flt_17_a_companion_from_an_earlier_build_is_written_again_for_the_paused_hosts() {
+        let (mut browser, mut rig, _) = started();
+        let mut settings = browser.settings().clone();
+        settings.paused_hosts.insert("news.example".into());
+        browser.set_settings(settings);
+        browser.companion_outdated(&mut rig.ports());
+        assert_eq!(
+            rig.jobs.companions,
+            [BTreeSet::from(["news.example".to_owned()])]
+        );
+    }
+
+    #[test]
     fn flt_17_a_profile_without_the_companion_gets_it_back_on_the_first_listing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let current = dir.path().join("companion-4");

@@ -3,8 +3,9 @@
 let data;
 const load = () => (data ??= fetch(chrome.runtime.getURL('data.json')).then((r) => r.json()));
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-// In the revisit environment, ads stay visible so a revisit can click them; their selectors
-// still go back to the page, which collects the links behind them (NOISE-28).
+// In the revisit environment, the hiding is lifted again after 8 s: a page fills its ad slots
+// only while they are hidden (measured on a live site), and a revisit clicks an ad 10 s after
+// the load, which needs it laid out (NOISE-28).
 let shows;
 const show = () =>
   (shows ??= fetch(chrome.runtime.getURL('noise.json'), { cache: 'no-store' })
@@ -73,15 +74,18 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       for (const i of m.i || []) if (own(d.ids, i)) add(d.ids[i]);
     }
     if (!out.length) return reply([]);
-    if (shown) return reply(out);
+    const css = {
+      target: { tabId: sender.tab.id, frameIds: [sender.frameId] },
+      css: out.map((s) => s + ' { display: none !important; }').join('\n'),
+      origin: 'USER',
+    };
     chrome.scripting
-      .insertCSS({
-        target: { tabId: sender.tab.id, frameIds: [sender.frameId] },
-        css: out.map((s) => s + ' { display: none !important; }').join('\n'),
-        origin: 'USER',
-      })
+      .insertCSS(css)
       // The page script looks for ads behind what was hidden.
-      .then(() => reply(out), () => reply([]));
+      .then(() => {
+        reply(out);
+        if (shown) setTimeout(() => chrome.scripting.removeCSS(css).catch(() => {}), 8000);
+      }, () => reply([]));
   });
   return true;
 });

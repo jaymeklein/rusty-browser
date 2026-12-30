@@ -1644,6 +1644,12 @@ impl Browser {
         }
     }
 
+    /// The current companion generation runs an earlier build's scripts: write a new one, so
+    /// the pages get this build's code (FLT-17).
+    pub fn companion_outdated(&mut self, out: &mut Ports<'_>) {
+        self.companion_job(out);
+    }
+
     /// Regenerate the companion, or queue it behind the running job (FLT-20).
     fn companion_job(&mut self, out: &mut Ports<'_>) {
         if self.filters.running {

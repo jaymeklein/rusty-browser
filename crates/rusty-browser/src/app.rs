@@ -303,6 +303,11 @@ fn run_window() -> anyhow::Result<()> {
             browser.use_resources(&resources);
         }
         browser.start_adblock(cached, due, &mut ports);
+        if browser_core::companion::current(&paths.adblock)
+            .is_some_and(|(_, dir)| !browser_core::companion::is_current_code(&dir))
+        {
+            browser.companion_outdated(&mut ports);
+        }
     }
     APP.set(Some(app));
     pump();

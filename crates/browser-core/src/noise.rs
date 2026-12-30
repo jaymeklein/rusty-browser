@@ -963,7 +963,8 @@ pub fn channel_json(port: u16, token: &str) -> String {
 }
 
 /// The channel file of the revisit environment's companion: its own secret, and `show`, so
-/// its pages keep their ads visible to be clicked; nobody sees a revisit (NOISE-28).
+/// its pages show their ads again once they are filled, to be clicked; nobody sees a revisit
+/// (NOISE-28).
 pub fn revisit_channel_json(port: u16, token: &str) -> String {
     serde_json::json!({ "port": port, "token": token, "show": true }).to_string()
 }

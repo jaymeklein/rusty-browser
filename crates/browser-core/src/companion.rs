@@ -611,6 +611,15 @@ pub fn current(adblock_dir: &Path) -> Option<(u32, PathBuf)> {
         .max_by_key(|(n, _)| *n)
 }
 
+/// Whether `generation` runs this build's scripts. One written by an earlier build is
+/// regenerated at start-up, so an update of the browser reaches the page code (FLT-17).
+pub fn is_current_code(generation: &Path) -> bool {
+    let same = |name: &str, code: &str| {
+        std::fs::read(generation.join(name)).is_ok_and(|b| b == code.as_bytes())
+    };
+    same("sw.js", WORKER) && same("cs.js", PAGE_SCRIPT)
+}
+
 /// Write a new generation: into a staging folder, renamed to `companion-<n>` once complete.
 /// A failure removes the staging folder and changes nothing.
 pub fn write(adblock_dir: &Path, input: &Input<'_>) -> Result<PathBuf, String> {
@@ -950,6 +959,31 @@ mod tests {
         // The page script reports names and adds nothing to the page.
         let cs = String::from_utf8_lossy(&files["cs.js"]).into_owned();
         assert!(cs.contains("MutationObserver") && !cs.contains("createElement"));
+    }
+
+    #[test]
+    fn flt_17_a_generation_from_an_earlier_build_is_not_current() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let keys = BTreeSet::new();
+        let paused = BTreeSet::new();
+        let input = Input {
+            keys: &keys,
+            code: &|_: &str| HostCode::default(),
+            paused: &paused,
+            generic: &Default::default(),
+            library: &|_: &str| None,
+        };
+        let generation = write(dir.path(), &input).expect("written");
+        assert!(is_current_code(&generation));
+        std::fs::write(generation.join("sw.js"), "// an older worker").expect("write");
+        assert!(!is_current_code(&generation), "an older worker");
+        let generation = write(dir.path(), &input).expect("written");
+        std::fs::write(generation.join("cs.js"), "// an older page script").expect("write");
+        assert!(!is_current_code(&generation), "an older page script");
+        assert!(
+            !is_current_code(&dir.path().join("companion-99")),
+            "none at all"
+        );
     }
 
     #[test]
