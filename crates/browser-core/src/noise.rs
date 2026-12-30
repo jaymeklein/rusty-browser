@@ -446,7 +446,8 @@ impl Vault {
 
     /// Every site of `history` on the revisit list (NOISE-26) with its page to revisit and when
     /// it is due, soonest first (NOISE-13, NOISE-21). `history` is (url, last visit) of web pages; sites `skip` names
-    /// are left out. A site is due `days` after its last visit or revisit, whichever is later.
+    /// are left out. A site never revisited is due at its last visit, so at once (Q39); after
+    /// that, `days` after its last visit or revisit, whichever is later.
     pub fn due_revisits(
         &self,
         history: &[(&str, i64)],
@@ -466,16 +467,14 @@ impl Vault {
             .filter(|(host, _)| self.ad_sites.contains_key(host) && !skip(host))
             .filter_map(|(host, mut pages)| {
                 pages.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
-                let last = pages[0]
-                    .1
-                    .max(self.revisited.get(&host).copied().unwrap_or(0));
+                let visit = pages[0].1;
+                let due_at = match self.revisited.get(&host) {
+                    Some(&revisit) => visit.max(revisit) + wait,
+                    None => visit,
+                };
                 let urls: Vec<&str> = pages.iter().map(|(u, _)| *u).collect();
                 let page = revisit_page(&urls, pick)?;
-                Some(DueRevisit {
-                    host,
-                    page,
-                    due_at: last + wait,
-                })
+                Some(DueRevisit { host, page, due_at })
             })
             .collect();
         due.sort_by(|a, b| a.due_at.cmp(&b.due_at).then_with(|| a.host.cmp(&b.host)));
@@ -1525,6 +1524,7 @@ mod tests {
         let mut v = Vault::default();
         for host in ["a.example", "b.example", "c.example"] {
             v.ad_seen(host);
+            v.revisited(host, 0, &|_| true);
         }
         let history = [
             ("https://a.example/x", 10 * D),
@@ -1557,6 +1557,22 @@ mod tests {
         // Skipped sites are left out.
         let due = v.due_revisits(&history, 1, RevisitPick::Latest, &|h| h == "a.example");
         assert!(due.iter().all(|d| d.host != "a.example"));
+    }
+
+    #[test]
+    fn noise_13_a_site_never_revisited_is_due_at_once_then_days_after() {
+        let mut v = Vault::default();
+        v.ad_seen("news.example");
+        let history = [("https://news.example/story", 40 * D)];
+        let due = v.due_revisits(&history, 7, RevisitPick::Latest, &|_| false);
+        assert_eq!(
+            due[0].due_at,
+            40 * D,
+            "the first revisit is due at the visit"
+        );
+        v.revisited("news.example", 40 * D + 60_000, &|_| true);
+        let due = v.due_revisits(&history, 7, RevisitPick::Latest, &|_| false);
+        assert_eq!(due[0].due_at, 47 * D + 60_000, "then 7 days after it");
     }
 
     #[test]

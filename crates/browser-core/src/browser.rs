@@ -4579,6 +4579,11 @@ mod tests {
     #[test]
     fn noise_13_a_visited_site_is_revisited_hidden_for_60_s_a_day_later_one_at_a_time() {
         let (mut b, mut rig) = revisiting();
+        // Both were revisited before, so the next revisit waits a day (a first one would
+        // be due at once, Q39).
+        for host in ["a.example", "b.example"] {
+            b.vault.revisited(host, 0, &|_| true);
+        }
         visited(&mut b, &rig, "https://a.example/x");
         rig.clock.advance(Duration::from_secs(1));
         visited(&mut b, &rig, "https://b.example/");
@@ -5138,6 +5143,10 @@ mod tests {
             "https://news.example/",
             &["https://ads.example/1", "https://ads.example/2"],
         );
+        // Both were revisited before, so each is due a day after its visit (Q39).
+        for host in ["news.example", "shop.example"] {
+            b.vault.revisited(host, 0, &|_| true);
+        }
         visited(&mut b, &rig, "https://news.example/a");
         rig.clock.advance(Duration::from_secs(1));
         visited(&mut b, &rig, "https://shop.example/");
