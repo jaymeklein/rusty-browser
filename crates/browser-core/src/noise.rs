@@ -221,7 +221,13 @@ pub struct Vault {
     /// older `pages` key too, whose page addresses match no host and are pruned.
     #[serde(alias = "pages")]
     revisited: BTreeMap<String, i64>,
+    /// The revisit list: each host a tab blocked an ad frame on, with its tries left
+    /// (NOISE-26, NOISE-27).
+    ad_sites: BTreeMap<String, u8>,
 }
+
+/// The revisits without an ad after which a site leaves the revisit list (NOISE-27, Q32).
+pub const REVISIT_TRIES: u8 = 3;
 
 /// The host of a web address, lower case.
 pub fn host_of(url: &str) -> Option<String> {
@@ -292,6 +298,33 @@ impl Vault {
         &self.revisited
     }
 
+    /// The revisit list, each host with its tries left (NOISE-26).
+    pub fn ad_sites(&self) -> &BTreeMap<String, u8> {
+        &self.ad_sites
+    }
+
+    /// A tab blocked an ad frame on `host`: it is on the revisit list with all its tries
+    /// (NOISE-26). Returns whether anything changed.
+    pub fn ad_seen(&mut self, host: &str) -> bool {
+        self.ad_sites.insert(host.to_owned(), REVISIT_TRIES) != Some(REVISIT_TRIES)
+    }
+
+    /// A revisit of `host` ran its full time (NOISE-27): `found` an ad gives the site all its
+    /// tries back, none takes one away, and a site with none left leaves the list.
+    pub fn revisit_done(&mut self, host: &str, found: bool) {
+        let Some(tries) = self.ad_sites.get_mut(host) else {
+            return;
+        };
+        if found {
+            *tries = REVISIT_TRIES;
+        } else {
+            *tries = tries.saturating_sub(1);
+            if *tries == 0 {
+                self.ad_sites.remove(host);
+            }
+        }
+    }
+
     /// Record the ads found on `page` (NOISE-01). Links and pages that are not http(s) are
     /// dropped, and so are links to the page's own site (Q17); the text is clipped to `TEXT_MAX`; the image address is kept only without text.
     /// Each ad is selected for clicking once, here: never on a listed site (NOISE-07), else when
@@ -359,8 +392,8 @@ impl Vault {
         added
     }
 
-    /// Every site of `history` with its page to revisit and when it is due, soonest first
-    /// (NOISE-13, NOISE-21). `history` is (url, last visit) of web pages; sites `skip` names
+    /// Every site of `history` on the revisit list (NOISE-26) with its page to revisit and when
+    /// it is due, soonest first (NOISE-13, NOISE-21). `history` is (url, last visit) of web pages; sites `skip` names
     /// are left out. A site is due `days` after its last visit or revisit, whichever is later.
     pub fn due_revisits(
         &self,
@@ -378,7 +411,7 @@ impl Vault {
         let wait = i64::from(days) * DAY_MS;
         let mut due: Vec<DueRevisit> = by_host
             .into_iter()
-            .filter(|(host, _)| !skip(host))
+            .filter(|(host, _)| self.ad_sites.contains_key(host) && !skip(host))
             .filter_map(|(host, mut pages)| {
                 pages.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
                 let last = pages[0]
@@ -1351,8 +1384,64 @@ mod tests {
     const D: i64 = DAY_MS;
 
     #[test]
+    fn noise_26_only_sites_on_the_revisit_list_are_due() {
+        let mut v = Vault::default();
+        let history = [("https://ads.example/", 0), ("https://plain.example/", 0)];
+        assert!(
+            v.due_revisits(&history, 1, RevisitPick::Latest, &|_| false)
+                .is_empty()
+        );
+        assert!(v.ad_seen("ads.example"));
+        assert!(!v.ad_seen("ads.example"), "already there with every try");
+        let due = v.due_revisits(&history, 1, RevisitPick::Latest, &|_| false);
+        assert_eq!(
+            due.iter().map(|d| d.host.as_str()).collect::<Vec<_>>(),
+            ["ads.example"]
+        );
+        assert_eq!(v.ad_sites()["ads.example"], REVISIT_TRIES);
+    }
+
+    #[test]
+    fn noise_27_three_revisits_without_an_ad_take_a_site_off_until_a_tab_sees_one_again() {
+        let mut v = Vault::default();
+        v.ad_seen("news.example");
+        v.revisit_done("news.example", false);
+        v.revisit_done("news.example", false);
+        assert_eq!(v.ad_sites()["news.example"], 1);
+        v.revisit_done("news.example", true);
+        assert_eq!(
+            v.ad_sites()["news.example"],
+            REVISIT_TRIES,
+            "an ad gives every try back"
+        );
+        for _ in 0..REVISIT_TRIES {
+            v.revisit_done("news.example", false);
+        }
+        assert!(v.ad_sites().is_empty(), "three without an ad: off the list");
+        let history = [("https://news.example/", 0)];
+        assert!(
+            v.due_revisits(&history, 1, RevisitPick::Latest, &|_| false)
+                .is_empty()
+        );
+        v.revisit_done("other.example", false);
+        assert!(v.ad_sites().is_empty(), "a site not on the list is ignored");
+        assert!(
+            v.ad_seen("news.example"),
+            "back with the next ad seen in a tab"
+        );
+        assert_eq!(v.ad_sites()["news.example"], REVISIT_TRIES);
+        // An older vault has no list and reads with an empty one.
+        let old: Vault = serde_json::from_str(r#"{"next_id":0,"ads":[],"revisited":{}}"#)
+            .expect("an older vault");
+        assert!(old.ad_sites().is_empty());
+    }
+
+    #[test]
     fn noise_13_each_site_in_history_is_due_days_after_its_last_visit_or_revisit() {
         let mut v = Vault::default();
+        for host in ["a.example", "b.example", "c.example"] {
+            v.ad_seen(host);
+        }
         let history = [
             ("https://a.example/x", 10 * D),
             ("https://a.example/y", 12 * D),

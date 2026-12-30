@@ -53,7 +53,7 @@ mod windows_only {
                 noise_23,
             ),
             (
-                "NOISE-22 the engine reports a page's blocked requests by host, the old page's before the next one starts",
+                "NOISE-22 NOISE-26 the engine reports a page's blocked requests by host and how many were frames, the old page's before the next one starts",
                 noise_22,
             ),
             (
@@ -2718,12 +2718,12 @@ mod windows_only {
         let (mut engine, rx) = engine_with_events(dir.path())?;
         let blocker = browser_core::adblock::AdBlocker::from_rules("/ads/\n");
         engine.set_blocker(Rc::new(RefCell::new(blocker)));
-        let page = r#"<!doctype html><title>ads</title><script src="/ads/a.js"></script><img src="/ads/b.png"><img src="/ads/c.png"><script src="/app.js"></script>"#;
+        let page = r#"<!doctype html><title>ads</title><script src="/ads/a.js"></script><img src="/ads/b.png"><img src="/ads/c.png"><iframe src="/ads/slot.html"></iframe><script src="/app.js"></script>"#;
         let (base, _hits) = serve_counting(page)?;
         let view = ViewId(1);
         engine.create(view, ViewKind::Tab, &format!("{base}/"));
         // Sum every report until the next navigation starts; then nothing more may come.
-        let mut total = 0u32;
+        let (mut total, mut framed) = (0u32, 0u32);
         let mut hosts = std::collections::BTreeSet::new();
         wait_for(&rx, view, "load", |e| {
             matches!(e, EngineEvent::LoadFinished { ok: true })
@@ -2738,7 +2738,8 @@ mod windows_only {
                 matches!(e, EngineEvent::Blocked { .. } | EngineEvent::LoadStarted)
             })?;
             match event {
-                EngineEvent::Blocked { counts } => {
+                EngineEvent::Blocked { counts, frames } => {
+                    framed += frames;
                     for (host, n) in counts {
                         hosts.insert(host);
                         total += n;
@@ -2747,7 +2748,10 @@ mod windows_only {
                 _ => break,
             }
         }
-        expect(format!("{total} {hosts:?}"), "3 {\"localhost\"}")
+        expect(
+            format!("{total} {hosts:?} {framed} frame"),
+            "4 {\"localhost\"} 1 frame",
+        )
     }
 
     /// Load superadblocktest.com and return its final percentage text.

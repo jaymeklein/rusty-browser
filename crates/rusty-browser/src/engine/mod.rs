@@ -534,7 +534,8 @@ impl WebEngine {
                         b.check(&url, from, adblock::request_type(context.0, top))
                     });
                     if verdict != adblock::Verdict::Allow {
-                        blocked::note(&sink, view, &url);
+                        let frame = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && !top;
+                        blocked::note(&sink, view, &url, frame);
                     }
                     match verdict {
                         adblock::Verdict::Allow => {}

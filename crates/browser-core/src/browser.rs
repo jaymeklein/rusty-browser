@@ -177,9 +177,11 @@ pub enum EngineEvent {
     AudioChanged(bool),
     /// The popup lost focus or the user pressed Esc in it (EXTP-03).
     PopupClosed,
-    /// Requests the ad blocker stopped on the page, by host, since the last report (NOISE-22).
+    /// Requests the ad blocker stopped on the page, by host, since the last report (NOISE-22),
+    /// and how many of them were frames (NOISE-26).
     Blocked {
         counts: Vec<(String, u32)>,
+        frames: u32,
     },
 }
 
@@ -233,6 +235,8 @@ pub struct Browser {
     click_at: i64,
     /// The open revisit: its view, page and start time (NOISE-13).
     revisit: Option<(ViewId, String, i64)>,
+    /// Whether an ad was filed for the open revisit's site (NOISE-27).
+    revisit_found: bool,
     /// The page whose host is being checked before its revisit (design R8).
     checking: Option<String>,
     /// No revisit starts before this Unix time in ms (NOISE-13).
@@ -650,6 +654,15 @@ impl Browser {
             }
             JobResult::AdsFound { page, ads } => {
                 let ads = self.ad_frames(&page, ads);
+                // An ad on the revisit's site keeps it on the revisit list (NOISE-27).
+                if !ads.is_empty()
+                    && self.revisit.as_ref().is_some_and(|(_, url, _)| {
+                        crate::noise::host_of(url).is_some()
+                            && crate::noise::host_of(url) == crate::noise::host_of(&page)
+                    })
+                {
+                    self.revisit_found = true;
+                }
                 if self.vault.record(
                     &page,
                     ads,
@@ -688,6 +701,7 @@ impl Browser {
                     let view = ViewId(self.next_id());
                     out.engine.create(view, ViewKind::Revisit, &url);
                     self.revisit = Some((view, url, now));
+                    self.revisit_found = false;
                     self.revisit_at = now + i64::from(secs) * 1000;
                     out.shell.wake_in(secs * 1000);
                 } else if !ok {
@@ -1001,6 +1015,10 @@ impl Browser {
             out.engine.destroy(view);
             self.revisit = None;
             if noise.revisit {
+                if let Some(host) = crate::noise::host_of(&page) {
+                    self.vault
+                        .revisit_done(&host, std::mem::take(&mut self.revisit_found));
+                }
                 self.stamp_revisit(&page, now);
             }
         }
@@ -1030,18 +1048,20 @@ impl Browser {
             .map(|e| (e.url.as_str(), e.last_visit))
             .collect();
         let noise = &self.settings.noise;
-        let paused = &self.settings.paused_hosts;
-        let skip = |host: &str| {
-            paused.contains(host)
-                || noise.never(host)
-                || !crate::noise::click_url_ok(&format!("https://{host}/"))
-        };
         self.vault.due_revisits(
             &history,
             noise.revisit_every_days,
             noise.revisit_page,
-            &skip,
+            &|host| self.revisit_skip(host),
         )
+    }
+
+    /// Sites never revisited: paused with the shield, in "Sites never clicked", or local
+    /// (NOISE-13, NOISE-26).
+    fn revisit_skip(&self, host: &str) -> bool {
+        self.settings.paused_hosts.contains(host)
+            || self.settings.noise.never(host)
+            || !crate::noise::click_url_ok(&format!("https://{host}/"))
     }
 
     /// Stamp the site of `page` as revisited at `now` (NOISE-13, NOISE-15).
@@ -1869,13 +1889,23 @@ impl Browser {
         match event {
             // Only popups close themselves.
             EngineEvent::PopupClosed => return,
-            EngineEvent::Blocked { counts } => {
+            EngineEvent::Blocked { counts, frames } => {
                 let day = out.clock.local_day(out.clock.unix_ms());
                 let total: u64 = counts.iter().map(|(_, n)| u64::from(*n)).sum();
+                let mut page = None;
                 if let Some(tab) = self.tabs.by_view_mut(view) {
                     for (host, n) in counts {
                         *tab.blocked.entry(host).or_insert(0) += n;
                     }
+                    page = Some(tab.url.clone());
+                }
+                // A blocked ad frame puts the tab's site on the revisit list (NOISE-26).
+                if frames > 0
+                    && let Some(host) = page.as_deref().and_then(crate::noise::host_of)
+                    && !self.revisit_skip(&host)
+                    && self.vault.ad_seen(&host)
+                {
+                    self.dirty.insert(StoreId::Vault);
                 }
                 self.stats.blocked(day, total);
                 self.dirty.insert(StoreId::Stats);
@@ -3828,10 +3858,95 @@ mod tests {
         (b, rig)
     }
 
-    /// The user visited `url` now (a tab's load put it in history).
+    /// The user visited `url` now (a tab's load put it in history), and a tab blocked an ad
+    /// frame there, so its site is on the revisit list (NOISE-26).
     fn visited(b: &mut Browser, rig: &Rig, url: &str) {
         let at = crate::ports::Clock::unix_ms(&rig.clock);
         b.history.record(url, "page", at);
+        if let Some(host) = crate::noise::host_of(url) {
+            b.vault.ad_seen(&host);
+        }
+    }
+
+    #[test]
+    fn noise_26_a_tab_that_blocks_an_ad_frame_puts_its_site_on_the_revisit_list() {
+        let (mut b, mut rig) = revisiting();
+        visit(&mut b, &mut rig, "https://plain.example/a", "Plain", true);
+        let tab = active_view(&b);
+        let report = |frames| EngineEvent::Blocked {
+            counts: vec![("ads.example".to_owned(), 2)],
+            frames,
+        };
+        engine(&mut b, &mut rig, tab, report(0));
+        assert!(
+            b.vault().ad_sites().is_empty(),
+            "blocks that are not frames add nothing"
+        );
+        visit(&mut b, &mut rig, "https://news.example/story", "News", true);
+        engine(&mut b, &mut rig, tab, report(1));
+        assert_eq!(
+            b.vault().ad_sites().keys().collect::<Vec<_>>(),
+            ["news.example"],
+            "the tab's site, not the ad's"
+        );
+        // A paused site is never put on the list.
+        let mut settings = b.settings().clone();
+        settings.paused_hosts.insert("paused.example".into());
+        b.set_settings(settings);
+        visit(&mut b, &mut rig, "https://paused.example/", "Paused", true);
+        engine(&mut b, &mut rig, tab, report(1));
+        assert_eq!(b.vault().ad_sites().len(), 1);
+        // Only listed sites are due: plain.example is in history but not on the list.
+        rig.clock.advance(DAY);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.public_checks, ["https://news.example/story"]);
+    }
+
+    #[test]
+    fn noise_27_a_full_revisit_with_no_ad_takes_a_try_and_one_with_an_ad_gives_them_back() {
+        let (mut b, mut rig) = revisiting();
+        visited(&mut b, &rig, "https://news.example/story");
+        let run = |b: &mut Browser, rig: &mut Rig, ad: bool| {
+            rig.clock.advance(DAY);
+            b.handle(AppEvent::Tick, &mut rig.ports());
+            public(b, rig, "https://news.example/story", true);
+            if ad {
+                b.handle(
+                    AppEvent::Job(JobResult::AdsFound {
+                        page: "https://news.example/story".into(),
+                        ads: vec![crate::noise::Found {
+                            link: format!(
+                                "https://ads.example/c?{}",
+                                crate::ports::Clock::unix_ms(&rig.clock)
+                            ),
+                            text: Some("Buy".into()),
+                            image: None,
+                            frame: None,
+                        }],
+                    }),
+                    &mut rig.ports(),
+                );
+            }
+            rig.clock.advance(Duration::from_secs(60));
+            b.handle(AppEvent::Tick, &mut rig.ports());
+            assert!(revisit_views(rig).is_empty(), "closed");
+        };
+        run(&mut b, &mut rig, false);
+        run(&mut b, &mut rig, false);
+        assert_eq!(b.vault().ad_sites()["news.example"], 1);
+        run(&mut b, &mut rig, true);
+        assert_eq!(b.vault().ad_sites()["news.example"], 3);
+        for _ in 0..3 {
+            run(&mut b, &mut rig, false);
+        }
+        assert!(
+            b.vault().ad_sites().is_empty(),
+            "three in a row without an ad"
+        );
+        let checks = rig.jobs.public_checks.len();
+        rig.clock.advance(DAY * 2);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.jobs.public_checks.len(), checks, "no longer revisited");
     }
 
     #[test]
@@ -4188,7 +4303,7 @@ mod tests {
 
     fn blocked(b: &mut Browser, rig: &mut Rig, view: ViewId, counts: &[(&str, u32)]) {
         let counts = counts.iter().map(|(h, n)| ((*h).to_owned(), *n)).collect();
-        engine(b, rig, view, EngineEvent::Blocked { counts });
+        engine(b, rig, view, EngineEvent::Blocked { counts, frames: 0 });
     }
 
     #[test]

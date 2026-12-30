@@ -15,20 +15,27 @@ use crate::events::EventSink;
 /// How long blocks are gathered before they are reported.
 const COALESCE_MS: u32 = 250;
 
+/// A view's blocks waiting to be reported: by host, and how many were frames.
+type Pending = (BTreeMap<String, u32>, u32);
+
 thread_local! {
-    static PENDING: RefCell<HashMap<ViewId, BTreeMap<String, u32>>> =
+    static PENDING: RefCell<HashMap<ViewId, Pending>> =
         RefCell::new(HashMap::new());
     static SINK: RefCell<Option<EventSink>> = const { RefCell::new(None) };
     static TIMER: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Count one blocked request of `view` to `url`'s host.
-pub(super) fn note(sink: &EventSink, view: ViewId, url: &str) {
+/// Count one blocked request of `view` to `url`'s host, and whether it was a frame (NOISE-26).
+pub(super) fn note(sink: &EventSink, view: ViewId, url: &str, frame: bool) {
     let host = url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .unwrap_or_default();
-    PENDING.with_borrow_mut(|p| *p.entry(view).or_default().entry(host).or_insert(0) += 1);
+    PENDING.with_borrow_mut(|p| {
+        let (hosts, frames) = p.entry(view).or_default();
+        *hosts.entry(host).or_insert(0) += 1;
+        *frames += u32::from(frame);
+    });
     SINK.with_borrow_mut(|s| {
         if s.is_none() {
             *s = Some(sink.clone());
@@ -50,13 +57,14 @@ pub(super) fn flush(view: ViewId) {
     }
 }
 
-fn send(view: ViewId, counts: BTreeMap<String, u32>) {
+fn send(view: ViewId, (counts, frames): Pending) {
     SINK.with_borrow(|s| {
         if let Some(sink) = s {
             sink.core(AppEvent::Engine(
                 view,
                 EngineEvent::Blocked {
                     counts: counts.into_iter().collect(),
+                    frames,
                 },
             ));
         }
