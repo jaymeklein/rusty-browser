@@ -80,7 +80,6 @@ impl App {
                 }
             }
             Msg::Resized => self.engine.set_bounds(win::content_rect(&self.controls)),
-            Msg::Click(step) => self.jobs.click_step(step),
         }
     }
 }
@@ -258,8 +257,7 @@ fn run_window() -> anyhow::Result<()> {
         paths.extensions.clone(),
         paths.adblock.clone(),
         engine.runtime_version(),
-    )
-    .with_clicker(engine.shared_cookies());
+    );
     let mut shell = Win32Shell::new(controls);
     if !stores.damaged.is_empty() {
         shell.set_status(&stores.damaged.join(" · "));

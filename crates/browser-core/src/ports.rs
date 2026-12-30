@@ -97,6 +97,10 @@ pub trait Engine {
     fn set_visible(&mut self, view: ViewId, visible: bool);
     /// Destroy a web view and free its page.
     fn destroy(&mut self, view: ViewId);
+    /// Create a click's view: hidden, muted, no tab, in the revisit environment, navigating to
+    /// `url` with `referrer` as a real navigation does (NOISE-05). Its `UrlChanged` and
+    /// `NewWindowRequested` events arrive as a revisit view's do.
+    fn create_click(&mut self, view: ViewId, url: &str, referrer: &str);
     fn back(&mut self, view: ViewId);
     fn forward(&mut self, view: ViewId);
     fn reload(&mut self, view: ViewId);
@@ -158,11 +162,6 @@ pub trait Jobs {
         lists: Vec<crate::filters::FilterList>,
         paused: std::collections::BTreeSet<String>,
     );
-    /// Visit an ad's link with the browser's cookies; completes with `JobResult::Clicked`
-    /// (NOISE-05).
-    fn click(&mut self, id: u64, url: String);
-    /// End a click in flight before its next request (NOISE-09).
-    fn stop_clicks(&mut self);
     /// Whether `url`'s host resolves only to public addresses; completes with
     /// `JobResult::Public` (design R8).
     fn check_public(&mut self, url: String);

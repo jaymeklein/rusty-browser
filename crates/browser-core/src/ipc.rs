@@ -97,6 +97,8 @@ pub struct VaultRow {
     /// "clicked", "waiting", "not clicked", "failed" or "skipped: local address".
     pub state: String,
     pub clicked_at: Option<i64>,
+    /// The advertiser's host a clicked ad landed on (NOISE-29).
+    pub landing: Option<String>,
 }
 
 /// One site due for a revisit, as the vault lists it (NOISE-21).

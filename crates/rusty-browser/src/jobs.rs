@@ -23,8 +23,6 @@ pub struct WorkerJobs {
     extensions_dir: PathBuf,
     adblock_dir: PathBuf,
     prodversion: String,
-    /// Ad clicks (NOISE-05); `None` until the app gives it the engine's cookie store.
-    clicker: Option<crate::clicker::Clicker>,
 }
 
 impl std::fmt::Debug for WorkerJobs {
@@ -49,20 +47,6 @@ impl WorkerJobs {
             extensions_dir,
             adblock_dir,
             prodversion,
-            clicker: None,
-        }
-    }
-
-    /// Clicks use the browser's cookies from `cookies` (NOISE-05).
-    pub fn with_clicker(mut self, cookies: crate::clicker::SharedCookies) -> Self {
-        self.clicker = Some(crate::clicker::Clicker::new(cookies, self.sink.clone()));
-        self
-    }
-
-    /// A click's hop came back from its thread.
-    pub fn click_step(&mut self, step: crate::clicker::ClickStep) {
-        if let Some(clicker) = self.clicker.as_mut() {
-            clicker.step(step);
         }
     }
 }
@@ -153,28 +137,10 @@ impl Jobs for WorkerJobs {
         }
     }
 
-    fn click(&mut self, id: u64, url: String) {
-        match self.clicker.as_mut() {
-            Some(clicker) => clicker.click(id, url),
-            None => self.sink.core(browser_core::AppEvent::Job(
-                browser_core::JobResult::Clicked {
-                    id,
-                    result: Err(browser_core::noise::ClickError::Failed("no clicker".into())),
-                },
-            )),
-        }
-    }
-
-    fn stop_clicks(&mut self) {
-        if let Some(clicker) = self.clicker.as_mut() {
-            clicker.stop();
-        }
-    }
-
     fn check_public(&mut self, url: String) {
         let sink = self.sink.clone();
         std::thread::spawn(move || {
-            let ok = crate::clicker::resolves_public(&url);
+            let ok = crate::net::resolves_public(&url);
             sink.core(browser_core::AppEvent::Job(
                 browser_core::JobResult::Public { url, ok },
             ));

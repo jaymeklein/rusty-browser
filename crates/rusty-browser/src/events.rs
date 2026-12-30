@@ -19,8 +19,6 @@ pub enum Msg {
     Core(AppEvent),
     /// The main window's client area changed size or DPI.
     Resized,
-    /// One hop of an ad click came back from its thread (NOISE-05).
-    Click(crate::clicker::ClickStep),
 }
 
 /// A cloneable handle that queues a message and wakes the loop.

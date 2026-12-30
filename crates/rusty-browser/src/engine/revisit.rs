@@ -361,3 +361,42 @@ pub(super) fn guard(core: &ICoreWebView2) -> windows_core::Result<()> {
     }
     Ok(())
 }
+
+/// The main profile's cookie store, from the first tab.
+#[derive(Clone)]
+pub struct CookieAccess {
+    manager: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CookieManager,
+}
+
+impl std::fmt::Debug for CookieAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CookieAccess").finish_non_exhaustive()
+    }
+}
+
+impl CookieAccess {
+    /// The main profile's cookie manager; revisits and clicks copy cookies through it.
+    pub fn manager(
+        &self,
+    ) -> &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CookieManager {
+        &self.manager
+    }
+}
+
+/// Set by the engine when it creates the first tab.
+pub type SharedCookies = std::rc::Rc<std::cell::RefCell<Option<CookieAccess>>>;
+
+/// The cookie manager of a live web view.
+pub fn cookie_access(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+) -> Option<CookieAccess> {
+    // SAFETY: an interface query and a property read on a live web view.
+    let manager = unsafe {
+        core.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2>()
+            .and_then(|c| c.CookieManager())
+    };
+    manager
+        .map(|manager| CookieAccess { manager })
+        .inspect_err(|e| tracing::error!("no cookie access for revisits: {e}"))
+        .ok()
+}

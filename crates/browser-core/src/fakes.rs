@@ -127,9 +127,6 @@ impl ProfileOps for FakeProfile {
 /// Worker jobs started, in order.
 #[derive(Debug, Default)]
 pub struct FakeJobs {
-    /// Clicks started, as (ad id, link) (NOISE-05).
-    pub clicks: Vec<(u64, String)>,
-    pub stops: usize,
     /// Revisit pages whose host was checked (design R8).
     pub public_checks: Vec<String>,
     pub installs: Vec<crx::ExtensionId>,
@@ -170,12 +167,6 @@ impl Jobs for FakeJobs {
     ) {
         self.companions.push(paused);
     }
-    fn click(&mut self, id: u64, url: String) {
-        self.clicks.push((id, url));
-    }
-    fn stop_clicks(&mut self) {
-        self.stops += 1;
-    }
     fn check_public(&mut self, url: String) {
         self.public_checks.push(url);
     }
@@ -207,6 +198,8 @@ impl FakeView {
 #[derive(Debug, Default)]
 pub struct FakeEngine {
     pub views: BTreeMap<ViewId, FakeView>,
+    /// Click views created, as (view, link, referrer) (NOISE-05).
+    pub clicks: Vec<(ViewId, String, String)>,
 }
 
 impl FakeEngine {
@@ -255,6 +248,11 @@ impl Engine for FakeEngine {
     }
     fn set_visible(&mut self, view: ViewId, visible: bool) {
         self.get(view).visible = visible;
+    }
+    fn create_click(&mut self, view: ViewId, url: &str, referrer: &str) {
+        self.create(view, ViewKind::Revisit, url);
+        self.clicks
+            .push((view, url.to_owned(), referrer.to_owned()));
     }
     fn destroy(&mut self, view: ViewId) {
         assert!(

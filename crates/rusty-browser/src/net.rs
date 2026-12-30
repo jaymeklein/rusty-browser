@@ -79,6 +79,46 @@ fn net_error(error: ureq::Error, max_bytes: u64) -> NetError {
     }
 }
 
+/// Wraps the system resolver: a name that resolves to any local address is refused (NOISE-08).
+#[derive(Debug, Default)]
+struct PublicOnly(ureq::unversioned::resolver::DefaultResolver);
+
+impl ureq::unversioned::resolver::Resolver for PublicOnly {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = self.0.resolve(uri, config, timeout)?;
+        if addrs.iter().any(|a| browser_core::noise::local_ip(a.ip())) {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "rusty-noise: local address",
+            )));
+        }
+        Ok(addrs)
+    }
+}
+
+/// Whether `url`'s host resolves, and only to public addresses, as the system resolver
+/// sees it; run off the UI thread before a revisit (design R8).
+pub fn resolves_public(url: &str) -> bool {
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let config = ureq::Agent::config_builder().build();
+    // On its own thread, so the system resolver's own timeout bounds it.
+    use ureq::unversioned::resolver::Resolver;
+    PublicOnly::default()
+        .resolve(
+            &uri,
+            &config,
+            ureq::unversioned::transport::NextTimeout::default(),
+        )
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
@@ -86,6 +126,13 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn noise_13_a_revisit_page_whose_name_resolves_locally_is_not_public() {
+        assert!(!resolves_public("http://localhost:8080/"));
+        assert!(!resolves_public("http://127.0.0.1/"));
+        assert!(!resolves_public("not a url"));
+    }
 
     /// Serve one HTTP response and return the request's header lines.
     fn serve_once(response: Vec<u8>) -> (String, mpsc::Receiver<Vec<String>>) {
@@ -229,9 +276,9 @@ mod tests {
     }
 
     /// The browser's own network requests go through `UreqDownloader` only, and it is used for
-    /// extension installs and filter lists only (PRIV-01). The one other is the ad clicker, which
-    /// requests only the link the controller hands it and its redirects (ad-noise N4); the
-    /// revisit proxy only carries a revisit page's own requests (NOISE-20).
+    /// extension installs and filter lists only (PRIV-01). An ad click is not a request the
+    /// shell makes: it is a navigation in the revisit environment, behind the revisit proxy,
+    /// which only carries a revisit or click page's own requests (ad-noise N4, NOISE-20).
     #[test]
     fn priv_01_only_the_downloader_makes_network_requests() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -254,7 +301,6 @@ mod tests {
             users,
             vec![
                 "app.rs: UreqDownloader::",
-                "clicker.rs: ureq::",
                 "helper.rs: UreqDownloader::",
                 "proxy.rs: TcpStream",
             ],
@@ -271,11 +317,10 @@ mod tests {
         assert!(proxy.contains("let addr = match policy.resolve(&host, port)"));
         assert!(proxy.contains("TcpStream::connect_timeout(&addr,"));
         assert!(proxy.contains("TcpStream::connect((\"127.0.0.1\", self.port))"));
-        let clicker = read("clicker.rs");
         assert_eq!(
-            clicker.matches("agent.get(").count(),
+            read("engine/mod.rs").matches("\"Page.navigate\"").count(),
             1,
-            "the clicker requests in one place, the URL of the hop it was given"
+            "a click is a navigation in the revisit environment, in one place"
         );
         let app = read("app.rs");
         assert_eq!(

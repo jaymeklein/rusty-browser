@@ -30,7 +30,9 @@
     ])));
     message.hidden = reply.rows.length > 0;
     rows.replaceChildren(...reply.rows.map((row) => {
-      const state = row.clickedAt ? `clicked ${when.format(new Date(row.clickedAt))}` : row.state;
+      const state = row.clickedAt
+        ? `clicked ${when.format(new Date(row.clickedAt))}${row.landing ? ` - ${row.landing}` : ''}`
+        : row.state;
       // Links are shown as text, never opened from here: no request reaches an ad server.
       return rusty.el('li', {}, [
         rusty.el('span', { className: 'time', textContent: when.format(new Date(row.foundAt)) }),

@@ -209,6 +209,9 @@ pub struct Ad {
     pub state: State,
     #[serde(default)]
     pub attempts: u8,
+    /// Where a clicked ad landed: the advertiser's host (NOISE-29).
+    #[serde(default)]
+    pub landing: Option<String>,
 }
 
 /// The vault, saved as `vault.json`.
@@ -386,6 +389,7 @@ impl Vault {
                     State::NotSelected
                 },
                 attempts: 0,
+                landing: None,
             });
             added += 1;
         }
@@ -471,13 +475,16 @@ impl Vault {
     /// Record how a click ended (NOISE-05, NOISE-08, NOISE-18). A stopped click stays waiting
     /// with no attempt counted. A failed one is tried again until `MAX_ATTEMPTS`; until then it
     /// goes behind the other waiting ads.
-    pub fn clicked(&mut self, id: u64, result: Result<(), ClickError>, now: i64) {
+    pub fn clicked(&mut self, id: u64, result: Result<String, ClickError>, now: i64) {
         let Some(at) = self.ads.iter().position(|a| a.id == id) else {
             return;
         };
         let ad = &mut self.ads[at];
         match result {
-            Ok(()) => ad.state = State::Clicked(now),
+            Ok(landing) => {
+                ad.state = State::Clicked(now);
+                ad.landing = Some(landing);
+            }
             Err(ClickError::Local) => ad.state = State::Skipped,
             Err(ClickError::Stopped) => {}
             Err(ClickError::Failed(_)) => {
@@ -1252,7 +1259,7 @@ mod tests {
             let link = format!("https://click.{network}/{page}/{at}/{i}");
             record(v, page, vec![found(&link, Some("ad"), None)], at);
             let id = v.ads().last().map(|a| a.id).expect("recorded");
-            v.clicked(id, Ok(()), at);
+            v.clicked(id, Ok("shop.example".into()), at);
         }
     }
 
@@ -1527,7 +1534,7 @@ mod tests {
         let first = v.ads()[0].id;
         v.clicked(first, Err(ClickError::Failed("x".into())), 5);
         let second = v.ads()[1].id;
-        v.clicked(second, Ok(()), 6);
+        v.clicked(second, Ok("shop.example".into()), 6);
         let order: Vec<&str> = v.waiting().iter().map(|a| a.link.as_str()).collect();
         assert_eq!(order, ["https://ads.example/2", "https://ads.example/0"]);
         assert_eq!(v.next_click().map(|n| n.1).as_deref(), Some(order[0]));

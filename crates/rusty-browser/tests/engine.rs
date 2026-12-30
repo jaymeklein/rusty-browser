@@ -69,7 +69,7 @@ mod windows_only {
                 noise_17,
             ),
             (
-                "NOISE-05 a click follows the redirect with the browser's cookies and User-Agent, and stores the cookies a response sets",
+                "NOISE-05 a click is a real navigation from the ad's page: it carries the page as referrer and the user's cookies, follows the redirect to the advertiser, and the cookies it was given are the user's afterwards",
                 noise_05,
             ),
             (
@@ -593,7 +593,7 @@ mod windows_only {
         engine.create(view, ViewKind::Tab, &Page::Vault.serve_url());
         let (_, query) = wait_ipc(&rx, view, "the vault query")?;
         expect(query, r#"{"cmd":"getVault"}"#)?;
-        let row = |link: &str, state: &str, clicked_at| ipc::VaultRow {
+        let row = |link: &str, state: &str, clicked_at: Option<i64>| ipc::VaultRow {
             site: "news.example".into(),
             text: Some("Buy now".into()),
             image: None,
@@ -601,6 +601,7 @@ mod windows_only {
             found_at: 1_700_000_000_000,
             state: state.into(),
             clicked_at,
+            landing: clicked_at.map(|_| "shop.example".to_owned()),
         };
         let reply = ipc::Reply::Vault {
             rows: vec![
@@ -635,14 +636,14 @@ mod windows_only {
         )?;
         engine.eval(
             view,
-            "window.ipc.postMessage([totals.textContent, ...[...document.querySelectorAll('pre.map')].map(p => p.textContent), ...[...rows.children].map(li => [...li.children].slice(1).map(c => c.textContent.replace(/^clicked .+/, 'clicked <time>')).join(' / '))].join('|'))",
+            "window.ipc.postMessage([totals.textContent, ...[...document.querySelectorAll('pre.map')].map(p => p.textContent), ...[...rows.children].map(li => [...li.children].slice(1).map(c => c.textContent.replace(/^clicked .+?( - [^ ]+)?$/, 'clicked <time>$1')).join(' / '))].join('|'))",
         );
         let (_, shown) = wait_ipc(&rx, view, "the shown vault")?;
         expect(
             shown,
             "1 ad clicked on 1 site|A <map>\n+--+|B\nMon .|C\nnews.example\
              |news.example / Buy now / https://ads.example/2 / skipped: local address\
-             |news.example / Buy now / https://ads.example/1 / clicked <time>",
+             |news.example / Buy now / https://ads.example/1 / clicked <time> - shop.example",
         )?;
         engine.eval(view, "document.getElementById('clear').click()");
         let (_, sent) = wait_ipc(&rx, view, "the clear command")?;
@@ -2237,125 +2238,133 @@ mod windows_only {
     static PAGE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     static UDP: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
-    /// Resolves every name to the test's own server.
-    #[derive(Debug)]
-    struct ToTestServer(u16);
-
-    impl ureq::unversioned::resolver::Resolver for ToTestServer {
-        fn resolve(
-            &self,
-            _uri: &ureq::http::Uri,
-            _config: &ureq::config::Config,
-            _timeout: ureq::unversioned::transport::NextTimeout,
-        ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-            let mut addrs = self.empty();
-            addrs.push(std::net::SocketAddr::from(([127, 0, 0, 1], self.0)));
-            Ok(addrs)
-        }
-    }
-
-    fn noise_05() -> Outcome {
-        use browser_core::JobResult;
+    /// The ad network for NOISE-05: `/set` gives the user a cookie in their own tab, `/c` is
+    /// the ad's link (it sets `adid` and redirects to the advertiser), `/landing` is the
+    /// advertiser, and `/check` shows which cookies the user's profile holds afterwards. Each
+    /// request is logged as `<host><path> [<cookie>] <referer> <sec-fetch-user>`.
+    fn click_server() -> Result<(u16, RequestLog), String> {
         use std::io::{BufRead, BufReader, Write};
-        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let (tx, rx) = mpsc::channel();
-        let controls = win::create_main_window(tx.clone()).map_err(|e| e.to_string())?;
-        let environment = engine::create_muted_environment(&dir.path().join("Profile"))
-            .map_err(|e| e.to_string())?;
-        let sink = EventSink::new(tx, controls.main);
-        let mut engine = WebEngine::new(environment, controls.main, sink.clone());
-        engine.create(ViewId(1), ViewKind::Tab, "about:blank");
-        // The ad network: /c sets a cookie and redirects to /landing, which records what it got.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let log = std::sync::Arc::clone(&seen);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&log);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let mut reader = BufReader::new(&stream);
+                let Ok(reader) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(reader);
                 let mut line = String::new();
-                let _ = reader.read_line(&mut line);
-                let path = line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .to_owned();
-                let (mut cookie, mut agent) = (String::new(), String::new());
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut headers = std::collections::BTreeMap::new();
                 loop {
                     let mut h = String::new();
                     if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
                         break;
                     }
-                    let lower = h.to_ascii_lowercase();
-                    if lower.starts_with("cookie:") {
-                        cookie = h[7..].trim().to_owned();
-                    } else if lower.starts_with("user-agent:") {
-                        agent = h[11..].trim().to_owned();
+                    if let Some((k, v)) = h.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
                     }
                 }
-                let edge = if agent.contains("Edg/") {
-                    "browser-ua"
-                } else {
-                    "other-ua"
-                };
-                log.lock()
-                    .map(|mut l| l.push(format!("{path} [{cookie}] {edge}")))
+                let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                if path == "/favicon.ico" {
+                    continue;
+                }
+                let host = headers
+                    .get("host")
+                    .and_then(|h| h.split(':').next())
+                    .unwrap_or_default()
+                    .to_owned();
+                let get = |k: &str| headers.get(k).cloned().unwrap_or_else(|| "-".into());
+                seen.lock()
+                    .map(|mut l| {
+                        l.push(format!(
+                            "{host}{path} [{}] {} {}",
+                            headers.get("cookie").cloned().unwrap_or_default(),
+                            get("referer"),
+                            get("sec-fetch-user")
+                        ))
+                    })
                     .ok();
-                let mut out = &stream;
-                let _ = if path == "/c" {
-                    write!(
-                        out,
-                        "HTTP/1.1 302 Found\r\nLocation: /landing\r\nSet-Cookie: adid=7; Path=/; Max-Age=3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    )
-                } else {
-                    write!(
-                        out,
-                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
-                    )
+                let extra = match path.as_str() {
+                    "/set" => "Set-Cookie: uid=1; Path=/; Max-Age=3600\r\n".to_owned(),
+                    "/c" => format!(
+                        "Location: http://shop.localhost:{port}/landing\r\nSet-Cookie: adid=7; Path=/; Max-Age=3600\r\n"
+                    ),
+                    _ => String::new(),
                 };
+                let status = if path == "/c" { "302 Found" } else { "200 OK" };
+                let mut out = &stream;
+                let _ = write!(
+                    out,
+                    "HTTP/1.1 {status}\r\n{extra}Content-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
             }
         });
-        let mut clicker = rusty_browser::clicker::Clicker::with_resolver(
-            engine.shared_cookies(),
-            sink,
-            ToTestServer(port),
-        );
-        clicker.click(1, format!("http://ads.test:{port}/c"));
-        // Pump hops back into the clicker until the click ends.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if Instant::now() > deadline {
-                return Err("the click never ended".into());
-            }
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    Msg::Click(step) => clicker.step(step),
-                    Msg::Core(AppEvent::Job(JobResult::Clicked { id, result })) => {
-                        expect(id.to_string(), "1")?;
-                        return_result(result)?;
-                        let lines = seen.lock().map_err(|e| e.to_string())?.clone();
-                        return expect(
-                            lines.join(" | "),
-                            "/c [] browser-ua | /landing [adid=7] browser-ua",
-                        );
-                    }
-                    _ => {}
-                }
-            }
-            let mut msg = MSG::default();
-            // SAFETY: the standard message pump on this thread with a valid out-pointer.
-            unsafe {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        Ok((port, log))
     }
 
-    fn return_result(result: Result<(), browser_core::noise::ClickError>) -> Outcome {
-        result.map_err(|e| format!("the click failed: {e:?}"))
+    fn noise_05() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx, channel, _profile) = noise_rig(dir.path())?;
+        let (port, log) = click_server()?;
+        let lines = || log.lock().map(|l| l.clone()).unwrap_or_default();
+        // The user's own tab holds a cookie for the ad network.
+        engine.navigate(ViewId(1), &format!("http://ads.localhost:{port}/set"));
+        pump_until("the user's cookie", || {
+            lines().iter().any(|l| l.starts_with("ads.localhost/set"))
+        })?;
+        set_revisits(
+            &mut engine,
+            dir.path(),
+            &channel,
+            &[port],
+            &["ads.localhost", "shop.localhost"],
+        );
+        let click = ViewId(2);
+        engine.create_click(
+            click,
+            &format!("http://ads.localhost:{port}/c"),
+            &format!("http://news.localhost:{port}/story"),
+        );
+        // The controller learns where the click went from the view's address.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut landed = None;
+        while landed.is_none() && Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Core(AppEvent::Engine(view, EngineEvent::UrlChanged(url))) = msg {
+                    if view == click && url.contains("/landing") {
+                        landed = Some(url);
+                    }
+                }
+            }
+            pump_once();
+        }
+        expect(
+            landed.unwrap_or_default(),
+            &format!("http://shop.localhost:{port}/landing"),
+        )?;
+        engine.destroy(click);
+        // The cookie the ad network set during the click is the user's now.
+        engine.navigate(ViewId(1), &format!("http://ads.localhost:{port}/check"));
+        pump_until("the check", || {
+            lines().iter().any(|l| l.starts_with("ads.localhost/check"))
+        })?;
+        let referrer = format!("http://news.localhost:{port}/");
+        let got: Vec<String> = lines()
+            .into_iter()
+            .filter(|l| !l.starts_with("ads.localhost/set"))
+            .map(|l| {
+                l.replace(&referrer, "<page>")
+                    .replace(&format!("http://ads.localhost:{port}/"), "<ads>")
+            })
+            .collect();
+        expect(
+            got.join(" | "),
+            "ads.localhost/c [uid=1] <page> ?1 | shop.localhost/landing [] <page> ?1 | ads.localhost/check [uid=1; adid=7] - ?1",
+        )
     }
 
     fn noise_13() -> Outcome {

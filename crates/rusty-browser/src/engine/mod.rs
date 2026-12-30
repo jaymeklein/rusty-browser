@@ -144,7 +144,7 @@ pub struct WebEngine {
     activate_popups: bool,
     profile: profile::SharedProfile,
     /// The cookie store ad clicks use, from the first tab (NOISE-05).
-    cookies: crate::clicker::SharedCookies,
+    cookies: revisit::SharedCookies,
     /// Consulted synchronously for every request of a tab (ADB-01).
     blocker: Rc<RefCell<AdBlocker>>,
     /// The URL each tab is navigating its top frame to, from NavigationStarting, so its document
@@ -178,7 +178,7 @@ impl WebEngine {
             blocker: Rc::default(),
             navigating: Rc::default(),
             profile: profile::SharedProfile::default(),
-            cookies: crate::clicker::SharedCookies::default(),
+            cookies: revisit::SharedCookies::default(),
             revisit_setup: None,
             revisit_env: None,
             revisit_view: None,
@@ -190,14 +190,45 @@ impl WebEngine {
         self.revisit_setup = Some(setup);
     }
 
+    /// Run one DevTools protocol command on `view` and return its JSON result; pumps messages
+    /// until it answers.
+    pub fn devtools(&self, view: ViewId, method: &str, params: &str) -> anyhow::Result<String> {
+        let core = self
+            .core(view)
+            .ok_or_else(|| anyhow::anyhow!("no view {view:?}"))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        // SAFETY: the handler is a COM object the web view calls on this thread, which
+        // `wait_with_pump` keeps pumping until it has run.
+        unsafe {
+            core.CallDevToolsProtocolMethod(
+                &HSTRING::from(method),
+                &HSTRING::from(params),
+                &webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |result, json| {
+                        let _ = tx.send(result.map(|()| json));
+                        Ok(())
+                    },
+                )),
+            )?;
+        }
+        Ok(webview2_com::wait_with_pump(rx)??)
+    }
+
     /// Whether the revisit environment is running (tests: it stops when the revisit closes).
     pub fn revisit_running(&self) -> bool {
         self.revisit_env.is_some()
     }
 
     /// Open a revisit: its own environment behind the proxy, the companion added, the user's
-    /// cookies copied in, then the page (NOISE-13, NOISE-19, NOISE-20).
-    fn open_revisit(&mut self, view: ViewId, url: &str) -> anyhow::Result<()> {
+    /// cookies copied in, then the page (NOISE-13, NOISE-19, NOISE-20). With `referrer`, it is
+    /// an ad click instead: the link is loaded as a navigation from that page, and nothing
+    /// scrolls (NOISE-05).
+    fn open_revisit(
+        &mut self,
+        view: ViewId,
+        url: &str,
+        referrer: Option<&str>,
+    ) -> anyhow::Result<()> {
         let Some(setup) = self.revisit_setup.clone() else {
             anyhow::bail!("revisits are not set up");
         };
@@ -236,11 +267,37 @@ impl WebEngine {
                 tracing::warn!("a revisit runs without the user's cookies: {e}");
             }
         }
-        webview.load_url(url)?;
-        revisit::scroll(&core);
         self.views.insert(view, webview);
         self.revisit_view = Some(view);
+        match referrer {
+            None => {
+                if let Some(webview) = self.views.get(&view) {
+                    webview.load_url(url)?;
+                }
+                revisit::scroll(&core);
+            }
+            // A DevTools navigation carries the referrer, as a click's own does (design: real
+            // clicks).
+            Some(referrer) => {
+                let params = serde_json::json!({ "url": url, "referrer": referrer });
+                self.devtools(view, "Page.navigate", &params.to_string())?;
+            }
+        }
         Ok(())
+    }
+
+    /// Open a revisit or click view, closing one still open; a view that fails to open is not
+    /// opened at all, and the controller's timer closes nothing.
+    fn open_revisit_or_drop(&mut self, view: ViewId, url: &str, referrer: Option<&str>) {
+        if self.revisit_view.is_some() {
+            self.close_revisit();
+        }
+        if let Err(e) = self.open_revisit(view, url, referrer) {
+            tracing::error!("opening a revisit view failed: {e}");
+            self.views.remove(&view);
+            self.revisit_view = None;
+            self.revisit_env = None;
+        }
     }
 
     /// Close the revisit: its cookies go back to the main profile, then the environment and
@@ -279,11 +336,6 @@ impl WebEngine {
     /// The window of a popup view.
     pub fn popup_window(&self, view: ViewId) -> Option<HWND> {
         self.popups.get(&view).copied()
-    }
-
-    /// The cookie store ad clicks use, set when the first tab is created.
-    pub fn shared_cookies(&self) -> crate::clicker::SharedCookies {
-        self.cookies.clone()
     }
 
     /// The profile every view shares, set when the first view is created.
@@ -742,15 +794,7 @@ impl Engine for WebEngine {
             // Never shown and muted; no tab; its own environment behind the proxy (NOISE-13,
             // NOISE-20, ad-noise N5). A view that fails to open is not opened at all.
             ViewKind::Revisit => {
-                if self.revisit_view.is_some() {
-                    self.close_revisit();
-                }
-                if let Err(e) = self.open_revisit(view, url) {
-                    tracing::error!("opening a revisit failed: {e}");
-                    self.views.remove(&view);
-                    self.revisit_view = None;
-                    self.revisit_env = None;
-                }
+                self.open_revisit_or_drop(view, url, None);
             }
             ViewKind::Tab => match self.build(view, url, true) {
                 Ok(webview) => {
@@ -758,8 +802,7 @@ impl Engine for WebEngine {
                         *self.profile.borrow_mut() = profile_of(&webview.webview());
                     }
                     if self.cookies.borrow().is_none() {
-                        *self.cookies.borrow_mut() =
-                            crate::clicker::cookie_access(&webview.webview());
+                        *self.cookies.borrow_mut() = revisit::cookie_access(&webview.webview());
                     }
                     self.views.insert(view, webview);
                 }
@@ -794,6 +837,9 @@ impl Engine for WebEngine {
         }
     }
 
+    fn create_click(&mut self, view: ViewId, url: &str, referrer: &str) {
+        self.open_revisit_or_drop(view, url, Some(referrer));
+    }
     fn destroy(&mut self, view: ViewId) {
         if self.revisit_view == Some(view) {
             return self.close_revisit();

@@ -11,7 +11,6 @@ pub mod storage;
 #[cfg(windows)]
 pub mod app;
 #[cfg(windows)]
-pub mod clicker;
 #[cfg(windows)]
 pub mod engine;
 #[cfg(windows)]

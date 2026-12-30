@@ -1,6 +1,6 @@
 # Ad Noise Specification
 
-**Approved**: 2026-12-29 - user: "Approve spec and tasks" (reopened for Q32-Q34: NOISE-13, NOISE-26, NOISE-27; earlier 2026-12-29 - user: "yes, reopen it and keep going. I wanna see it working", amended for Q31: NOISE-25 and the 400 MB revisit limit; earlier approvals 2026-12-29 and 2026-12-28 - user: "Approve the spec")
+**Approved**: 2026-12-30 - user: "approve as written, as long as the clicks are working" (reopened for Q35-Q37: NOISE-05, NOISE-28, NOISE-29; earlier 2026-12-29 - user: "Approve spec and tasks" for Q32-Q34: NOISE-13, NOISE-26, NOISE-27; earlier 2026-12-29 - user: "yes, reopen it and keep going. I wanna see it working", amended for Q31: NOISE-25 and the 400 MB revisit limit; earlier approvals 2026-12-29 and 2026-12-28 - user: "Approve the spec")
 
 ## Problem Statement
 
@@ -13,7 +13,7 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 - [ ] Collecting ads adds no process: it runs in the hidden companion extension's existing script and worker (filter-lists FLT-18), and clicks run in the shell's own code with no renderer.
 - [ ] The shell process stays at or below 30 MB private bytes with one blank tab and a full vault (1,000 ads), the browser-mvp budget.
 - [ ] On the six pages of `scripts/compare-with-brave.ps1`, the process tree's private memory with ad noise on stays within 5% of the built-in blocker without it while no revisit is open: tabs block everything as before (Q26).
-- [ ] While a revisit is open (one page, its ads loading hidden), the process tree grows by at most 400 MB (Q31), and returns to within 5% of before once it closes. The measured cost of ads loading hidden was about 155 MB per page (Q26).
+- [ ] While a revisit or a click's view is open (one page, its ads loading hidden), the process tree grows by at most 400 MB (Q31, Q35), and returns to within 5% of before once it closes. The measured cost of ads loading hidden was about 155 MB per page (Q26).
 - [ ] The shield widget costs nothing while closed: its page exists only while it is open.
 
 ## Out of Scope
@@ -102,6 +102,9 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 - Q32 Which sites are revisited (2026-12-29, replacing Q26's "Visited sites, each once a day"): "the sites to revisit are only the ones that we clicked at least ONE ad." then "ads should be captured before blocked, this way we're gonna only store websites that had at least one ad. Plus: if a website was revisited 3 times and NO ad was found, remove it from the list." - NOISE-13, NOISE-26, NOISE-27
 - Q33 What counts as "the site had an ad" in a tab: "A blocked ad frame (Recommended)" - NOISE-26
 - Q34 What brings a removed site back: "The next ad seen in a tab" - NOISE-26, NOISE-27
+- Q35 Making clicks count (asked after "something we must be sure is that the ads are actually counting to the clicks"): "Real click in the revisit page (Recommended)" - NOISE-05, NOISE-28
+- Q36 Proof of each click: "Where it landed (Recommended)" - NOISE-29
+- Q37 Which clicks are real browser clicks: "this should work for both on-time clicks and revisits" - NOISE-05, NOISE-28
 - Q30 What "Clear vault" does to revisits (review-2 R5): "clear only collected ads. While testing, dont remove the ads from my vault. I wanna see it" - NOISE-12; tests and probes never touch the user's own vault
 
 ## User Stories
@@ -129,12 +132,13 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 
 **Acceptance Criteria**:
 
-1. **NOISE-05** WHILE clicking is on, every N seconds (the "Seconds between clicks" setting, 30 by default) THEN the system SHALL take the oldest ad that is selected for clicking and not yet clicked, failed or skipped, and send one `GET` to its link from the shell. It follows up to 10 redirects, sends with each request the browser's cookies for that address (External behavior) and the browser's User-Agent, stores every cookie a response sets back into the browser, reads at most 256 KiB of the body, and marks the ad clicked with the time. Nothing is rendered or run.
+1. **NOISE-05** WHILE clicking is on and no revisit is open, every N seconds (the "Seconds between clicks" setting, 30 by default) THEN the system SHALL take the oldest ad that is selected for clicking and not yet clicked, failed or skipped, and open its link in a hidden, muted web view with no tab in the revisit environment, as a top-level navigation whose referrer is the page the ad was found on (Q35, Q37). The view runs as a revisit view does (NOISE-19, NOISE-20, the user's cookies in and out), stays open 10 seconds, and is then closed; NOISE-29 decides the outcome.
 2. **NOISE-06** WHEN an ad is recorded THEN the system SHALL select it for clicking with the probability set by "Share of ads clicked" (100% by default), decided once; an ad not selected stays in the vault as "not clicked".
 3. **NOISE-07** WHEN an ad is recorded on a site in "Sites never clicked" (the site itself or any subdomain) THEN the system SHALL record it as "not clicked" and never click it.
 4. **NOISE-08** WHEN a click's address, or a redirect's, is not `http` or `https`, names a local-only hostname (`localhost`, or one ending in `.local`, `.localdomain`, `.lan`, `.home`, `.internal`, `.intranet`, `.corp`, `.private` or `.home.arpa`), or resolves to a loopback, private, link-local, carrier-grade NAT, multicast or reserved IPv4 or IPv6 address THEN the system SHALL not send it and mark the ad "skipped: local address".
 5. **NOISE-09** WHILE clicking is off THEN the system SHALL send no click; ads are still collected.
-6. **NOISE-18** WHEN a click fails (no connection, a timeout after 20 s, or HTTP 400 or above) THEN the system SHALL try it again at a later turn, and after 3 failed attempts mark it "failed".
+6. **NOISE-18** WHEN a click fails (its view cannot be opened, or NOISE-29 finds it did not reach the advertiser) THEN the system SHALL try it again at a later turn, and after 3 failed attempts mark it "failed".
+7. **NOISE-29** WHEN a click's view closes (NOISE-05, NOISE-28) THEN the system SHALL mark the ad clicked with the time and its landing site, the host of the view's address at that moment (Q36), when that host's site is neither the ad link's site nor the ad page's site; otherwise the attempt failed ("did not reach the advertiser") and NOISE-18 applies. The Ad Vault shows a clicked ad as "clicked <time> - <landing site>".
 
 **Independent Test**: With a local ad server and the local-address guard pointed at a test resolver, record an ad: within one interval the server sees a GET carrying the browser's cookie for its site, and a cookie it sets is then in the browser; switch clicking off: no request.
 
@@ -164,8 +168,9 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 4. **NOISE-25** WHILE a revisit view is open, WHEN a frame inside its page holds a link whose address is `http` or `https` and whose site is not the page's site, and the lists would block that frame's address or the link's address in a tab THEN the system SHALL record one ad in the vault as NOISE-01 does, with the link's text or image; links found in frames of the pages the user browses, and in frames the lists would not block, are never recorded. NOISE-02 applies.
 5. **NOISE-19** WHILE a revisit view is open THEN the system SHALL let its requests load that the lists would block, while hiding stays on and ads are collected, and SHALL keep blocking them in every tab the user browses.
 6. **NOISE-26** WHEN the lists block a frame (a `sub_frame` request) in a tab the user browses THEN the system SHALL put the site of that tab's page on the revisit list with 3 tries; a site already on it gets its 3 tries back (Q32, Q33, Q34). Blocked requests that are not frames, and anything in a revisit view, never add a site. Sites the user only visits are not on the list.
-7. **NOISE-27** WHEN a revisit closes after its full S seconds THEN the system SHALL give its site its 3 tries back if at least one ad was recorded during it, and otherwise take one try away; a site with no tries left leaves the revisit list (Q32) until NOISE-26 adds it again.
-8. **NOISE-20** WHEN a request in a revisit view (the page, a redirect, a frame or a resource) is not `http(s)`, names a local-only hostname, or resolves to a local address (the NOISE-08 rules) THEN the system SHALL fail it without contacting it. This holds for every connection the revisit view makes, WebSockets included, and is decided on the address actually connected to (Q28: a Rusty proxy), so a name that resolves to a public address first and a local one later is still refused.
+7. **NOISE-28** WHILE a revisit is open and clicking is on, WHEN the page has been open 10 seconds THEN the system SHALL click, one at a time and at most 3 per revisit, each ad recorded during this revisit and selected for clicking: it shows the page in a window off every screen, presses and releases the left mouse button at the centre of the frame the ad was found in (or of the link itself, for an ad in the page), hides the page again, loads whatever the click opens in the same view (a new window included), and after 10 seconds applies NOISE-29 and loads the revisit page again for the next ad (Q35). An ad not clicked in its revisit waits for NOISE-05. The revisit's S seconds count from the last load.
+8. **NOISE-27** WHEN a revisit closes after its full S seconds THEN the system SHALL give its site its 3 tries back if at least one ad was recorded during it, and otherwise take one try away; a site with no tries left leaves the revisit list (Q32) until NOISE-26 adds it again.
+9. **NOISE-20** WHEN a request in a revisit view (the page, a redirect, a frame or a resource) is not `http(s)`, names a local-only hostname, or resolves to a local address (the NOISE-08 rules) THEN the system SHALL fail it without contacting it. This holds for every connection the revisit view makes, WebSockets included, and is decided on the address actually connected to (Q28: a Rusty proxy), so a name that resolves to a public address first and a local one later is still refused.
 
 **Independent Test**: With a visited site due "now" and a test resolver, see its page requested again from a web view no tab shows, an ad request the lists block loaded there and its ad recorded, the same request still blocked in a tab, a request to a local address failed, and the view closed after the set seconds.
 
@@ -246,6 +251,8 @@ AdNauseam is GPLv3 and Rusty is MIT/Apache, so its behavior is rebuilt in Rusty'
 | NOISE-25 | P2: Visited sites are revisited with their ads | Pending |
 | NOISE-26 | P2: Visited sites are revisited with their ads | Pending |
 | NOISE-27 | P2: Visited sites are revisited with their ads | Pending |
+| NOISE-28 | P2: Visited sites are revisited with their ads | Pending |
+| NOISE-29 | P1: Collected ads are clicked | Pending |
 | NOISE-17 | P2: Settings | Pending |
 
 ## Success Criteria

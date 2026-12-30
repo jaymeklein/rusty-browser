@@ -1,6 +1,6 @@
 # Ad Noise Tasks
 
-**Approved**: 2026-12-29 - user: "Approve spec and tasks" (S12 for Q32-Q34; earlier: 2026-12-29 - user: "yes, reopen it and keep going. I wanna see it working" (S11; S7-S10 approved 2026-12-29 and S1-S6 2026-12-28 - user: "Approve the tasks"))
+**Approved**: 2026-12-30 - user: "approve as written, as long as the clicks are working" (S13, S14 for Q35-Q37; earlier 2026-12-29 - user: "Approve spec and tasks" for S12; earlier: 2026-12-29 - user: "yes, reopen it and keep going. I wanna see it working" (S11; S7-S10 approved 2026-12-29 and S1-S6 2026-12-28 - user: "Approve the tasks"))
 **Slice gate**: `bash scripts/test-ids.sh --workspace`
 **Run core**: `bash scripts/test-ids.sh -p crx -p browser-core`
 **Run app**: `bash scripts/test-ids.sh -p rusty-browser`
@@ -35,6 +35,10 @@ Testing follows STATE.md `## Testing`. Rules are tested in browser-core with fak
 
 - [x] **S12** Revisit only sites where a tab blocked an ad frame, three tries without an ad and a site leaves - NOISE-13, NOISE-26, NOISE-27
   Where: `engine/blocked.rs` counts blocked frames; `browser.rs` fills `Vault.ad_sites` from tabs' blocked frames and reports each finished revisit; `noise.rs` `due_revisits` and `revisit_done`. Tests: browser-core unit tests named NOISE-26 and NOISE-27, NOISE-13 updated, and the NOISE-22 engine scenario asserting the frame count.
+- [x] **S13** On-time clicks open the ad in a hidden page with the ad's page as referrer, and record where they landed - NOISE-05, NOISE-18, NOISE-29
+  Where: `engine/mod.rs` `devtools`, a click view in the revisit environment; `browser.rs` click in flight, landing and outcome; `noise.rs` `Ad.landing`; vault page. Tests: browser-core NOISE-05/18/29 unit tests; the NOISE-05 engine scenario rewritten (the landing server sees the referrer, the cookie and `Sec-Fetch-User: ?1`, and the view closes); `clicker.rs` removed.
+- [ ] **S14** Revisits click their ads with a real mouse click - NOISE-28
+  Where: the off-screen revisit window back; `engine` shows, clicks and hides; new windows from a revisit load in it; `browser.rs` runs up to 3 clicks per revisit and reloads. Tests: browser-core NOISE-28; an engine scenario where a click in a cross-site frame (`target=_blank` too) reaches the landing server with the frame as referrer.
 ## Checks
 
 **C1** - The shell process stays at or below 30 MB private bytes with one blank tab and a vault of 1,000 ads (Goals)
