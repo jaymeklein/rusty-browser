@@ -236,6 +236,49 @@ pub struct Vault {
 /// The revisits without an ad after which a site leaves the revisit list (NOISE-27, Q32).
 pub const REVISIT_TRIES: u8 = 3;
 
+/// Hosts that serve ad loaders: their tags, header bidding and ad widgets. A blocked script
+/// from one counts as an ad frame, since a blocked loader never gets to make the frame
+/// (NOISE-26, Q38). Analytics and trackers are not here.
+const AD_LOADERS: &[&str] = &[
+    "googletagservices.com",
+    "securepubads.g.doubleclick.net",
+    "googleads.g.doubleclick.net",
+    "pagead2.googlesyndication.com",
+    "tpc.googlesyndication.com",
+    "adservice.google.com",
+    "amazon-adsystem.com",
+    "prebid.org",
+    "adnxs.com",
+    "rubiconproject.com",
+    "pubmatic.com",
+    "openx.net",
+    "casalemedia.com",
+    "indexww.com",
+    "criteo.com",
+    "criteo.net",
+    "taboola.com",
+    "outbrain.com",
+    "media.net",
+    "adsrvr.org",
+    "triplelift.com",
+    "sharethrough.com",
+    "33across.com",
+    "teads.tv",
+    "yieldmo.com",
+    "smartadserver.com",
+    "adform.net",
+    "moatads.com",
+];
+
+/// Whether `url` is on a host that serves ad loaders (NOISE-26, Q38).
+pub fn is_ad_loader(url: &str) -> bool {
+    host_of(url).is_some_and(|host| {
+        AD_LOADERS
+            .iter()
+            .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+    })
+}
+
 /// The host of a web address, lower case.
 pub fn host_of(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
@@ -971,6 +1014,28 @@ pub fn revisit_channel_json(port: u16, token: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn noise_26_an_ad_loader_counts_and_analytics_or_a_lookalike_does_not() {
+        for url in [
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+            "https://www.googletagservices.com/tag/js/gpt.js",
+            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
+            "https://c.amazon-adsystem.com/aax2/apstag.js",
+            "https://cdn.taboola.com/libtrc/site/loader.js",
+        ] {
+            assert!(is_ad_loader(url), "{url}");
+        }
+        for url in [
+            "https://www.google-analytics.com/analytics.js",
+            "https://www.googletagmanager.com/gtag/js",
+            "https://stats.g.doubleclick.net/j/collect",
+            "https://notcriteo.com/x.js",
+            "https://www.accuweather.com/app.js",
+        ] {
+            assert!(!is_ad_loader(url), "{url}");
+        }
+    }
     use super::*;
 
     /// Record with the default settings: every ad selected.

@@ -42,7 +42,7 @@ use std::rc::Rc;
 use browser_core::adblock::{self, AdBlocker, Source};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SERVICE_WORKER,
     COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_SHARED_WORKER, ICoreWebView2_22,
@@ -643,7 +643,11 @@ impl WebEngine {
                         b.check(&url, from, adblock::request_type(context.0, top))
                     });
                     if verdict != adblock::Verdict::Allow {
-                        let frame = context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && !top;
+                        // A blocked ad frame, or a blocked ad loader that would have made one
+                        // (NOISE-26, Q38).
+                        let frame = (context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && !top)
+                            || (context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT
+                                && browser_core::noise::is_ad_loader(&url));
                         blocked::note(&sink, view, &url, frame);
                     }
                     match verdict {
