@@ -1,14 +1,16 @@
 # ad-noise proofs
 
-**HEAD**: ba27321
+**HEAD**: d758b8a
 **Tree**: clean
 **Shell**: C:/Program Files/Git\bin\bash.exe -o pipefail
-**Result**: 24 pass, 0 fail
+**Result**: 33 pass, 0 fail
 
 | Check | Proof | Result |
 | --- | --- | --- |
 | C1 | `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1 -SeedVault` | pass |
 | C2 | `walk` | pass (Walked) |
+| C3 | `walk` | pass (Walked) |
+| C4 | `walk` | pass (Walked) |
 | NOISE-01 | `run core` | pass |
 | NOISE-02 | `run core` | pass |
 | NOISE-03 | `run core` | pass |
@@ -23,9 +25,16 @@
 | NOISE-13 | `run core` | pass |
 | NOISE-14 | `run core` | pass |
 | NOISE-15 | `run core` | pass |
+| NOISE-25 | `run core` | pass |
+| NOISE-19 | `run app` | pass |
+| NOISE-20 | `run app` | pass |
 | NOISE-10 | `run core` | pass |
 | NOISE-11 | `run core` | pass |
 | NOISE-12 | `run core` | pass |
+| NOISE-21 | `run core` | pass |
+| NOISE-22 | `run core` | pass |
+| NOISE-23 | `run core` | pass |
+| NOISE-24 | `run core` | pass |
 | NOISE-17 | `run core` | pass |
 | Build | `bash scripts/cargo.sh build --workspace --all-targets` | pass |
 | Build | `bash scripts/cargo.sh clippy --workspace --all-targets -- -D warnings` | pass |
@@ -39,7 +48,7 @@
 ```
 test unpack::tests::EXT-09 entries_escaping_the_folder_are_refused_and_nothing_is_left ... ok
 
-test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
 
    Doc-tests browser_core
 
@@ -59,13 +68,13 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ```
 
 test result: ok. 0 failed
-     Running tests\helper.rs (target\debug\build\rusty-browser/c67aac2be32fb0e7\out\helper-c67aac2be32fb0e7.exe)
+     Running tests\helper.rs (target\debug\build\rusty-browser/b1e5d2eef7c7f99b\out\helper-b1e5d2eef7c7f99b.exe)
 
 running 2 tests
-test FLT-04 c1_a_refresh_in_the_helper_saves_the_engine_and_reports_the_list ... ok
 test FLT-17 c1_the_helper_writes_a_new_companion_generation_after_a_refresh ... ok
+test FLT-04 c1_a_refresh_in_the_helper_saves_the_engine_and_reports_the_list ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
 
    Doc-tests rusty_browser
 
@@ -77,9 +86,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1 -SeedVault` - exit 0
 
 ```
-rusty-browser.exe private bytes: 25.8 MB (budget 30 MB)
+rusty-browser.exe private bytes: 25.6 MB (budget 30 MB)
 seeded vault: 1,000 ads, read
-   Compiling browser-core v0.1.0 (D:\Projects\rusty-browser\crates\browser-core)
-   Compiling rusty-browser v0.1.0 (D:\Projects\rusty-browser\crates\rusty-browser)
-    Finished `release` profile [optimized] target(s) in 32.55s
+    Finished `release` profile [optimized] target(s) in 0.43s
 ```
