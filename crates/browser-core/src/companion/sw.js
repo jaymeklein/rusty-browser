@@ -3,6 +3,13 @@
 let data;
 const load = () => (data ??= fetch(chrome.runtime.getURL('data.json')).then((r) => r.json()));
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+// In the revisit environment, ads stay visible so a revisit can click them; their selectors
+// still go back to the page, which collects the links behind them (NOISE-28).
+let shows;
+const show = () =>
+  (shows ??= fetch(chrome.runtime.getURL('noise.json'), { cache: 'no-store' })
+    .then((r) => r.json())
+    .then((n) => n.show === true, () => false));
 // The most specific key: the longest host suffix, then an entity (`name.*`).
 const lookup = (keys, host) => {
   const labels = host.split('.');
@@ -52,7 +59,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     }
     return;
   }
-  load().then((d) => {
+  Promise.all([load(), show()]).then(([d, shown]) => {
     const k = lookup(d.keys, hostOf(sender));
     const except = new Set(k.x || []);
     const out = [];
@@ -66,6 +73,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       for (const i of m.i || []) if (own(d.ids, i)) add(d.ids[i]);
     }
     if (!out.length) return reply([]);
+    if (shown) return reply(out);
     chrome.scripting
       .insertCSS({
         target: { tabId: sender.tab.id, frameIds: [sender.frameId] },

@@ -39,7 +39,7 @@ mod windows_only {
     pub fn run() {
         // SAFETY: COM/OLE for this test thread, balanced below.
         unsafe { OleInitialize(None).expect("OleInitialize") };
-        let scenarios: [Scenario; 34] = [
+        let scenarios: [Scenario; 35] = [
             (
                 "NOISE-10 NOISE-11 NOISE-12 NOISE-21 the Ad Vault page shows the totals, the queues waiting to be clicked and to revisit, the three maps and the ads, and sends Clear",
                 noise_10,
@@ -67,6 +67,10 @@ mod windows_only {
             (
                 "NOISE-17 the settings page shows the ad noise settings and sends each change at once",
                 noise_17,
+            ),
+            (
+                "NOISE-28 a revisit clicks the ad in its frame with a real mouse click, and what it opens in a new window loads in the revisit, from that frame",
+                noise_28,
             ),
             (
                 "NOISE-05 a click is a real navigation from the ad's page: it carries the page as referrer and the user's cookies, follows the redirect to the advertiser, and the cookies it was given are the user's afterwards",
@@ -2296,10 +2300,21 @@ mod windows_only {
                     _ => String::new(),
                 };
                 let status = if path == "/c" { "302 Found" } else { "200 OK" };
+                // A news page with an ad in a cross-site frame; the ad opens in a new window.
+                let body = match path.as_str() {
+                    "/story" => format!(
+                        "<!doctype html><body style='margin:0'><p>News</p><iframe src='http://adframe.localhost:{port}/frame' width='300' height='250' style='border:0'></iframe></body>"
+                    ),
+                    "/frame" => format!(
+                        "<!doctype html><body style='margin:0'><a href='http://ads.localhost:{port}/c' target='_blank' style='display:block;width:300px;height:250px'>Ad</a></body>"
+                    ),
+                    _ => "ok".to_owned(),
+                };
                 let mut out = &stream;
                 let _ = write!(
                     out,
-                    "HTTP/1.1 {status}\r\n{extra}Content-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    "HTTP/1.1 {status}\r\n{extra}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
                 );
             }
         });
@@ -2364,6 +2379,77 @@ mod windows_only {
         expect(
             got.join(" | "),
             "ads.localhost/c [uid=1] <page> ?1 | shop.localhost/landing [] <page> ?1 | ads.localhost/check [uid=1; adid=7] - ?1",
+        )
+    }
+
+    fn noise_28() -> Outcome {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let (mut engine, rx, channel, _profile) = noise_rig(dir.path())?;
+        let (port, log) = click_server()?;
+        let lines = || log.lock().map(|l| l.clone()).unwrap_or_default();
+        set_revisits(
+            &mut engine,
+            dir.path(),
+            &channel,
+            &[port],
+            &[
+                "news.localhost",
+                "adframe.localhost",
+                "ads.localhost",
+                "shop.localhost",
+            ],
+        );
+        let view = ViewId(2);
+        let frame = format!("http://adframe.localhost:{port}/frame");
+        engine.create(
+            view,
+            ViewKind::Revisit,
+            &format!("http://news.localhost:{port}/story"),
+        );
+        pump_until("the ad frame", || {
+            lines()
+                .iter()
+                .any(|l| l.starts_with("adframe.localhost/frame"))
+        })?;
+        let settle = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < settle {
+            pump_once();
+        }
+        engine.revisit_click(
+            view,
+            Some(&frame),
+            &format!("http://ads.localhost:{port}/c"),
+        );
+        // The ad opens a new window; the controller loads it in the same view, from the frame.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut opened = None;
+        while opened.is_none() && Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let Msg::Core(AppEvent::Engine(v, EngineEvent::NewWindowRequested(url))) = msg {
+                    if v == view {
+                        opened = Some(url);
+                    }
+                }
+            }
+            pump_once();
+        }
+        let opened = opened.ok_or("the click opened nothing")?;
+        expect(opened.clone(), &format!("http://ads.localhost:{port}/c"))?;
+        engine.navigate_from(view, &opened, &frame);
+        pump_until("the advertiser", || {
+            lines()
+                .iter()
+                .any(|l| l.starts_with("shop.localhost/landing"))
+        })?;
+        engine.destroy(view);
+        let got: Vec<String> = lines()
+            .into_iter()
+            .filter(|l| l.starts_with("ads.localhost") || l.starts_with("shop.localhost"))
+            .map(|l| l.replace(&format!("http://adframe.localhost:{port}/"), "<frame>"))
+            .collect();
+        expect(
+            got.join(" | "),
+            "ads.localhost/c [] <frame> ?1 | shop.localhost/landing [] <frame> ?1",
         )
     }
 

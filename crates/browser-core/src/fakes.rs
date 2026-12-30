@@ -200,6 +200,10 @@ pub struct FakeEngine {
     pub views: BTreeMap<ViewId, FakeView>,
     /// Click views created, as (view, link, referrer) (NOISE-05).
     pub clicks: Vec<(ViewId, String, String)>,
+    /// Clicks in a revisit page, as (view, frame, link) (NOISE-28).
+    pub revisit_clicks: Vec<(ViewId, Option<String>, String)>,
+    /// The referrer of each `navigate_from`, in order.
+    pub referrers: Vec<String>,
 }
 
 impl FakeEngine {
@@ -253,6 +257,15 @@ impl Engine for FakeEngine {
         self.create(view, ViewKind::Revisit, url);
         self.clicks
             .push((view, url.to_owned(), referrer.to_owned()));
+    }
+    fn revisit_click(&mut self, view: ViewId, frame: Option<&str>, link: &str) {
+        self.get(view).visible = true;
+        self.revisit_clicks
+            .push((view, frame.map(str::to_owned), link.to_owned()));
+    }
+    fn navigate_from(&mut self, view: ViewId, url: &str, referrer: &str) {
+        self.get(view).loads.push(url.to_owned());
+        self.referrers.push(referrer.to_owned());
     }
     fn destroy(&mut self, view: ViewId) {
         assert!(

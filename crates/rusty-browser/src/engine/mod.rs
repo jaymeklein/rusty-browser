@@ -214,6 +214,58 @@ impl WebEngine {
         Ok(webview2_com::wait_with_pump(rx)??)
     }
 
+    /// Show a revisit page and click the ad in it (NOISE-28): the frame whose address has
+    /// `frame`'s origin, else the link to `link`, scrolled into view; a left press and release
+    /// at its centre, sent as input, so the page and its frame handle it as a person's click.
+    fn click_in(&self, view: ViewId, frame: Option<&str>, link: &str) -> anyhow::Result<()> {
+        let webview = self
+            .views
+            .get(&view)
+            .ok_or_else(|| anyhow::anyhow!("no view {view:?}"))?;
+        webview.set_visible(true)?;
+        // The page lays itself out once shown, before it can be hit.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while std::time::Instant::now() < until {
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            // SAFETY: the standard message pump on this thread with a valid out-pointer.
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    DispatchMessageW, PM_REMOVE, PeekMessageW, TranslateMessage,
+                };
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let find = format!(
+            "(() => {{ const frame = {frame}; const link = {link}; let el = null;              if (frame) {{ let o = ''; try {{ o = new URL(frame).origin; }} catch (e) {{}}              el = [...document.querySelectorAll('iframe')].find((f) => {{              try {{ return new URL(f.src, location.href).origin === o; }} catch (e) {{ return false; }} }}) || null; }}              if (!el) el = [...document.querySelectorAll('a[href]')].find((a) => a.href === link) || null;              if (!el) return ''; el.scrollIntoView({{ block: 'center', inline: 'center' }});              const r = el.getBoundingClientRect();              return r.width && r.height ? JSON.stringify([r.left + r.width / 2, r.top + r.height / 2]) : ''; }})()",
+            frame = serde_json::to_string(&frame)?,
+            link = serde_json::to_string(link)?,
+        );
+        let found = self.devtools(
+            view,
+            "Runtime.evaluate",
+            &serde_json::json!({ "expression": find, "returnByValue": true }).to_string(),
+        )?;
+        let found: serde_json::Value = serde_json::from_str(&found)?;
+        let at = found["result"]["value"].as_str().unwrap_or_default();
+        let [x, y]: [f64; 2] =
+            serde_json::from_str(at).map_err(|_| anyhow::anyhow!("the ad is not on the page"))?;
+        for (kind, button) in [
+            ("mouseMoved", "none"),
+            ("mousePressed", "left"),
+            ("mouseReleased", "left"),
+        ] {
+            let event = serde_json::json!({
+                "type": kind, "x": x, "y": y, "button": button, "clickCount": 1
+            });
+            self.devtools(view, "Input.dispatchMouseEvent", &event.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Whether the revisit environment is running (tests: it stops when the revisit closes).
     pub fn revisit_running(&self) -> bool {
         self.revisit_env.is_some()
@@ -236,7 +288,7 @@ impl WebEngine {
             self.revisit_env = revisit::unpark(&setup.profile);
         }
         if self.revisit_env.is_none() {
-            self.revisit_env = Some(revisit::start(&setup)?);
+            self.revisit_env = Some(revisit::start(&setup, self.parent)?);
         }
         let environment = self
             .revisit_env
@@ -490,13 +542,18 @@ impl WebEngine {
         environment: &ICoreWebView2Environment,
         revisit_view: bool,
     ) -> wry::Result<WebView> {
+        // A revisit view lives in the revisit environment's off-screen window (NOISE-28).
+        let (parent, bounds) = match self.revisit_env.as_ref().filter(|_| revisit_view) {
+            Some(env) => (env.window, revisit::BOUNDS),
+            None => (self.parent, self.bounds),
+        };
         let titles = self.sink.clone();
         let popups = self.sink.clone();
         let commands = self.sink.clone();
         let webview = WebViewBuilder::new()
             .with_url(url)
             .with_visible(visible)
-            .with_bounds(wry_rect(self.bounds))
+            .with_bounds(wry_rect(bounds))
             .with_document_title_changed_handler(move |title| {
                 titles.core(AppEvent::Engine(view, EngineEvent::TitleChanged(title)));
             })
@@ -517,7 +574,7 @@ impl WebEngine {
                 commands.core(AppEvent::Ipc { view, source, body });
             })
             .with_environment(environment.clone())
-            .build_as_child(&Parent(self.parent))?;
+            .build_as_child(&Parent(parent))?;
         if let Err(e) = self.watch(view, &webview) {
             tracing::error!("registering web view handlers failed: {e}");
         }
@@ -839,6 +896,17 @@ impl Engine for WebEngine {
 
     fn create_click(&mut self, view: ViewId, url: &str, referrer: &str) {
         self.open_revisit_or_drop(view, url, Some(referrer));
+    }
+    fn navigate_from(&mut self, view: ViewId, url: &str, referrer: &str) {
+        let params = serde_json::json!({ "url": url, "referrer": referrer });
+        if let Err(e) = self.devtools(view, "Page.navigate", &params.to_string()) {
+            tracing::warn!("a click's new window did not load: {e}");
+        }
+    }
+    fn revisit_click(&mut self, view: ViewId, frame: Option<&str>, link: &str) {
+        if let Err(e) = self.click_in(view, frame, link) {
+            tracing::warn!("a revisit's click did not happen: {e}");
+        }
     }
     fn destroy(&mut self, view: ViewId) {
         if self.revisit_view == Some(view) {

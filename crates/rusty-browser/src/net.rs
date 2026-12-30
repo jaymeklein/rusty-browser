@@ -319,8 +319,8 @@ mod tests {
         assert!(proxy.contains("TcpStream::connect((\"127.0.0.1\", self.port))"));
         assert_eq!(
             read("engine/mod.rs").matches("\"Page.navigate\"").count(),
-            1,
-            "a click is a navigation in the revisit environment, in one place"
+            2,
+            "a click is a navigation in the revisit environment: its link, and what it opens"
         );
         let app = read("app.rs");
         assert_eq!(

@@ -16,9 +16,14 @@ use webview2_com::{
     GetCookiesCompletedHandler, PermissionRequestedEventHandler,
     ProfileAddBrowserExtensionCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
-use windows_core::{HSTRING, Interface, PWSTR, w};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, RegisterClassExW, SW_SHOWNOACTIVATE,
+    SetTimer, ShowWindow, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP,
+};
+use windows_core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 
 use crate::proxy::{Policy, Proxy};
 
@@ -36,10 +41,73 @@ pub struct RevisitSetup {
     pub channel: Option<String>,
 }
 
-/// A running revisit environment and its proxy.
+/// The size of a revisit page, as a common desktop window (physical pixels).
+pub(super) const BOUNDS: RECT = RECT {
+    left: 0,
+    top: 0,
+    right: 1280,
+    bottom: 900,
+};
+
+/// A running revisit environment, its proxy, and the window far off every screen its pages
+/// live in. A page stays hidden there, and is shown only for the second a revisit clicks an ad
+/// in it, because input reaches only a shown page (NOISE-28).
 pub(super) struct RevisitEnv {
     pub environment: ICoreWebView2Environment,
+    pub window: HWND,
     _proxy: Proxy,
+}
+
+impl Drop for RevisitEnv {
+    fn drop(&mut self) {
+        // SAFETY: destroying our own window; its web views were dropped first.
+        unsafe {
+            let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+unsafe extern "system" fn revisit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: default handling for every message.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// A window far off every screen, never activated and with no taskbar button.
+fn offscreen_window(owner: HWND) -> anyhow::Result<HWND> {
+    const CLASS: PCWSTR = w!("RustyBrowserRevisit");
+    // SAFETY: plain Win32 calls on the UI thread; the window is destroyed with the environment.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(revisit_proc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&class);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            CLASS,
+            w!("Revisit"),
+            WS_POPUP | WS_CLIPCHILDREN,
+            -32000,
+            -32000,
+            BOUNDS.right,
+            BOUNDS.bottom,
+            Some(owner),
+            None,
+            Some(instance),
+            None,
+        )?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        Ok(hwnd)
+    }
 }
 
 /// How long a closed revisit's engine is kept for the next revisit. WebView2 refuses a new
@@ -139,16 +207,19 @@ unsafe extern "system" fn scroll_step(_: HWND, _: u32, _: usize, _: u32) {
 /// Start the proxy and the environment that routes every connection through it, loopback
 /// included (External behavior: `--proxy-bypass-list=<-loopback>`). The page is never shown,
 /// so it gets no GPU process: about 70 MB less while a revisit is open (check C3).
-pub(super) fn start(setup: &RevisitSetup) -> anyhow::Result<RevisitEnv> {
+pub(super) fn start(setup: &RevisitSetup, owner: HWND) -> anyhow::Result<RevisitEnv> {
     let proxy = Proxy::start(Arc::clone(&setup.policy))?;
+    // No occlusion tracking: the window is off every screen, and a page shown in it must still
+    // take input (NOISE-28).
     let arguments = format!(
-        "{} --mute-audio --disable-gpu --proxy-server=http://127.0.0.1:{} --proxy-bypass-list=<-loopback>",
+        "{} --mute-audio --disable-gpu --disable-features=CalculateNativeWinOcclusion --proxy-server=http://127.0.0.1:{} --proxy-bypass-list=<-loopback>",
         super::BROWSER_ARGUMENTS,
         proxy.port()
     );
     let environment = super::environment(&setup.profile, &arguments)?;
     Ok(RevisitEnv {
         environment,
+        window: offscreen_window(owner)?,
         _proxy: proxy,
     })
 }

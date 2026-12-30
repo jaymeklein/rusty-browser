@@ -101,6 +101,14 @@ pub trait Engine {
     /// `url` with `referrer` as a real navigation does (NOISE-05). Its `UrlChanged` and
     /// `NewWindowRequested` events arrive as a revisit view's do.
     fn create_click(&mut self, view: ViewId, url: &str, referrer: &str);
+    /// Show the revisit `view` and press and release the left mouse button at the centre of
+    /// the frame whose address has `frame`'s origin, or, with none, of the link to `link`
+    /// (NOISE-28). The controller hides the view again.
+    fn revisit_click(&mut self, view: ViewId, frame: Option<&str>, link: &str);
+    /// Load `url` in a click's or revisit's `view` as a navigation from `referrer`: what an ad
+    /// opens in a new window loads there instead, from the page or frame that opened it
+    /// (NOISE-05, NOISE-28).
+    fn navigate_from(&mut self, view: ViewId, url: &str, referrer: &str);
     fn back(&mut self, view: ViewId);
     fn forward(&mut self, view: ViewId);
     fn reload(&mut self, view: ViewId);

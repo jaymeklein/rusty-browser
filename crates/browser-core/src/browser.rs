@@ -233,6 +233,11 @@ pub struct Browser {
     revisit: Option<(ViewId, String, i64)>,
     /// Whether an ad was filed for the open revisit's site (NOISE-27).
     revisit_found: bool,
+    /// Ads filed for the open revisit's site, in order, and how many it has clicked (NOISE-28).
+    revisit_ads: Vec<u64>,
+    revisit_clicks: u8,
+    /// The click in the open revisit's page (NOISE-28).
+    revisit_click: Option<RevisitClick>,
     /// The page whose host is being checked before its revisit (design R8).
     checking: Option<String>,
     /// No revisit starts before this Unix time in ms (NOISE-13).
@@ -329,8 +334,26 @@ fn disclosure(link: &str) -> bool {
         .any(|h| host == *h || host.ends_with(&format!(".{h}")))
 }
 
-/// How long a click's view stays open before its landing is read (NOISE-05).
+/// How long a click's view stays open before its landing is read (NOISE-05), and how long a
+/// revisit's page is open before it clicks (NOISE-28).
 const CLICK_MS: i64 = 10_000;
+/// The most clicks in one revisit, and how long its page is shown for each (NOISE-28).
+const REVISIT_CLICKS: u8 = 3;
+const REVISIT_SHOWN_MS: i64 = 1_000;
+
+/// A click in the open revisit's page: the ad, its link, the page's address now, when the page
+/// is hidden again and when the click ends (NOISE-28).
+#[derive(Debug, Clone)]
+struct RevisitClick {
+    id: u64,
+    link: String,
+    /// The frame the ad is in, or the page for an ad in it.
+    from: String,
+    at: String,
+    hide_at: i64,
+    ends: i64,
+    hidden: bool,
+}
 
 /// A click whose view is open: the ad, its view, its link and page, the view's address now,
 /// and when it closes (NOISE-05, NOISE-29).
@@ -665,15 +688,15 @@ impl Browser {
             }
             JobResult::AdsFound { page, ads } => {
                 let ads = self.ad_frames(&page, ads);
+                let on_revisit = self.revisit.as_ref().is_some_and(|(_, url, _)| {
+                    crate::noise::host_of(url).is_some()
+                        && crate::noise::host_of(url) == crate::noise::host_of(&page)
+                });
                 // An ad on the revisit's site keeps it on the revisit list (NOISE-27).
-                if !ads.is_empty()
-                    && self.revisit.as_ref().is_some_and(|(_, url, _)| {
-                        crate::noise::host_of(url).is_some()
-                            && crate::noise::host_of(url) == crate::noise::host_of(&page)
-                    })
-                {
+                if !ads.is_empty() && on_revisit {
                     self.revisit_found = true;
                 }
+                let last = self.vault.ads().last().map_or(0, |a| a.id);
                 if self.vault.record(
                     &page,
                     ads,
@@ -683,6 +706,12 @@ impl Browser {
                 ) > 0
                 {
                     self.dirty.insert(StoreId::Vault);
+                    if on_revisit {
+                        // The revisit clicks these in its page (NOISE-28).
+                        let new = self.vault.ads().iter().filter(|a| a.id > last);
+                        self.revisit_ads.extend(new.map(|a| a.id));
+                        self.revisit_next(out);
+                    }
                     self.click_next(out);
                 }
                 return;
@@ -699,6 +728,9 @@ impl Browser {
                     out.engine.create(view, ViewKind::Revisit, &url);
                     self.revisit = Some((view, url, now));
                     self.revisit_found = false;
+                    self.revisit_ads.clear();
+                    self.revisit_clicks = 0;
+                    self.revisit_click = None;
                     self.revisit_at = now + i64::from(secs) * 1000;
                     out.shell.wake_in(secs * 1000);
                 } else if !ok {
@@ -1031,14 +1063,33 @@ impl Browser {
             return false;
         };
         out.engine.destroy(run.view);
-        let landing = crate::noise::host_of(&run.at).filter(|host| {
+        self.click_outcome(run.id, &run.link, &run.page, &run.at, now, out);
+        self.click_at = now + i64::from(self.settings.noise.interval_secs) * 1000;
+        // The revisit environment is free again.
+        self.revisit_next(out);
+        false
+    }
+
+    /// Where a click's view was at its end decides its outcome (NOISE-29): clicked, with the
+    /// landing site, when that is neither the ad link's site nor the page's; else a failed
+    /// attempt (NOISE-18), or skipped when it went to a local address (NOISE-08).
+    fn click_outcome(
+        &mut self,
+        id: u64,
+        link: &str,
+        page: &str,
+        at: &str,
+        now: i64,
+        out: &mut Ports<'_>,
+    ) {
+        let landing = crate::noise::host_of(at).filter(|host| {
             let landed = crate::noise::site(&format!("https://{host}/"));
             !landed.is_empty()
-                && landed != crate::noise::site(&run.link)
-                && landed != crate::noise::site(&run.page)
+                && landed != crate::noise::site(link)
+                && landed != crate::noise::site(page)
         });
         // The proxy refuses a local hop, so a click that went local stops there (NOISE-08).
-        let result = if crate::noise::click_url_ok(&run.at) {
+        let result = if crate::noise::click_url_ok(at) {
             landing.ok_or_else(|| {
                 crate::noise::ClickError::Failed("did not reach the advertiser".into())
             })
@@ -1049,19 +1100,91 @@ impl Browser {
             self.stats.clicked(out.clock.local_day(now));
             self.dirty.insert(StoreId::Stats);
         }
-        self.vault.clicked(run.id, result, now);
+        self.vault.clicked(id, result, now);
         self.dirty.insert(StoreId::Vault);
-        self.click_at = now + i64::from(self.settings.noise.interval_secs) * 1000;
-        // The revisit environment is free again.
-        self.revisit_next(out);
-        false
     }
 
-    /// Close the click's view now, counting nothing (NOISE-09).
+    /// Close the click's view now, counting nothing; a click in a revisit's page ends and the
+    /// page loads again (NOISE-09).
     fn stop_click(&mut self, out: &mut Ports<'_>) {
         if let Some(run) = self.click.take() {
             out.engine.destroy(run.view);
         }
+        if self.revisit_click.take().is_some()
+            && let Some((view, page, started)) = self.revisit.as_mut()
+        {
+            out.engine.set_visible(*view, false);
+            out.engine.navigate(*view, page);
+            *started = out.clock.unix_ms();
+        }
+    }
+
+    /// Clicks in the open revisit's page (NOISE-28): 10 s after each load, the next ad filed
+    /// for it, at most 3 per revisit; each shown about a second, open 10 s, then the page
+    /// loads again. Returns whether the revisit is held open for a click.
+    fn revisit_clicking(&mut self, out: &mut Ports<'_>) -> bool {
+        let Some((view, page, started)) = self.revisit.clone() else {
+            return false;
+        };
+        let now = out.clock.unix_ms();
+        if let Some(run) = self.revisit_click.as_mut() {
+            if !run.hidden && now >= run.hide_at {
+                out.engine.set_visible(view, false);
+                run.hidden = true;
+            }
+            if now < run.ends {
+                let next = if run.hidden { run.ends } else { run.hide_at };
+                out.shell.wake_in((next - now).clamp(1, CLICK_MS) as u32);
+                return true;
+            }
+            let Some(run) = self.revisit_click.take() else {
+                return false;
+            };
+            self.click_outcome(run.id, &run.link, &page, &run.at, now, out);
+            out.engine.navigate(view, &page);
+            if let Some((_, _, started)) = self.revisit.as_mut() {
+                *started = now;
+            }
+            out.shell.wake_in(CLICK_MS as u32);
+            return true;
+        }
+        let noise = &self.settings.noise;
+        if !noise.click || !noise.revisit || self.revisit_clicks >= REVISIT_CLICKS {
+            return false;
+        }
+        let waiting = |id: &u64| {
+            self.vault.ads().iter().find(|a| a.id == *id).filter(|a| {
+                a.state == crate::noise::State::Waiting && crate::noise::click_url_ok(&a.link)
+            })
+        };
+        let Some(ad) = self.revisit_ads.iter().find_map(waiting).cloned() else {
+            return false;
+        };
+        let ready = started + CLICK_MS;
+        let end = started + i64::from(noise.revisit_secs) * 1000;
+        if now < ready {
+            // Held only when the click still fits before the revisit ends.
+            if ready < end {
+                out.shell.wake_in((ready - now).clamp(1, CLICK_MS) as u32);
+                return true;
+            }
+            return false;
+        }
+        out.engine
+            .revisit_click(view, ad.frame.as_deref(), &ad.link);
+        self.revisit_clicks += 1;
+        self.revisit_ads.retain(|id| *id != ad.id);
+        self.revisit_click = Some(RevisitClick {
+            id: ad.id,
+            link: ad.link,
+            from: ad.frame.unwrap_or_else(|| page.clone()),
+            at: page,
+            hide_at: now + REVISIT_SHOWN_MS,
+            ends: now + CLICK_MS,
+            hidden: false,
+        });
+        out.shell.wake_in(REVISIT_SHOWN_MS as u32);
+        true
     }
 
     /// Close the open revisit when its time is up, else start the next due one: one at a time,
@@ -1071,6 +1194,9 @@ impl Browser {
     fn revisit_next(&mut self, out: &mut Ports<'_>) {
         let noise = self.settings.noise.clone();
         let now = out.clock.unix_ms();
+        if self.revisit_clicking(out) {
+            return;
+        }
         if let Some((view, page, started)) = self.revisit.clone() {
             let end = started + i64::from(noise.revisit_secs) * 1000;
             if noise.revisit && now < end {
@@ -1943,8 +2069,24 @@ impl Browser {
         if let Some(run) = self.click.as_mut().filter(|r| r.view == view) {
             match event {
                 EngineEvent::UrlChanged(url) => run.at = url,
-                EngineEvent::NewWindowRequested(url) => out.engine.navigate(view, &url),
+                EngineEvent::NewWindowRequested(url) => {
+                    out.engine.navigate_from(view, &url, &run.at)
+                }
                 _ => {}
+            }
+            return;
+        }
+        // The same for a click in a revisit's page (NOISE-28).
+        if self.revisit.as_ref().is_some_and(|(v, _, _)| *v == view) {
+            if let Some(run) = self.revisit_click.as_mut() {
+                match event {
+                    EngineEvent::UrlChanged(url) => run.at = url,
+                    // Opened by the ad's frame, or by the page for an ad in it.
+                    EngineEvent::NewWindowRequested(url) => {
+                        out.engine.navigate_from(view, &url, &run.from);
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -3457,6 +3599,11 @@ mod tests {
             rig.engine.views[&view].loads.last().map(String::as_str),
             Some("https://shop.example/offer")
         );
+        assert_eq!(
+            rig.engine.referrers.last().map(String::as_str),
+            Some("https://ads.example/1"),
+            "from the page that opened it"
+        );
         assert_eq!(b.tabs().len(), 1, "no tab opened for it");
         rig.clock.advance(Duration::from_millis(9_999));
         b.handle(AppEvent::Tick, &mut rig.ports());
@@ -3478,10 +3625,11 @@ mod tests {
         let mut settings = b.settings().clone();
         settings.noise.click = true;
         b.set_settings(settings);
+        // Filed from a tab on another site: an on-time click, not one in the revisit's page.
         ads_on(
             &mut b,
             &mut rig,
-            "https://a.example/",
+            "https://other.example/",
             &["https://ads.example/1"],
         );
         b.handle(AppEvent::Tick, &mut rig.ports());
@@ -3500,6 +3648,128 @@ mod tests {
             rig.jobs.public_checks.last().map(String::as_str),
             Some("https://b.example/"),
             "and starts once it closed"
+        );
+    }
+
+    #[test]
+    fn noise_28_a_revisit_clicks_up_to_3_of_its_ads_in_the_page_10_s_after_each_load() {
+        let (mut b, mut rig) = revisiting();
+        visited(&mut b, &rig, "https://news.example/");
+        rig.clock.advance(DAY);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        public(&mut b, &mut rig, "https://news.example/", true);
+        let view = revisit_views(&rig)[0];
+        let mut settings = b.settings().clone();
+        settings.noise.click = true;
+        b.set_settings(settings);
+        // The lists block the ad frames, so the links read in them are ads (NOISE-25).
+        *b.blocker().borrow_mut() = AdBlocker::from_rules("||frames.example^");
+        let ad = |link: &str, frame: Option<&str>| crate::noise::Found {
+            link: link.into(),
+            text: None,
+            image: None,
+            frame: frame.map(str::to_owned),
+        };
+        b.handle(
+            AppEvent::Job(JobResult::AdsFound {
+                page: "https://news.example/".into(),
+                ads: vec![
+                    ad("https://ads.example/1", Some("https://frames.example/slot")),
+                    ad("https://ads.example/2", None),
+                    ad("https://ads.example/3", Some("https://frames.example/b")),
+                    ad("https://ads.example/4", None),
+                ],
+            }),
+            &mut rig.ports(),
+        );
+        rig.clock.advance(Duration::from_millis(9_999));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert!(
+            rig.engine.revisit_clicks.is_empty(),
+            "the page is open 10 s first"
+        );
+        rig.clock.advance(Duration::from_millis(1));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(
+            rig.engine.revisit_clicks,
+            [(
+                view,
+                Some("https://frames.example/slot".to_owned()),
+                "https://ads.example/1".to_owned()
+            )],
+            "at the frame the ad was found in"
+        );
+        assert!(rig.engine.views[&view].visible, "shown for the click");
+        rig.clock.advance(Duration::from_secs(1));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert!(
+            !rig.engine.views[&view].visible,
+            "and hidden a second later"
+        );
+        // What the click opens, a new window included, loads in the same view.
+        engine(
+            &mut b,
+            &mut rig,
+            view,
+            EngineEvent::NewWindowRequested("https://click.ads.example/r".into()),
+        );
+        assert_eq!(
+            rig.engine.views[&view].loads.last().map(String::as_str),
+            Some("https://click.ads.example/r")
+        );
+        assert_eq!(
+            rig.engine.referrers.last().map(String::as_str),
+            Some("https://frames.example/slot"),
+            "from the frame that opened it"
+        );
+        engine(
+            &mut b,
+            &mut rig,
+            view,
+            EngineEvent::UrlChanged("https://shop.example/sale".into()),
+        );
+        rig.clock.advance(Duration::from_secs(9));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(state_of(&b, "https://ads.example/1").clone(), {
+            crate::noise::State::Clicked(crate::ports::Clock::unix_ms(&rig.clock))
+        });
+        assert_eq!(b.vault().ads()[0].landing.as_deref(), Some("shop.example"));
+        assert_eq!(
+            rig.engine.views[&view].loads.last().map(String::as_str),
+            Some("https://news.example/"),
+            "then the page loads again for the next ad"
+        );
+        // The next two, 10 s after each load; one that went nowhere is a failed attempt.
+        for (link, frame) in [
+            ("https://ads.example/2", None),
+            ("https://ads.example/3", Some("https://frames.example/b")),
+        ] {
+            rig.clock.advance(Duration::from_secs(10));
+            b.handle(AppEvent::Tick, &mut rig.ports());
+            assert_eq!(
+                rig.engine.revisit_clicks.last(),
+                Some(&(view, frame.map(str::to_owned), link.to_owned()))
+            );
+            rig.clock.advance(Duration::from_secs(10));
+            b.handle(AppEvent::Tick, &mut rig.ports());
+            assert_eq!(state_of(&b, link), crate::noise::State::Waiting, "{link}");
+        }
+        assert!(
+            rig.engine.clicks.is_empty(),
+            "no click view while the revisit is open"
+        );
+        // Three at most: the fourth waits for an on-time click once the revisit closed.
+        rig.clock.advance(Duration::from_secs(60));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.engine.revisit_clicks.len(), 3);
+        assert!(
+            revisit_views(&rig).iter().all(|v| *v != view),
+            "the revisit closed"
+        );
+        assert_eq!(
+            rig.engine.clicks.first().map(|c| c.1.as_str()),
+            Some("https://ads.example/4"),
+            "on-time clicks go on, the failed ones behind it (NOISE-18)"
         );
     }
 

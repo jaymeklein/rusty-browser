@@ -212,6 +212,10 @@ pub struct Ad {
     /// Where a clicked ad landed: the advertiser's host (NOISE-29).
     #[serde(default)]
     pub landing: Option<String>,
+    /// The address of the frame the ad was found in, for an ad in a subframe; a revisit clicks
+    /// at that frame (NOISE-28).
+    #[serde(default)]
+    pub frame: Option<String>,
 }
 
 /// The vault, saved as `vault.json`.
@@ -378,6 +382,7 @@ impl Vault {
                 page: page.to_owned(),
                 site: site.clone(),
                 link: f.link,
+                frame: f.frame,
                 text,
                 image,
                 found_at: now,
@@ -955,6 +960,12 @@ fn http_date(text: &str) -> Option<f64> {
 /// The channel file's content: where the companion posts and the secret it sends (NOISE-04).
 pub fn channel_json(port: u16, token: &str) -> String {
     serde_json::json!({ "port": port, "token": token }).to_string()
+}
+
+/// The channel file of the revisit environment's companion: its own secret, and `show`, so
+/// its pages keep their ads visible to be clicked; nobody sees a revisit (NOISE-28).
+pub fn revisit_channel_json(port: u16, token: &str) -> String {
+    serde_json::json!({ "port": port, "token": token, "show": true }).to_string()
 }
 
 #[cfg(test)]

@@ -37,7 +37,7 @@ Testing follows STATE.md `## Testing`. Rules are tested in browser-core with fak
   Where: `engine/blocked.rs` counts blocked frames; `browser.rs` fills `Vault.ad_sites` from tabs' blocked frames and reports each finished revisit; `noise.rs` `due_revisits` and `revisit_done`. Tests: browser-core unit tests named NOISE-26 and NOISE-27, NOISE-13 updated, and the NOISE-22 engine scenario asserting the frame count.
 - [x] **S13** On-time clicks open the ad in a hidden page with the ad's page as referrer, and record where they landed - NOISE-05, NOISE-18, NOISE-29
   Where: `engine/mod.rs` `devtools`, a click view in the revisit environment; `browser.rs` click in flight, landing and outcome; `noise.rs` `Ad.landing`; vault page. Tests: browser-core NOISE-05/18/29 unit tests; the NOISE-05 engine scenario rewritten (the landing server sees the referrer, the cookie and `Sec-Fetch-User: ?1`, and the view closes); `clicker.rs` removed.
-- [ ] **S14** Revisits click their ads with a real mouse click - NOISE-28
+- [x] **S14** Revisits click their ads with a real mouse click - NOISE-28
   Where: the off-screen revisit window back; `engine` shows, clicks and hides; new windows from a revisit load in it; `browser.rs` runs up to 3 clicks per revisit and reloads. Tests: browser-core NOISE-28; an engine scenario where a click in a cross-site frame (`target=_blank` too) reaches the landing server with the frame as referrer.
 ## Checks
 

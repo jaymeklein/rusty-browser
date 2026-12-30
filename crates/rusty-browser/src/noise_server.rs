@@ -32,7 +32,7 @@ impl Channel {
 
     /// `noise.json`'s content for the revisit environment's companion copy.
     pub fn revisit_json(&self) -> String {
-        browser_core::noise::channel_json(self.port, &self.revisit_token)
+        browser_core::noise::revisit_channel_json(self.port, &self.revisit_token)
     }
 }
 
