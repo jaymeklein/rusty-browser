@@ -16,14 +16,9 @@ use webview2_com::{
     GetCookiesCompletedHandler, PermissionRequestedEventHandler,
     ProfileAddBrowserExtensionCompletedHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, RegisterClassExW, SW_SHOWNOACTIVATE,
-    SetTimer, ShowWindow, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
-};
-use windows_core::{HSTRING, Interface, PCWSTR, PWSTR, w};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+use windows_core::{HSTRING, Interface, PWSTR, w};
 
 use crate::proxy::{Policy, Proxy};
 
@@ -38,38 +33,10 @@ pub struct RevisitSetup {
     pub policy: Arc<Policy>,
 }
 
-/// The size of the revisit page, as a common desktop window (physical pixels).
-pub(super) const BOUNDS: RECT = RECT {
-    left: 0,
-    top: 0,
-    right: 1280,
-    bottom: 900,
-};
-
-/// A running revisit environment, its proxy and the off-screen window its page is shown in.
+/// A running revisit environment and its proxy.
 pub(super) struct RevisitEnv {
     pub environment: ICoreWebView2Environment,
-    pub window: HWND,
     _proxy: Proxy,
-}
-
-impl Drop for RevisitEnv {
-    fn drop(&mut self) {
-        // SAFETY: destroying our own window; its web view was dropped first.
-        unsafe {
-            let _ = DestroyWindow(self.window);
-        }
-    }
-}
-
-unsafe extern "system" fn revisit_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // SAFETY: default handling for every message.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// How long a closed revisit's engine is kept for the next revisit. WebView2 refuses a new
@@ -118,8 +85,12 @@ unsafe extern "system" fn park_expired(_: HWND, _: u32, _: usize, _: u32) {
 /// slots below the first screen load only when scrolled near (NOISE-25).
 const SCROLL_MS: u32 = 2_500;
 
+/// How many screens down the revisit page is scrolled at most: an endless feed would otherwise
+/// keep loading for the whole revisit (check C3).
+const SCROLL_SCREENS: u32 = 8;
+
 thread_local! {
-    static SCROLLING: std::cell::RefCell<Option<(usize, ICoreWebView2)>> =
+    static SCROLLING: std::cell::RefCell<Option<(usize, ICoreWebView2, u32)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -128,11 +99,11 @@ pub(super) fn scroll(core: &ICoreWebView2) {
     stop_scrolling();
     // SAFETY: a thread timer with no window; this thread's message loop dispatches it.
     let id = unsafe { SetTimer(None, 0, SCROLL_MS, Some(scroll_step)) };
-    SCROLLING.with_borrow_mut(|s| *s = Some((id, core.clone())));
+    SCROLLING.with_borrow_mut(|s| *s = Some((id, core.clone(), 0)));
 }
 
 pub(super) fn stop_scrolling() {
-    if let Some((id, _)) = SCROLLING.with_borrow_mut(Option::take) {
+    if let Some((id, _, _)) = SCROLLING.with_borrow_mut(Option::take) {
         // SAFETY: killing our own thread timer.
         unsafe {
             let _ = KillTimer(None, id);
@@ -141,8 +112,12 @@ pub(super) fn stop_scrolling() {
 }
 
 unsafe extern "system" fn scroll_step(_: HWND, _: u32, _: usize, _: u32) {
-    SCROLLING.with_borrow(|s| {
-        if let Some((_, core)) = s {
+    let done = SCROLLING.with_borrow_mut(|s| {
+        let Some((_, core, screens)) = s else {
+            return false;
+        };
+        *screens += 1;
+        {
             // SAFETY: a script run on a live web view, its result not awaited.
             let _ = unsafe {
                 core.ExecuteScript(
@@ -151,58 +126,26 @@ unsafe extern "system" fn scroll_step(_: HWND, _: u32, _: usize, _: u32) {
                 )
             };
         }
+        *screens >= SCROLL_SCREENS
     });
-}
-
-/// A window far off every screen, never activated and with no taskbar button: the revisit page
-/// is shown in it, so it renders its ads, and nobody sees it (NOISE-13, NOISE-25).
-fn offscreen_window(owner: HWND) -> anyhow::Result<HWND> {
-    const CLASS: PCWSTR = w!("RustyBrowserRevisit");
-    // SAFETY: plain Win32 calls on the UI thread; the window is destroyed with the environment.
-    unsafe {
-        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(revisit_proc),
-            hInstance: instance,
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&class);
-        let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            CLASS,
-            w!("Revisit"),
-            WS_POPUP | WS_CLIPCHILDREN,
-            -32000,
-            -32000,
-            BOUNDS.right,
-            BOUNDS.bottom,
-            Some(owner),
-            None,
-            Some(instance),
-            None,
-        )?;
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        Ok(hwnd)
+    if done {
+        stop_scrolling();
     }
 }
 
 /// Start the proxy and the environment that routes every connection through it, loopback
 /// included (External behavior: `--proxy-bypass-list=<-loopback>`). The page is never shown,
 /// so it gets no GPU process: about 70 MB less while a revisit is open (check C3).
-pub(super) fn start(setup: &RevisitSetup, owner: HWND) -> anyhow::Result<RevisitEnv> {
+pub(super) fn start(setup: &RevisitSetup) -> anyhow::Result<RevisitEnv> {
     let proxy = Proxy::start(Arc::clone(&setup.policy))?;
     let arguments = format!(
-        "{} --mute-audio --disable-gpu --disable-features=CalculateNativeWinOcclusion --proxy-server=http://127.0.0.1:{} --proxy-bypass-list=<-loopback>",
+        "{} --mute-audio --disable-gpu --proxy-server=http://127.0.0.1:{} --proxy-bypass-list=<-loopback>",
         super::BROWSER_ARGUMENTS,
         proxy.port()
     );
     let environment = super::environment(&setup.profile, &arguments)?;
-    let window = offscreen_window(owner)?;
     Ok(RevisitEnv {
         environment,
-        window,
         _proxy: proxy,
     })
 }
@@ -305,10 +248,13 @@ pub(super) fn guard(core: &ICoreWebView2) -> windows_core::Result<()> {
                 })),
                 &mut token,
             )?;
-        core.AddWebResourceRequestedFilter(
-            w!("*"),
-            webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-        )?;
+        // Every frame's requests, not only the top document's.
+        core.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_22>()?
+            .AddWebResourceRequestedFilterWithRequestSourceKinds(
+                w!("*"),
+                webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_DOCUMENT,
+            )?;
         core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(|_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -316,7 +262,21 @@ pub(super) fn guard(core: &ICoreWebView2) -> windows_core::Result<()> {
                 let mut uri = PWSTR::null();
                 request.Uri(&mut uri)?;
                 let url = take_pwstr(uri);
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                let mut context = webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+                args.ResourceContext(&mut context)?;
+                // Nobody sees or hears the page, and an ad's link is in it whether or not its
+                // picture loads: no images, video, audio or fonts (check C3, at most +400 MB).
+                use webview2_com::Microsoft::Web::WebView2::Win32::{
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+                };
+                let unseen = [
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+                    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+                ]
+                .contains(&context);
+                if unseen || !(url.starts_with("http://") || url.starts_with("https://")) {
                     request.SetUri(&HSTRING::from(browser_core::adblock::BLOCKED_URI))?;
                 }
                 Ok(())

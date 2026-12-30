@@ -45,7 +45,7 @@ mod windows_only {
                 noise_10,
             ),
             (
-                "NOISE-13 NOISE-14 a revisit view is on no screen and muted, has no tab, and its hidden ads are still collected, also by a revisit right after it",
+                "NOISE-13 NOISE-14 a revisit view is hidden and muted, has no tab, and its hidden ads are still collected, also by a revisit right after it",
                 noise_13,
             ),
             (
