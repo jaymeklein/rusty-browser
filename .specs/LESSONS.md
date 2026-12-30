@@ -50,6 +50,24 @@ Seen once or not yet corroborated. Tracked, not trusted.
 - evidence: check_proofs Build: cargo fmt --check
 - last seen: 2026-12-29T01:27:48Z
 
+### L-007 - A rule that a hidden web view reaches no local address must name every transport (HTTP, WebSocket, WebRTC UDP), and each needs its own test: a proxy carries none of the UDP, and WebView2 ignores Chromium's --force-webrtc-ip-handling-policy.
+- signal: `ac_gap` · recurrence: 1 feature(s) · scope: `webview2` · harmful: 0
+- features: ad-noise
+- evidence: NOISE-20 (webview2)
+- last seen: 2026-12-30T01:09:31Z
+
+### L-008 - When two environments share one extension, give each its own secret: posts told apart by page site let a tab's data pass as the other environment's.
+- signal: `ac_gap` · recurrence: 1 feature(s) · scope: `noise-channel` · harmful: 0
+- features: ad-noise
+- evidence: NOISE-25 (noise-channel)
+- last seen: 2026-12-30T01:09:31Z
+
+### L-009 - Copying cookies into a long-lived profile must first clear it, or a cookie the source lost (a logout) is copied back.
+- signal: `ac_gap` · recurrence: 1 feature(s) · scope: `cookies` · harmful: 0
+- features: ad-noise
+- evidence: NOISE-13 (cookies)
+- last seen: 2026-12-30T01:09:31Z
+
 ## Quarantined (failed when applied - ignore)
 
 A confirmed lesson that recurred alongside failure. Kept for the maintainer to review.

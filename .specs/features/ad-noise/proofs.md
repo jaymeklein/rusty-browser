@@ -1,9 +1,9 @@
 # ad-noise proofs
 
-**HEAD**: d758b8a
+**HEAD**: dfd35b9
 **Tree**: clean
 **Shell**: C:/Program Files/Git\bin\bash.exe -o pipefail
-**Result**: 33 pass, 0 fail
+**Result**: 35 pass, 0 fail
 
 | Check | Proof | Result |
 | --- | --- | --- |
@@ -27,6 +27,8 @@
 | NOISE-15 | `run core` | pass |
 | NOISE-25 | `run core` | pass |
 | NOISE-19 | `run app` | pass |
+| NOISE-26 | `run core` | pass |
+| NOISE-27 | `run core` | pass |
 | NOISE-20 | `run app` | pass |
 | NOISE-10 | `run core` | pass |
 | NOISE-11 | `run core` | pass |
@@ -48,7 +50,7 @@
 ```
 test unpack::tests::EXT-09 entries_escaping_the_folder_are_refused_and_nothing_is_left ... ok
 
-test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
 
    Doc-tests browser_core
 
@@ -71,10 +73,10 @@ test result: ok. 0 failed
      Running tests\helper.rs (target\debug\build\rusty-browser/b1e5d2eef7c7f99b\out\helper-b1e5d2eef7c7f99b.exe)
 
 running 2 tests
-test FLT-17 c1_the_helper_writes_a_new_companion_generation_after_a_refresh ... ok
 test FLT-04 c1_a_refresh_in_the_helper_saves_the_engine_and_reports_the_list ... ok
+test FLT-17 c1_the_helper_writes_a_new_companion_generation_after_a_refresh ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
 
    Doc-tests rusty_browser
 
@@ -88,5 +90,5 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ```
 rusty-browser.exe private bytes: 25.6 MB (budget 30 MB)
 seeded vault: 1,000 ads, read
-    Finished `release` profile [optimized] target(s) in 0.43s
+    Finished `release` profile [optimized] target(s) in 0.18s
 ```
