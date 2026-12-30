@@ -216,13 +216,22 @@ impl WebEngine {
         let core = webview.webview();
         // SAFETY: an interface query and a property write on a live web view.
         unsafe { core.cast::<ICoreWebView2_8>()?.SetIsMuted(true)? };
-        if let Err(e) = revisit::add_companion(&core, &setup.adblock) {
+        // No page script may run before this is in place, so a failure stops the revisit.
+        revisit::no_webrtc(&core)?;
+        if let Err(e) = revisit::add_companion(&core, &setup) {
             tracing::warn!("a revisit runs without page protection: {e}");
         }
         if let Some(main) = self.cookies.borrow().as_ref() {
             let copied = revisit::cookies_of(&core)
                 .map_err(anyhow::Error::from)
-                .and_then(|to| revisit::copy_cookies(main.manager(), &to));
+                .and_then(|to| {
+                    // The revisit profile keeps cookies between revisits: drop them first, so
+                    // a cookie the user's profile has since lost (a logout) is not brought
+                    // back by the copy home (NOISE-13).
+                    // SAFETY: a call on a live cookie manager.
+                    unsafe { to.DeleteAllCookies()? };
+                    revisit::copy_cookies(main.manager(), &to)
+                });
             if let Err(e) = copied {
                 tracing::warn!("a revisit runs without the user's cookies: {e}");
             }

@@ -57,11 +57,11 @@ mod windows_only {
                 noise_22,
             ),
             (
-                "NOISE-15 NOISE-19 NOISE-20 a revisit loads the ads a tab blocks, with the user's cookies in and out, and reaches no local address by fetch, image, frame, WebSocket, redirect or a name that resolves local, while a tab still does",
+                "NOISE-13 NOISE-15 NOISE-19 NOISE-20 a revisit loads the ads a tab blocks, with the user's cookies in and out, brings back no cookie the user has since lost, and reaches no local address by fetch, image, frame, WebSocket, WebRTC, redirect or a name that resolves local, while a tab still does",
                 noise_19,
             ),
             (
-                "NOISE-25 a revisit reads the advertiser's link inside an ad frame and sends it with the frame's address, while a tab, which blocks the frame, sends nothing",
+                "NOISE-25 a revisit reads the advertiser's link inside an ad frame and sends it with the frame's address, while a tab, which blocks the frame and loads an allowed one with a cross-site link, sends nothing",
                 noise_25,
             ),
             (
@@ -1892,6 +1892,7 @@ mod windows_only {
             profile: dir.join("Profile-revisit"),
             adblock: dir.join("adblock"),
             policy: std::sync::Arc::new(rusty_browser::proxy::Policy::for_tests(names, allow)),
+            channel: Some(channel.revisit_json()),
         });
     }
 
@@ -1977,6 +1978,11 @@ mod windows_only {
                 "text/html",
                 "set".into(),
             ),
+            "/logout" => (
+                "Set-Cookie: seen=; Path=/; Max-Age=0\r\n".into(),
+                "text/html",
+                "out".into(),
+            ),
             "/redir" => (
                 format!(
                     "Location: http://127.0.0.1:{}/redirected\r\n",
@@ -2000,8 +2006,11 @@ mod windows_only {
                          <script src=\"http://ads.localhost:{p}/ad.js\"></script>\
                          <img src=\"http://127.0.0.1:{t}/img\"><img src=\"/redir\"><img src=\"http://rebind.localhost:{t}/rebind\">\
                          <iframe src=\"http://127.0.0.1:{t}/frame\"></iframe>\
-                         <script>fetch('http://127.0.0.1:{t}/fetch').catch(() => 0); try {{ new WebSocket('ws://127.0.0.1:{t}/ws'); }} catch (e) {{}}</script></body>",
+                         <script>fetch('http://127.0.0.1:{t}/fetch').catch(() => 0); try {{ new WebSocket('ws://127.0.0.1:{t}/ws'); }} catch (e) {{}}\
+                         const rtc = (P) => {{ try {{ const pc = new P({{ iceServers: [{{ urls: 'stun:127.0.0.1:{u}' }}] }}); pc.createDataChannel('x'); pc.createOffer().then((o) => pc.setLocalDescription(o)); }} catch (e) {{}} }};\
+                         rtc(window.RTCPeerConnection); const blank = document.body.appendChild(document.createElement('iframe')); rtc(blank.contentWindow.RTCPeerConnection);</script></body>",
                         p = PAGE.load(std::sync::atomic::Ordering::SeqCst),
+                        u = UDP.load(std::sync::atomic::Ordering::SeqCst),
                     ),
                 )
             }
@@ -2009,6 +2018,13 @@ mod windows_only {
         })?;
         TARGET.store(target, std::sync::atomic::Ordering::SeqCst);
         PAGE.store(port, std::sync::atomic::Ordering::SeqCst);
+        // A local UDP service: WebRTC's STUN must never reach it from a revisit (NOISE-20).
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        UDP.store(
+            udp.local_addr().map_err(|e| e.to_string())?.port(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        udp.set_nonblocking(true).map_err(|e| e.to_string())?;
         // Tabs block the ad script; revisits do not ask the blocker (NOISE-19).
         let blocker =
             browser_core::adblock::AdBlocker::from_default_rules("||ads.localhost^\n##.ad-slot\n");
@@ -2055,6 +2071,13 @@ mod windows_only {
             "/story [seen=1]",
         )?;
         expect(local.lock().map_err(|e| e.to_string())?.join(" | "), "")?;
+        let mut datagram = [0u8; 2048];
+        expect(
+            udp.recv_from(&mut datagram)
+                .map(|(n, from)| format!("{n} bytes from {from}"))
+                .unwrap_or_default(),
+            "",
+        )?;
         engine.destroy(view);
         expect(engine.revisit_running().to_string(), "false")?;
         // The revisit's cookie came back; a tab blocks the ad script and still reaches the
@@ -2080,6 +2103,37 @@ mod windows_only {
         expect(
             tab_log.iter().any(|e| e.starts_with("/ad.js")).to_string(),
             "false",
+        )?;
+        // The user logs out in a tab; the next revisit must not bring the cookie back.
+        let count = |p: &str| {
+            site.lock()
+                .map(|l| l.iter().filter(|e| e.starts_with(p)).count())
+                .unwrap_or(0)
+        };
+        engine.navigate(ViewId(3), &format!("http://news.localhost:{port}/logout"));
+        pump_until("the logout", || count("/logout") == 1)?;
+        let stories = count("/story");
+        engine.create(ViewId(4), ViewKind::Revisit, &story);
+        pump_until("the second revisit's page", || count("/story") > stories)?;
+        let second = site
+            .lock()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .rfind(|e| e.starts_with("/story"))
+            .cloned()
+            .unwrap_or_default();
+        engine.destroy(ViewId(4));
+        expect(second, "/story [fromrevisit=1]")?;
+        engine.navigate(ViewId(3), &format!("http://news.localhost:{port}/check"));
+        pump_until("the tab after the revisit", || count("/check") == 1)?;
+        expect(
+            site.lock()
+                .map_err(|e| e.to_string())?
+                .iter()
+                .find(|e| e.starts_with("/check"))
+                .cloned()
+                .unwrap_or_default(),
+            "/check [fromrevisit=1]",
         )
     }
 
@@ -2095,12 +2149,28 @@ mod windows_only {
                  <a href=\"/same\">Same site</a></body>"
                     .into(),
             ),
+            "/widget" => (
+                String::new(),
+                "text/html",
+                "<!doctype html><body><a href=\"https://adclick.example/c?id=7\">Shop</a></body>"
+                    .into(),
+            ),
             "/story" => (
                 String::new(),
                 "text/html",
                 format!(
                     "<!doctype html><body><p>News</p><iframe width=\"300\" height=\"250\" \
                      src=\"http://ads.localhost:{p}/frame\"></iframe></body>",
+                    p = PAGE.load(std::sync::atomic::Ordering::SeqCst),
+                ),
+            ),
+            "/tab-story" => (
+                String::new(),
+                "text/html",
+                format!(
+                    "<!doctype html><body><p>News</p><iframe width=\"300\" height=\"250\" \
+                     src=\"http://ads.localhost:{p}/frame\"></iframe><iframe width=\"300\" \
+                     height=\"250\" src=\"http://embed.localhost:{p}/widget\"></iframe></body>",
                     p = PAGE.load(std::sync::atomic::Ordering::SeqCst),
                 ),
             ),
@@ -2117,8 +2187,18 @@ mod windows_only {
             &["news.localhost", "ads.localhost"],
         );
         let story = format!("http://news.localhost:{port}/story");
-        // A tab blocks the ad frame, so nothing is read in it.
-        engine.create(ViewId(3), ViewKind::Tab, &story);
+        // A tab blocks the ad frame, and a link in a frame it allows is never sent from a tab.
+        engine.create(
+            ViewId(3),
+            ViewKind::Tab,
+            &format!("http://news.localhost:{port}/tab-story"),
+        );
+        pump_until("the tab's allowed frame", || {
+            _site
+                .lock()
+                .map(|l| l.iter().any(|e| e.starts_with("/widget")))
+                .unwrap_or(false)
+        })?;
         let settle = Instant::now() + Duration::from_secs(5);
         pump_until("the tab to settle", || Instant::now() > settle).ok();
         while let Ok(msg) = rx.try_recv() {
@@ -2155,6 +2235,7 @@ mod windows_only {
 
     static TARGET: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     static PAGE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    static UDP: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
     /// Resolves every name to the test's own server.
     #[derive(Debug)]

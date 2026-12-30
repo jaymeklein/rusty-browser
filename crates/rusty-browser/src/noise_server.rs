@@ -15,18 +15,32 @@ use crate::events::EventSink;
 const MAX_BODY: usize = 64 * 1024;
 const TOKEN_FILE: &str = "noise-token";
 
-/// Where the channel listens and the secret a post must carry.
+/// Where the channel listens and the secrets a post must carry: the tabs' companion has
+/// `token`, the revisit environment's copy `revisit_token`.
 #[derive(Debug, Clone)]
 pub struct Channel {
     pub port: u16,
     pub token: String,
+    pub revisit_token: String,
 }
 
 impl Channel {
-    /// `noise.json`'s content.
+    /// `noise.json`'s content for the tabs' companion.
     pub fn json(&self) -> String {
         browser_core::noise::channel_json(self.port, &self.token)
     }
+
+    /// `noise.json`'s content for the revisit environment's companion copy.
+    pub fn revisit_json(&self) -> String {
+        browser_core::noise::channel_json(self.port, &self.revisit_token)
+    }
+}
+
+/// 32 random bytes as hex.
+fn random_token() -> std::io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The secret stored in `data_dir`, made once: 32 random bytes as hex.
@@ -38,9 +52,7 @@ pub fn token(data_dir: &Path) -> std::io::Result<String> {
             return Ok(text.to_owned());
         }
     }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let token = random_token()?;
     browser_core::store::atomic_write(&path, token.as_bytes())?;
     Ok(token)
 }
@@ -49,16 +61,20 @@ pub fn token(data_dir: &Path) -> std::io::Result<String> {
 /// `JobResult::AdsFound`.
 pub fn start(data_dir: &Path, sink: EventSink) -> std::io::Result<Channel> {
     let token = token(data_dir)?;
+    // A new one at each start: the revisit copy is rewritten before each revisit.
+    let revisit_token = random_token()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
-    let secret = token.clone();
+    let (secret, revisit_secret) = (token.clone(), revisit_token.clone());
     std::thread::Builder::new()
         .name("noise-channel".into())
         .spawn(move || {
             // Accepts only: this thread never connects anywhere (PRIV-01).
             for stream in listener.incoming().flatten() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                if let Some((page, ads)) = serve(stream, &secret) {
+                if let Some((page, ads)) = serve(stream, &secret, &revisit_secret)
+                    && !ads.is_empty()
+                {
                     // Page and ad addresses are logged at debug level only (OBS-01).
                     tracing::debug!(
                         "noise channel: {} ads from {page}: {:?}",
@@ -71,11 +87,20 @@ pub fn start(data_dir: &Path, sink: EventSink) -> std::io::Result<Channel> {
                 }
             }
         })?;
-    Ok(Channel { port, token })
+    Ok(Channel {
+        port,
+        token,
+        revisit_token,
+    })
 }
 
-fn serve<S: Read + Write>(mut stream: S, token: &str) -> Option<(String, Vec<Found>)> {
-    let result = read_post(&mut stream).and_then(|(head, body)| accept(&head, &body, token));
+fn serve<S: Read + Write>(
+    mut stream: S,
+    token: &str,
+    revisit_token: &str,
+) -> Option<(String, Vec<Found>)> {
+    let result = read_post(&mut stream)
+        .and_then(|(head, body)| accept_either(&head, &body, token, revisit_token));
     let status = if result.is_some() {
         "204 No Content"
     } else {
@@ -148,6 +173,23 @@ pub fn accept(head: &[String], body: &[u8], token: &str) -> Option<(String, Vec<
     Some((post.page, post.ads))
 }
 
+/// A post from either companion. Links read in frames are kept only from the revisit
+/// environment's: the tabs' companion never files one, whatever page it is on (NOISE-25).
+pub fn accept_either(
+    head: &[String],
+    body: &[u8],
+    token: &str,
+    revisit_token: &str,
+) -> Option<(String, Vec<Found>)> {
+    accept(head, body, revisit_token).or_else(|| {
+        let (page, ads) = accept(head, body, token)?;
+        Some((
+            page,
+            ads.into_iter().filter(|a| a.frame.is_none()).collect(),
+        ))
+    })
+}
+
 /// Compare without stopping at the first difference.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -206,5 +248,21 @@ mod tests {
         let first = token(dir.path()).expect("token");
         assert_eq!(first.len(), 64);
         assert_eq!(token(dir.path()).expect("again"), first);
+    }
+
+    #[test]
+    fn noise_25_links_read_in_frames_are_kept_only_from_the_revisit_companion() {
+        let body = br#"{"page":"https://news.example/a","ads":[{"link":"https://ads.example/c","text":"Buy"},{"link":"https://adclick.example/c?id=7","text":"Shop","frame":"https://embed.example/w"}]}"#;
+        let post = |token: &str| head(&["POST /ads HTTP/1.1", &format!("X-Rusty-Noise: {token}")]);
+        let (_, from_tab) = accept_either(&post("tabs"), body, "tabs", "revisit").expect("tab");
+        assert_eq!(
+            from_tab.iter().map(|a| a.link.as_str()).collect::<Vec<_>>(),
+            ["https://ads.example/c"],
+            "a tab's frame link is dropped"
+        );
+        let (_, from_revisit) =
+            accept_either(&post("revisit"), body, "tabs", "revisit").expect("revisit");
+        assert_eq!(from_revisit.len(), 2, "a revisit keeps both");
+        assert!(accept_either(&post("other"), body, "tabs", "revisit").is_none());
     }
 }

@@ -31,6 +31,9 @@ pub struct RevisitSetup {
     /// The ad-block folder that holds the companion's generations.
     pub adblock: PathBuf,
     pub policy: Arc<Policy>,
+    /// `noise.json` for the revisit environment's companion copy, with its own secret, so
+    /// only its posts may carry links read in frames (NOISE-25).
+    pub channel: Option<String>,
 }
 
 /// A running revisit environment and its proxy.
@@ -190,10 +193,11 @@ pub(super) fn copy_cookies(
 
 /// Add the current companion generation to the revisit profile, so hiding and collection run
 /// in revisit pages (NOISE-19). Returns once the engine has answered.
-pub(super) fn add_companion(core: &ICoreWebView2, adblock: &Path) -> anyhow::Result<()> {
-    let Some((_, dir)) = browser_core::companion::current(adblock) else {
+pub(super) fn add_companion(core: &ICoreWebView2, setup: &RevisitSetup) -> anyhow::Result<()> {
+    let Some((_, generation)) = browser_core::companion::current(&setup.adblock) else {
         anyhow::bail!("no companion generation to add");
     };
+    let dir = revisit_copy(&generation, setup)?;
     // SAFETY: interface queries on a live web view.
     let profile: ICoreWebView2Profile7 =
         unsafe { core.cast::<ICoreWebView2_13>()?.Profile()?.cast()? };
@@ -206,6 +210,77 @@ pub(super) fn add_companion(core: &ICoreWebView2, adblock: &Path) -> anyhow::Res
                 let _ = tx.send(result);
                 Ok(())
             })),
+        )?;
+    }
+    Ok(webview2_com::wait_with_pump(rx)??)
+}
+
+/// The revisit environment's copy of a companion generation, beside its profile, carrying the
+/// revisit secret in `noise.json` (NOISE-25). A copy of another generation is removed.
+fn revisit_copy(generation: &Path, setup: &RevisitSetup) -> anyhow::Result<PathBuf> {
+    let root = setup.profile.with_file_name("Companion-revisit");
+    let name = generation
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("a companion generation without a name"))?;
+    let dir = root.join(name);
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            if entry.file_name() != name {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    if !dir.exists() {
+        let partial = root.join(format!("{}.partial", name.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&partial);
+        copy_dir(generation, &partial)?;
+        std::fs::rename(&partial, &dir)?;
+    }
+    let path = dir.join(browser_core::noise::CHANNEL_FILE);
+    match &setup.channel {
+        Some(json) => browser_core::store::atomic_write(&path, json.as_bytes())?,
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(dir)
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if entry.file_name() != browser_core::noise::CHANNEL_FILE {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes WebRTC from every document of a revisit page, frames included, before the page's
+/// own scripts run: its STUN packets are UDP, which the proxy never carries, so they could
+/// reach a local address (NOISE-20). WebView2 ignores Chromium's WebRTC IP-handling switch.
+const NO_WEBRTC: &str = "(() => { for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection', \
+    'RTCDataChannel', 'RTCIceCandidate', 'RTCSessionDescription', 'RTCRtpSender', 'RTCRtpReceiver', \
+    'RTCRtpTransceiver', 'RTCIceTransport', 'RTCDtlsTransport', 'RTCSctpTransport']) \
+    { try { delete window[k]; } catch (e) {} } })();";
+
+/// Install [`NO_WEBRTC`]; returns once it will run in the next document.
+pub(super) fn no_webrtc(core: &ICoreWebView2) -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    // SAFETY: as in `copy_cookies`.
+    unsafe {
+        core.AddScriptToExecuteOnDocumentCreated(
+            &HSTRING::from(NO_WEBRTC),
+            &webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                move |result, _| {
+                    let _ = tx.send(result);
+                    Ok(())
+                },
+            )),
         )?;
     }
     Ok(webview2_com::wait_with_pump(rx)??)

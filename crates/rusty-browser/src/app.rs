@@ -240,6 +240,9 @@ fn run_window() -> anyhow::Result<()> {
         profile: paths.root.join("Profile-revisit"),
         adblock: paths.adblock.clone(),
         policy: Arc::new(policy),
+        channel: channel
+            .as_ref()
+            .map(crate::noise_server::Channel::revisit_json),
     });
     let recovery = crx::unpack::recover(&paths.extensions);
     if !recovery.restored.is_empty() {
