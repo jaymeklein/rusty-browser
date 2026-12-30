@@ -235,6 +235,9 @@ pub struct Browser {
     revisit_found: bool,
     /// Ads filed for the open revisit's site, in order, and how many it has clicked (NOISE-28).
     revisit_ads: Vec<u64>,
+    /// The ads of `revisit_ads` found in the revisit page's current load, new or seen
+    /// before (NOISE-28).
+    revisit_fresh: Vec<u64>,
     revisit_clicks: u8,
     /// The click in the open revisit's page (NOISE-28).
     revisit_click: Option<RevisitClick>,
@@ -697,20 +700,46 @@ impl Browser {
                 if !ads.is_empty() && on_revisit {
                     self.revisit_found = true;
                 }
+                let links: Vec<String> = ads.iter().map(|f| f.link.clone()).collect();
                 let last = self.vault.ads().last().map_or(0, |a| a.id);
-                if self.vault.record(
+                let added = self.vault.record(
                     &page,
                     ads,
                     out.clock.unix_ms(),
                     &self.settings.noise,
                     &mut || out.clock.roll(),
-                ) > 0
-                {
+                );
+                if on_revisit {
+                    // The revisit clicks these in its page (NOISE-28); an ad seen again in
+                    // this load is fresh too.
+                    let new: Vec<u64> = self
+                        .vault
+                        .ads()
+                        .iter()
+                        .filter(|a| a.id > last)
+                        .map(|a| a.id)
+                        .collect();
+                    self.revisit_ads.extend(new.iter().copied());
+                    let fresh: Vec<u64> = self
+                        .vault
+                        .ads()
+                        .iter()
+                        .filter(|a| {
+                            a.page == page
+                                && links.contains(&a.link)
+                                && (a.id > last || self.revisit_ads.contains(&a.id))
+                        })
+                        .map(|a| a.id)
+                        .collect();
+                    for id in fresh {
+                        if !self.revisit_fresh.contains(&id) {
+                            self.revisit_fresh.push(id);
+                        }
+                    }
+                }
+                if added > 0 {
                     self.dirty.insert(StoreId::Vault);
                     if on_revisit {
-                        // The revisit clicks these in its page (NOISE-28).
-                        let new = self.vault.ads().iter().filter(|a| a.id > last);
-                        self.revisit_ads.extend(new.map(|a| a.id));
                         self.revisit_next(out);
                     }
                     self.click_next(out);
@@ -730,6 +759,7 @@ impl Browser {
                     self.revisit = Some((view, url, now));
                     self.revisit_found = false;
                     self.revisit_ads.clear();
+                    self.revisit_fresh.clear();
                     self.revisit_clicks = 0;
                     self.revisit_click = None;
                     self.revisit_at = now + i64::from(secs) * 1000;
@@ -993,12 +1023,12 @@ impl Browser {
                 adblock::Verdict::Allow
             )
         };
+        // A disclosure link is never an ad, in a frame or not (NOISE-25).
         ads.into_iter()
+            .filter(|f| !disclosure(&f.link))
             .filter(|f| match &f.frame {
                 None => true,
-                Some(frame) => {
-                    on_revisit && !disclosure(&f.link) && (blocked(frame) || blocked(&f.link))
-                }
+                Some(frame) => on_revisit && (blocked(frame) || blocked(&f.link)),
             })
             .collect()
     }
@@ -1143,6 +1173,7 @@ impl Browser {
             };
             self.click_outcome(run.id, &run.link, &page, &run.at, now, out);
             out.engine.navigate(view, &page);
+            self.revisit_fresh.clear();
             if let Some((_, _, started)) = self.revisit.as_mut() {
                 *started = now;
             }
@@ -1158,7 +1189,15 @@ impl Browser {
                 a.state == crate::noise::State::Waiting && crate::noise::click_url_ok(&a.link)
             })
         };
-        let Some(ad) = self.revisit_ads.iter().find_map(waiting).cloned() else {
+        // The page reloads after each click with new ads, so an ad found in the current load
+        // goes first: one from an earlier load is likely gone (NOISE-28).
+        let Some(ad) = self
+            .revisit_fresh
+            .iter()
+            .chain(self.revisit_ads.iter())
+            .find_map(waiting)
+            .cloned()
+        else {
             return false;
         };
         let ready = started + CLICK_MS;
@@ -1175,6 +1214,7 @@ impl Browser {
             .revisit_click(view, ad.frame.as_deref(), &ad.link);
         self.revisit_clicks += 1;
         self.revisit_ads.retain(|id| *id != ad.id);
+        self.revisit_fresh.retain(|id| *id != ad.id);
         self.revisit_click = Some(RevisitClick {
             id: ad.id,
             link: ad.link,
@@ -3689,6 +3729,65 @@ mod tests {
         rig.clock.advance(Duration::from_secs(120));
         b.handle(AppEvent::Tick, &mut rig.ports());
         assert_eq!(b.vault().ad_sites().get("news.example"), Some(&3));
+    }
+
+    #[test]
+    fn noise_28_after_a_reload_an_ad_of_the_new_load_is_clicked_before_an_older_one() {
+        let (mut b, mut rig) = revisiting();
+        visited(&mut b, &rig, "https://news.example/");
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        public(&mut b, &mut rig, "https://news.example/", true);
+        let view = revisit_views(&rig)[0];
+        let mut settings = b.settings().clone();
+        settings.noise.click = true;
+        b.set_settings(settings);
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/1", "https://ads.example/2"],
+        );
+        rig.clock.advance(Duration::from_secs(10));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(
+            rig.engine.revisit_clicks.last().map(|c| c.2.as_str()),
+            Some("https://ads.example/1")
+        );
+        rig.clock.advance(Duration::from_secs(10));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        // The page loaded again: ad 2 is gone, ad 3 is new and ad 1's link is seen again.
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &["https://ads.example/3"],
+        );
+        rig.clock.advance(Duration::from_secs(10));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(
+            rig.engine
+                .revisit_clicks
+                .last()
+                .map(|c| (c.0, c.2.as_str())),
+            Some((view, "https://ads.example/3")),
+            "the ad on the page now, not ad 2 from the load before"
+        );
+    }
+
+    #[test]
+    fn noise_25_a_disclosure_link_outside_an_ad_frame_is_not_an_ad() {
+        let (mut b, mut rig) = started();
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &[
+                "https://adssettings.google.com/whythisad?source=display",
+                "https://ads.example/1",
+            ],
+        );
+        let links: Vec<&str> = b.vault().ads().iter().map(|a| a.link.as_str()).collect();
+        assert_eq!(links, ["https://ads.example/1"]);
     }
 
     #[test]

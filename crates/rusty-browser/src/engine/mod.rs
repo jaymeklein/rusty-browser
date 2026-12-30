@@ -239,8 +239,32 @@ impl WebEngine {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        // The frame is matched by its full address, else by its origin when only one frame has
+        // it. A link is looked for in the page and in the same-origin frames ad tags write
+        // their creative into, at any depth; its centre is offset by each frame's position.
         let find = format!(
-            "(() => {{ const frame = {frame}; const link = {link}; let el = null;              if (frame) {{ let o = ''; try {{ o = new URL(frame).origin; }} catch (e) {{}}              const at = (f) => {{ try {{ return new URL(f.src, location.href); }} catch (e) {{ return null; }} }};              const all = [...document.querySelectorAll('iframe')];              el = all.find((f) => at(f) && at(f).href === frame) || null;              const same = all.filter((f) => at(f) && at(f).origin === o);              if (!el && same.length === 1) el = same[0];              if (!el) return ''; }}              if (!el) el = [...document.querySelectorAll('a[href]')].find((a) => a.href === link) || null;              if (!el) return ''; el.scrollIntoView({{ block: 'center', inline: 'center' }});              const r = el.getBoundingClientRect();              return r.width && r.height ? JSON.stringify([r.left + r.width / 2, r.top + r.height / 2]) : ''; }})()",
+            "(() => {{ const frame = {frame}; const link = {link}; \
+             const at = (f) => {{ try {{ return new URL(f.src, location.href); }} catch (e) {{ return null; }} }}; \
+             let el = null; let chain = []; \
+             if (frame) {{ let o = ''; try {{ o = new URL(frame).origin; }} catch (e) {{}} \
+               const all = [...document.querySelectorAll('iframe')]; \
+               el = all.find((f) => at(f) && at(f).href === frame) || null; \
+               const same = all.filter((f) => at(f) && at(f).origin === o); \
+               if (!el && same.length === 1) el = same[0]; \
+               if (!el) return ''; }} \
+             if (!el) {{ const search = (doc, path) => {{ \
+                 const a = [...doc.querySelectorAll('a[href]')].find((a) => a.href === link); \
+                 if (a) return [a, path]; \
+                 for (const f of doc.querySelectorAll('iframe')) {{ let d = null; \
+                   try {{ d = f.contentDocument; }} catch (e) {{}} \
+                   if (d) {{ const r = search(d, path.concat([f])); if (r) return r; }} }} \
+                 return null; }}; \
+               const r = search(document, []); if (!r) return ''; el = r[0]; chain = r[1]; }} \
+             (chain[0] || el).scrollIntoView({{ block: 'center', inline: 'center' }}); \
+             let x = 0, y = 0; \
+             for (const f of chain) {{ const b = f.getBoundingClientRect(); x += b.left + f.clientLeft; y += b.top + f.clientTop; }} \
+             const r = el.getBoundingClientRect(); \
+             return r.width && r.height ? JSON.stringify([x + r.left + r.width / 2, y + r.top + r.height / 2]) : ''; }})()",
             frame = serde_json::to_string(&frame)?,
             link = serde_json::to_string(link)?,
         );
