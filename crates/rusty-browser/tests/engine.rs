@@ -2301,9 +2301,13 @@ mod windows_only {
                 };
                 let status = if path == "/c" { "302 Found" } else { "200 OK" };
                 // A news page with an ad in a cross-site frame; the ad opens in a new window.
+                // Another ad of the same network comes first, in a frame of the same origin.
                 let body = match path.as_str() {
                     "/story" => format!(
-                        "<!doctype html><body style='margin:0'><p>News</p><iframe src='http://adframe.localhost:{port}/frame' width='300' height='250' style='border:0'></iframe></body>"
+                        "<!doctype html><body style='margin:0'><p>News</p><iframe src='http://adframe.localhost:{port}/other' width='300' height='250' style='border:0'></iframe><iframe src='http://adframe.localhost:{port}/frame' width='300' height='250' style='border:0'></iframe></body>"
+                    ),
+                    "/other" => format!(
+                        "<!doctype html><body style='margin:0'><a href='http://ads.localhost:{port}/decoy' target='_blank' style='display:block;width:300px;height:250px'>Other ad</a></body>"
                     ),
                     "/frame" => format!(
                         "<!doctype html><body style='margin:0'><a href='http://ads.localhost:{port}/c' target='_blank' style='display:block;width:300px;height:250px'>Ad</a></body>"

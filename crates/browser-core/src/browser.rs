@@ -688,9 +688,10 @@ impl Browser {
             }
             JobResult::AdsFound { page, ads } => {
                 let ads = self.ad_frames(&page, ads);
+                // The same site as the revisit, as the ads themselves are judged (NOISE-27).
                 let on_revisit = self.revisit.as_ref().is_some_and(|(_, url, _)| {
                     crate::noise::host_of(url).is_some()
-                        && crate::noise::host_of(url) == crate::noise::host_of(&page)
+                        && crate::noise::site(url) == crate::noise::site(&page)
                 });
                 // An ad on the revisit's site keeps it on the revisit list (NOISE-27).
                 if !ads.is_empty() && on_revisit {
@@ -3655,6 +3656,39 @@ mod tests {
             Some("https://b.example/"),
             "and starts once it closed"
         );
+    }
+
+    #[test]
+    fn noise_27_noise_28_a_revisit_that_lands_on_another_host_of_its_site_is_still_on_it() {
+        let (mut b, mut rig) = revisiting();
+        visited(&mut b, &rig, "https://news.example/");
+        rig.clock.advance(DAY);
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        public(&mut b, &mut rig, "https://news.example/", true);
+        let mut settings = b.settings().clone();
+        settings.noise.click = true;
+        b.set_settings(settings);
+        *b.blocker().borrow_mut() = AdBlocker::from_rules("||frames.example^");
+        // The site redirected the revisit to www.
+        b.handle(
+            AppEvent::Job(JobResult::AdsFound {
+                page: "https://www.news.example/".into(),
+                ads: vec![crate::noise::Found {
+                    link: "https://ads.example/1".into(),
+                    text: None,
+                    image: None,
+                    frame: Some("https://frames.example/slot".into()),
+                }],
+            }),
+            &mut rig.ports(),
+        );
+        rig.clock.advance(Duration::from_secs(10));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(rig.engine.revisit_clicks.len(), 1, "clicked in the page");
+        // The revisit ends; it found an ad, so the site keeps its 3 tries.
+        rig.clock.advance(Duration::from_secs(120));
+        b.handle(AppEvent::Tick, &mut rig.ports());
+        assert_eq!(b.vault().ad_sites().get("news.example"), Some(&3));
     }
 
     #[test]
