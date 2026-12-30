@@ -7,7 +7,10 @@ use std::collections::HashMap;
 
 use browser_core::{AppEvent, EngineEvent, ViewId};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColorBrush};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_WINDOW, GetMonitorInfoW, GetSysColorBrush, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -81,8 +84,8 @@ pub fn create(view: ViewId, activate: bool, anchor: Anchor) -> anyhow::Result<HW
 }
 
 /// Size the popup to `width`×`height` CSS pixels under its button: its right edge under the
-/// Extensions button's, or its left edge under the shield's. Returns the client size in
-/// physical pixels.
+/// Extensions button's, or its left edge under the shield's, moved and cut to stay on the
+/// monitor's work area (NOISE-23). Returns the client size in physical pixels.
 pub fn place(hwnd: HWND, width: u32, height: u32) -> (i32, i32) {
     let Some(controls) = CONTROLS.get() else {
         return (0, 0);
@@ -95,32 +98,61 @@ pub fn place(hwnd: HWND, width: u32, height: u32) -> (i32, i32) {
         let dpi = GetDpiForWindow(controls.main).max(96) as i32;
         let w = width as i32 * dpi / 96;
         let h = height as i32 * dpi / 96;
-        // WS_BORDER adds one pixel on each side.
-        let (outer_w, outer_h) = (w + 2, h + 2);
-        let x = if shield {
-            button.left
-        } else {
-            (button.right - outer_w).max(0)
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
         };
-        let _ = SetWindowPos(hwnd, None, x, button.bottom, outer_w, outer_h, SWP_NOZORDER);
-        (w, h)
+        let work = if GetMonitorInfoW(
+            MonitorFromWindow(controls.main, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .as_bool()
+        {
+            monitor.rcWork
+        } else {
+            RECT {
+                left: i32::MIN / 2,
+                top: i32::MIN / 2,
+                right: i32::MAX / 2,
+                bottom: i32::MAX / 2,
+            }
+        };
+        let r = fit(button, (w, h), work, shield);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_NOZORDER,
+        );
+        // WS_BORDER takes one pixel on each side.
+        (r.right - r.left - 2, r.bottom - r.top - 2)
     }
 }
 
-/// The screen rectangle of the button a window opens under.
-pub fn button_rect(anchor: Anchor) -> RECT {
-    let mut rect = RECT::default();
-    if let Some(controls) = CONTROLS.get() {
-        let button = match anchor {
-            Anchor::Extensions => controls.extensions,
-            Anchor::Shield => controls.shield,
-        };
-        // SAFETY: a valid out-pointer and our own live button.
-        unsafe {
-            let _ = GetWindowRect(button, &mut rect);
-        }
+/// The popup's outer rectangle for a client size of `w`×`h` under `button`: left-aligned to
+/// it for the shield, right-aligned otherwise, then kept inside `work`, moved sideways first
+/// and cut in height when it would run off the bottom.
+fn fit(button: RECT, (w, h): (i32, i32), work: RECT, shield: bool) -> RECT {
+    // WS_BORDER adds one pixel on each side.
+    let outer_w = (w + 2).min(work.right - work.left);
+    let outer_h = h + 2;
+    let x = if shield {
+        button.left
+    } else {
+        button.right - outer_w
+    };
+    let x = x.min(work.right - outer_w).max(work.left);
+    let top = button.bottom.max(work.top);
+    let bottom = (top + outer_h).min(work.bottom).max(top + 3);
+    RECT {
+        left: x,
+        top,
+        right: x + outer_w,
+        bottom,
     }
-    rect
 }
 
 pub fn destroy(hwnd: HWND) {
@@ -148,4 +180,75 @@ unsafe extern "system" fn popup_proc(
     }
     // SAFETY: default handling for every other message.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// The screen rectangle of the button a window opens under.
+pub fn button_rect(anchor: Anchor) -> RECT {
+    let mut rect = RECT::default();
+    if let Some(controls) = CONTROLS.get() {
+        let button = match anchor {
+            Anchor::Extensions => controls.extensions,
+            Anchor::Shield => controls.shield,
+        };
+        // SAFETY: a valid out-pointer and our own live button.
+        unsafe {
+            let _ = GetWindowRect(button, &mut rect);
+        }
+    }
+    rect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    const SCREEN: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+
+    #[test]
+    fn noise_23_the_shield_widget_near_the_right_edge_stays_on_the_screen() {
+        let shield = rect(1800, 40, 1850, 70);
+        let r = fit(shield, (360, 400), SCREEN, true);
+        assert_eq!(r.right, 1920, "{r:?}");
+        assert_eq!(r.right - r.left, 362);
+        assert_eq!(r.top, 70, "still opens under the shield");
+    }
+
+    #[test]
+    fn noise_23_the_shield_widget_with_room_opens_left_aligned_under_the_shield() {
+        let shield = rect(900, 40, 950, 70);
+        assert_eq!(
+            fit(shield, (360, 400), SCREEN, true),
+            rect(900, 70, 1262, 472)
+        );
+    }
+
+    #[test]
+    fn noise_23_a_widget_taller_than_the_room_below_is_cut_to_the_screen() {
+        let shield = rect(900, 900, 950, 930);
+        let r = fit(shield, (360, 400), SCREEN, true);
+        assert_eq!((r.top, r.bottom), (930, 1040));
+    }
+
+    #[test]
+    fn extp_02_a_popup_on_a_second_monitor_left_of_the_first_stays_on_it() {
+        let work = rect(-1920, 0, 0, 1040);
+        let button = rect(-1880, 40, -1850, 70);
+        let r = fit(button, (320, 240), work, false);
+        assert_eq!(r.left, -1920, "{r:?}");
+        assert_eq!(r.right - r.left, 322);
+    }
 }
