@@ -39,15 +39,21 @@
       }
       for (const el of found) {
         if (sent.has(el) || ads.length >= 50) continue;
-        const a = el.closest('a[href]') || el.querySelector('a[href]');
+        // Every link of the box: a widget holds several ads, and its first link is often
+        // the network's "What is this?" disclosure, which the shell drops (NOISE-25).
+        const up = el.closest('a[href]');
+        const all = (up ? [up] : [...el.querySelectorAll('a[href]')]).filter((a) => /^https?:/.test(a.href));
         // No link yet: looked at again on a later pass.
-        if (!a || !/^https?:/.test(a.href)) continue;
+        if (!all.length) continue;
         sent.add(el);
-        if (links.has(a.href)) continue;
-        links.add(a.href);
-        const text = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-        const img = el.tagName === 'IMG' ? el : el.querySelector('img');
-        ads.push(text ? { link: a.href, text } : { link: a.href, image: img ? img.currentSrc || img.src : null });
+        for (const a of all.slice(0, 20)) {
+          if (links.has(a.href) || ads.length >= 50) continue;
+          links.add(a.href);
+          const own = up ? el : a;
+          const text = (own.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+          const img = own.tagName === 'IMG' ? own : own.querySelector('img');
+          ads.push(text ? { link: a.href, text } : { link: a.href, image: img ? img.currentSrc || img.src : null });
+        }
       }
     }
     if (ads.length) chrome.runtime.sendMessage({ ads }).catch(() => {});
@@ -56,6 +62,11 @@
   // frame's address; the shell files them only for a revisit, and only for ad frames.
   const sub = window !== window.top;
   const frame = () => {
+    // A frame an ad tag wrote into from the page has no address of its own (it shows the
+    // page's): its ads are found by their link instead (NOISE-28).
+    try {
+      if (window.frameElement) return '';
+    } catch (e) {}
     const own = location.href;
     if (/^https?:/.test(own)) return own;
     const up = location.ancestorOrigins;
@@ -85,7 +96,8 @@
       const img = a.querySelector('img');
       ads.push(text ? { link: a.href, text } : { link: a.href, image: img ? img.currentSrc || img.src : null });
     }
-    if (ads.length) chrome.runtime.sendMessage({ ads, frame: frame() }).catch(() => {});
+    const at = frame();
+    if (ads.length) chrome.runtime.sendMessage(at ? { ads, frame: at } : { ads }).catch(() => {});
   };
   const later = () => {
     if ((hidden.size || sub) && !timer)

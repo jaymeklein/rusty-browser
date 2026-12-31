@@ -270,6 +270,46 @@ const AD_LOADERS: &[&str] = &[
     "moatads.com",
 ];
 
+/// `s` with its `%XX` escapes decoded once; an escape that is not one stays as it is.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether an ad network's click link only leads back to the page's own `site`: a house ad
+/// the network filled an empty slot with, never an advertiser's (NOISE-01). The target is
+/// the `adurl` parameter, escaped up to three times.
+pub fn house_ad(link: &str, site: &str) -> bool {
+    let mut s = link.to_owned();
+    for _ in 0..4 {
+        if let Some(at) = s.find("adurl=") {
+            let target = &s[at + "adurl=".len()..];
+            return !site.is_empty() && self::site(target) == site;
+        }
+        let next = unescape(&s);
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    false
+}
+
 /// Whether `url` is on a host that serves ad loaders (NOISE-26, Q38).
 pub fn is_ad_loader(url: &str) -> bool {
     host_of(url).is_some_and(|host| {
@@ -398,7 +438,7 @@ impl Vault {
         let excluded = settings.never(&host);
         let mut added = 0;
         for f in found {
-            if !web(&f.link) || self::site(&f.link) == site {
+            if !web(&f.link) || self::site(&f.link) == site || house_ad(&f.link, &site) {
                 continue;
             }
             // Once per page per day (NOISE-02).
@@ -1013,6 +1053,32 @@ pub fn revisit_channel_json(port: u16, token: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn noise_01_a_house_ad_that_leads_back_to_the_page_site_is_not_an_ad() {
+        let house = "https://adclick.g.doubleclick.net/pcs/click%253Fxai%253DAKA%2526sig%253DCg0%2526adurl%253Dhttps://genius.com/shows/verified/latest?utm_campaign=NewHouseAdBackfill";
+        assert!(house_ad(house, "genius.com"));
+        assert!(!house_ad(house, "news.example"));
+        let paid = "https://adclick.g.doubleclick.net/pcs/click?xai=AKA&sig=Cg0&adurl=https://go.crowdstrike.com/x";
+        assert!(!house_ad(paid, "accuweather.com"));
+        assert!(!house_ad("https://ads.example/click?id=1", "news.example"));
+        let mut v = Vault::default();
+        let found = |link: &str| Found {
+            link: link.into(),
+            text: None,
+            image: None,
+            frame: None,
+        };
+        let n = v.record(
+            "https://genius.com/song",
+            vec![found(house), found(paid)],
+            0,
+            &NoiseSettings::default(),
+            &mut || 0.0,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(v.ads()[0].link, paid);
+    }
 
     #[test]
     fn noise_26_an_ad_loader_counts_and_analytics_or_a_lookalike_does_not() {

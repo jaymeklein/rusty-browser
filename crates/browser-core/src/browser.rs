@@ -317,7 +317,8 @@ const LIST_CHECK_EVERY_MS: i64 = 60 * 60 * 1000;
 /// The ad-disclosure links an ad frame carries beside the ad ("Why this ad?", AdChoices, the
 /// network's help and privacy pages): never an ad, so never recorded nor clicked (NOISE-25).
 fn disclosure(link: &str) -> bool {
-    const HOSTS: [&str; 8] = [
+    // Consent managers' own pages, linked from hidden cookie banners, are never ads either.
+    const HOSTS: [&str; 15] = [
         "adssettings.google.com",
         "support.google.com",
         "policies.google.com",
@@ -326,15 +327,31 @@ fn disclosure(link: &str) -> bool {
         "youradchoices.com",
         "youronlinechoices.com",
         "privacy.us.criteo.com",
+        "onetrust.com",
+        "cookielaw.org",
+        "cookiebot.com",
+        "trustarc.com",
+        "didomi.io",
+        "usercentrics.eu",
+        "consensu.org",
     ];
     let host = link
         .split_once("://")
         .map(|(_, rest)| rest.split(['/', '?', '#', ':']).next().unwrap_or(""))
         .unwrap_or("")
         .to_ascii_lowercase();
-    HOSTS
-        .iter()
-        .any(|h| host == *h || host.ends_with(&format!(".{h}")))
+    // Widgets' "What is this?" pages, on the network's own site.
+    const PATHS: [(&str, &str); 3] = [
+        ("outbrain.com", "/what-is"),
+        ("taboola.com", "/policies"),
+        ("taboola.com", "/what-is"),
+    ];
+    let path = link
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+        .unwrap_or("/");
+    let on = |h: &str| host == h || host.ends_with(&format!(".{h}"));
+    HOSTS.iter().any(|h| on(h)) || PATHS.iter().any(|(h, p)| on(h) && path.starts_with(p))
 }
 
 /// How long a click's view stays open before its landing is read (NOISE-05), and how long a
@@ -690,6 +707,16 @@ impl Browser {
                 return;
             }
             JobResult::AdsFound { page, ads } => {
+                // Only from a page a tab shows or the revisit's site: never from where a click
+                // landed (NOISE-01, NOISE-05).
+                let shown = |url: &str| {
+                    let s = crate::noise::site(url);
+                    !s.is_empty() && s == crate::noise::site(&page)
+                };
+                let revisit_page = self.revisit.as_ref().is_some_and(|(_, url, _)| shown(url));
+                if !revisit_page && !self.tabs.iter().any(|t| shown(&t.url)) {
+                    return;
+                }
                 let ads = self.ad_frames(&page, ads);
                 // The same site as the revisit, as the ads themselves are judged (NOISE-27).
                 let on_revisit = self.revisit.as_ref().is_some_and(|(_, url, _)| {
@@ -1024,10 +1051,12 @@ impl Browser {
             )
         };
         // A disclosure link is never an ad, in a frame or not (NOISE-25).
+        // Outside an ad frame a link is an ad only when the lists block it: ad networks'
+        // click links are listed, a cookie banner's privacy pages are not (NOISE-01).
         ads.into_iter()
             .filter(|f| !disclosure(&f.link))
             .filter(|f| match &f.frame {
-                None => true,
+                None => blocked(&f.link),
                 Some(frame) => on_revisit && (blocked(frame) || blocked(&f.link)),
             })
             .collect()
@@ -2380,8 +2409,13 @@ mod tests {
         let mut rig = Rig::default();
         let mut browser = Browser::new();
         browser.start(&mut rig.ports());
+        // The ad networks the tests' ad links go to are on the lists, as real ones are
+        // (NOISE-01).
+        *browser.blocker().borrow_mut() = AdBlocker::from_rules(TEST_AD_RULES);
         (browser, rig)
     }
+
+    const TEST_AD_RULES: &str = "||ads.example^\n||adclick.example^\n||192.168.0.1^\n||192.168.1.1^\n||printer.local^\n|http://[::1]/\n||onetrust.com^";
 
     fn act(browser: &mut Browser, rig: &mut Rig, action: Action) {
         browser.handle(AppEvent::Action(action), &mut rig.ports());
@@ -3370,7 +3404,16 @@ mod tests {
         }
     }
 
+    /// The companion reports `links` hidden on `page`, which a tab shows (or the revisit).
     fn ads_on(b: &mut Browser, rig: &mut Rig, page: &str, links: &[&str]) {
+        let site = crate::noise::site(page);
+        let shown = b.tabs.iter().any(|t| crate::noise::site(&t.url) == site)
+            || b.revisit
+                .as_ref()
+                .is_some_and(|(_, url, _)| crate::noise::site(url) == site);
+        if !shown && let Some(tab) = b.tabs.by_view_mut(active_view(b)) {
+            tab.url = page.to_owned();
+        }
         b.handle(
             AppEvent::Job(JobResult::AdsFound {
                 page: page.into(),
@@ -3437,6 +3480,7 @@ mod tests {
         let mut rig = Rig::default();
         let mut b = Browser::new();
         b.start(&mut rig.ports());
+        *b.blocker().borrow_mut() = AdBlocker::from_rules(TEST_AD_RULES);
         ads_on(
             &mut b,
             &mut rig,
@@ -3477,6 +3521,7 @@ mod tests {
         let mut rig = Rig::default();
         let mut b = Browser::new();
         b.start(&mut rig.ports());
+        *b.blocker().borrow_mut() = AdBlocker::from_rules(TEST_AD_RULES);
         let mut settings = b.settings().clone();
         settings.noise.share_percent = 40;
         b.set_settings(settings);
@@ -3511,6 +3556,7 @@ mod tests {
         let mut rig = Rig::default();
         let mut b = Browser::new();
         b.start(&mut rig.ports());
+        *b.blocker().borrow_mut() = AdBlocker::from_rules(TEST_AD_RULES);
         let mut settings = b.settings().clone();
         settings.noise.never_click = vec!["news.example".into()];
         b.set_settings(settings);
@@ -3554,6 +3600,7 @@ mod tests {
         let mut rig = Rig::default();
         let mut b = Browser::new();
         b.start(&mut rig.ports());
+        *b.blocker().borrow_mut() = AdBlocker::from_rules(TEST_AD_RULES);
         ads_on(
             &mut b,
             &mut rig,
@@ -3593,6 +3640,7 @@ mod tests {
         let mut rig = Rig::default();
         let mut b = Browser::new();
         b.start(&mut rig.ports());
+        *b.blocker().borrow_mut() = AdBlocker::from_rules(TEST_AD_RULES);
         let mut settings = b.settings().clone();
         settings.noise.click = false;
         b.set_settings(settings);
@@ -3708,7 +3756,8 @@ mod tests {
         let mut settings = b.settings().clone();
         settings.noise.click = true;
         b.set_settings(settings);
-        *b.blocker().borrow_mut() = AdBlocker::from_rules("||frames.example^");
+        *b.blocker().borrow_mut() =
+            AdBlocker::from_rules(&format!("||frames.example^\n{TEST_AD_RULES}"));
         // The site redirected the revisit to www.
         b.handle(
             AppEvent::Job(JobResult::AdsFound {
@@ -3775,6 +3824,36 @@ mod tests {
     }
 
     #[test]
+    fn noise_01_outside_an_ad_frame_only_a_link_the_lists_block_is_an_ad() {
+        let (mut b, mut rig) = started();
+        ads_on(
+            &mut b,
+            &mut rig,
+            "https://news.example/",
+            &[
+                // A hidden cookie banner's privacy page: not on the lists.
+                "https://www.example-privacy.example/policy",
+                "https://ads.example/1",
+            ],
+        );
+        let links: Vec<&str> = b.vault().ads().iter().map(|a| a.link.as_str()).collect();
+        assert_eq!(links, ["https://ads.example/1"]);
+    }
+
+    #[test]
+    fn noise_05_a_page_no_tab_shows_such_as_a_click_landing_files_no_ad() {
+        let (mut b, mut rig) = started();
+        b.handle(
+            AppEvent::Job(JobResult::AdsFound {
+                page: "https://shop.example/landing".into(),
+                ads: vec![found("https://ads.example/2")],
+            }),
+            &mut rig.ports(),
+        );
+        assert!(b.vault().ads().is_empty());
+    }
+
+    #[test]
     fn noise_25_a_disclosure_link_outside_an_ad_frame_is_not_an_ad() {
         let (mut b, mut rig) = started();
         ads_on(
@@ -3783,6 +3862,10 @@ mod tests {
             "https://news.example/",
             &[
                 "https://adssettings.google.com/whythisad?source=display",
+                "https://www.outbrain.com/what-is/default/en",
+                "https://popup.taboola.com/policies/en",
+                // A consent manager's page, which some lists do block.
+                "https://www.onetrust.com/solutions/consent-and-preferences/",
                 "https://ads.example/1",
             ],
         );
@@ -3802,7 +3885,8 @@ mod tests {
         settings.noise.click = true;
         b.set_settings(settings);
         // The lists block the ad frames, so the links read in them are ads (NOISE-25).
-        *b.blocker().borrow_mut() = AdBlocker::from_rules("||frames.example^");
+        *b.blocker().borrow_mut() =
+            AdBlocker::from_rules(&format!("||frames.example^\n{TEST_AD_RULES}"));
         let ad = |link: &str, frame: Option<&str>| crate::noise::Found {
             link: link.into(),
             text: None,
@@ -3983,6 +4067,7 @@ mod tests {
         let mut rig = Rig::default();
         let mut b = Browser::new();
         b.start(&mut rig.ports());
+        *b.blocker().borrow_mut() = AdBlocker::from_rules(TEST_AD_RULES);
         ads_on(
             &mut b,
             &mut rig,
@@ -4021,6 +4106,12 @@ mod tests {
         let mut rig = Rig::default();
         let mut b = Browser::new();
         b.start(&mut rig.ports());
+        *b.blocker().borrow_mut() = AdBlocker::from_rules(TEST_AD_RULES);
+        // A tab shows the page the companion reports from.
+        let view = active_view(&b);
+        if let Some(tab) = b.tabs.by_view_mut(view) {
+            tab.url = "https://news.example/story".into();
+        }
         b.handle(
             AppEvent::Job(JobResult::AdsFound {
                 page: "https://news.example/story".into(),
@@ -5677,16 +5768,16 @@ mod tests {
         // Pages keep loading meanwhile, with the old engine (none here).
         let page = crate::adblock::Source::Document("https://news.example/");
         assert!(!b.blocker().borrow().should_block(
-            "https://ads.example/a.js",
+            "https://tracker.example/a.js",
             page.clone(),
             "script"
         ));
-        let done = filter_report(&[(HOSTS_LIST, "0.0.0.0 ads.example\n")], vec![]);
+        let done = filter_report(&[(HOSTS_LIST, "0.0.0.0 tracker.example\n")], vec![]);
         b.handle(AppEvent::Job(done), &mut rig.ports());
         assert!(
             b.blocker()
                 .borrow()
-                .should_block("https://ads.example/a.js", page, "script")
+                .should_block("https://tracker.example/a.js", page, "script")
         );
         assert_eq!(last_reply(&rig, view)["updating"], false);
     }

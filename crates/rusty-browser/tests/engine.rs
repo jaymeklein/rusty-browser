@@ -2633,7 +2633,8 @@ mod windows_only {
             JobResult::Added { result: Ok(()), .. } => {}
             other => return Err(format!("companion add: {other:?}")),
         }
-        let page = r#"<!doctype html><body><div class="ad-slot"><a href="https://ads.example/click?id=1">Buy  now</a></div><p>news</p></body>"#;
+        // A second box is a widget of several ads, its disclosure link first.
+        let page = r#"<!doctype html><body><div class="ad-slot"><a href="https://ads.example/click?id=1">Buy  now</a></div><p>news</p><div class="ad-slot"><a href="https://widgets.example/what-is">What is</a><a href="https://ads.example/click?id=2">Shoes</a><a href="https://ads.example/click?id=3">Hats</a></div></body>"#;
         let port = serve_pages(vec![("/story", page)])?;
         let url = format!("http://news.localhost:{port}/story");
         engine.navigate(view, &url);
@@ -2646,6 +2647,13 @@ mod windows_only {
         expect(
             format!("{page} {} {:?}", ads[0].link, ads[0].text),
             &format!("{url} https://ads.example/click?id=1 Some(\"Buy now\")"),
+        )?;
+        expect(
+            ads.iter()
+                .map(|a| format!("{} {:?}", a.link, a.text))
+                .collect::<Vec<_>>()
+                .join(" | "),
+            "https://ads.example/click?id=1 Some(\"Buy now\") | https://widgets.example/what-is Some(\"What is\") | https://ads.example/click?id=2 Some(\"Shoes\") | https://ads.example/click?id=3 Some(\"Hats\")",
         )?;
         // A post without the secret: refused, and nothing reaches the controller.
         use std::io::{Read, Write};
