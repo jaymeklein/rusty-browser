@@ -57,7 +57,7 @@ mod windows_only {
                 noise_22,
             ),
             (
-                "NOISE-13 NOISE-15 NOISE-19 NOISE-20 a revisit loads the ads a tab blocks, with the user's cookies in and out, brings back no cookie the user has since lost, and reaches no local address by fetch, image, frame, WebSocket, WebRTC, redirect or a name that resolves local, while a tab still does",
+                "NOISE-13 NOISE-15 NOISE-19 NOISE-20 a revisit loads the ads a tab blocks, with the user's cookies in and out, brings back no cookie the user has since lost, keeps them after the first tab closes, and reaches no local address by fetch, image, frame, WebSocket, WebRTC, redirect or a name that resolves local, while a tab still does",
                 noise_19,
             ),
             (
@@ -2143,7 +2143,28 @@ mod windows_only {
                 .cloned()
                 .unwrap_or_default(),
             "/check [fromrevisit=1]",
-        )
+        )?;
+        // The user closes the first tab, whose cookie store revisits were reading, and logs in
+        // again in another; the next revisit still carries the user's cookie.
+        engine.destroy(ViewId(1));
+        engine.navigate(ViewId(3), &format!("http://news.localhost:{port}/set"));
+        pump_until("the login after closing the first tab", || {
+            count("/set") == 2
+        })?;
+        let stories = count("/story");
+        engine.create(ViewId(5), ViewKind::Revisit, &story);
+        pump_until("the revisit after closing the first tab", || {
+            count("/story") > stories
+        })?;
+        let third = site
+            .lock()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .rfind(|e| e.starts_with("/story"))
+            .cloned()
+            .unwrap_or_default();
+        engine.destroy(ViewId(5));
+        expect(third.contains("seen=1").to_string(), "true").map_err(|e| format!("{e}: {third}"))
     }
 
     fn noise_25() -> Outcome {

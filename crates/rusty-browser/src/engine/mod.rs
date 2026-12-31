@@ -145,6 +145,9 @@ pub struct WebEngine {
     profile: profile::SharedProfile,
     /// The cookie store ad clicks use, from the first tab (NOISE-05).
     cookies: revisit::SharedCookies,
+    /// The tab `profile` and `cookies` were taken from. A closed web view's handles stop
+    /// working, so closing it takes them again from another tab (NOISE-13).
+    handles_from: Option<ViewId>,
     /// Consulted synchronously for every request of a tab (ADB-01).
     blocker: Rc<RefCell<AdBlocker>>,
     /// The URL each tab is navigating its top frame to, from NavigationStarting, so its document
@@ -179,10 +182,22 @@ impl WebEngine {
             navigating: Rc::default(),
             profile: profile::SharedProfile::default(),
             cookies: revisit::SharedCookies::default(),
+            handles_from: None,
             revisit_setup: None,
             revisit_env: None,
             revisit_view: None,
         }
+    }
+
+    /// Take the main profile and cookie store from tab `view` (NOISE-13).
+    fn take_handles(&mut self, view: ViewId, webview: &WebView) {
+        self.take_handles_of(view, &webview.webview());
+    }
+
+    fn take_handles_of(&mut self, view: ViewId, core: &ICoreWebView2) {
+        *self.profile.borrow_mut() = profile_of(core);
+        *self.cookies.borrow_mut() = revisit::cookie_access(core);
+        self.handles_from = Some(view);
     }
 
     /// Where revisits keep their own profile, and which addresses their proxy lets through.
@@ -883,11 +898,8 @@ impl Engine for WebEngine {
             }
             ViewKind::Tab => match self.build(view, url, true) {
                 Ok(webview) => {
-                    if self.profile.borrow().is_none() {
-                        *self.profile.borrow_mut() = profile_of(&webview.webview());
-                    }
-                    if self.cookies.borrow().is_none() {
-                        *self.cookies.borrow_mut() = revisit::cookie_access(&webview.webview());
+                    if self.handles_from.is_none() {
+                        self.take_handles(view, &webview);
                     }
                     self.views.insert(view, webview);
                 }
@@ -945,6 +957,19 @@ impl Engine for WebEngine {
         self.navigating.borrow_mut().remove(&view);
         if let Some(window) = self.popups.remove(&view) {
             win::popup::destroy(window);
+        }
+        if self.handles_from == Some(view) {
+            self.handles_from = None;
+            *self.profile.borrow_mut() = None;
+            *self.cookies.borrow_mut() = None;
+            let tab = self
+                .views
+                .iter()
+                .find(|(v, _)| !self.popups.contains_key(v) && self.revisit_view != Some(**v))
+                .map(|(v, w)| (*v, w.webview()));
+            if let Some((tab, core)) = tab {
+                self.take_handles_of(tab, &core);
+            }
         }
     }
 
