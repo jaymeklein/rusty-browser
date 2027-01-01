@@ -15,8 +15,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    GetWindowRect, IDC_ARROW, LoadCursorW, RegisterClassExW, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
+    GetWindowRect, IDC_ARROW, LoadCursorW, RegisterClassExW, SW_SHOW, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE,
     WNDCLASSEXW, WS_BORDER, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_core::{PCWSTR, w};
@@ -78,7 +78,11 @@ pub fn create(view: ViewId, activate: bool, anchor: Anchor) -> anyhow::Result<HW
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, view.0 as isize);
         ANCHORS.with_borrow_mut(|a| a.insert(hwnd.0 as isize, anchor));
         place(hwnd, INITIAL_SIZE.0, INITIAL_SIZE.1);
-        let _ = ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+        // Tests pass `activate: false` and expect a popup that never appears over another
+        // app: keep the window hidden while its page still lays out and reports its size.
+        if activate {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         Ok(hwnd)
     }
 }
