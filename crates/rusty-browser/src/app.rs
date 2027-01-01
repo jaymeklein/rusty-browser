@@ -14,7 +14,8 @@ use browser_core::store::{self, Loaded};
 use browser_core::{Browser, Clock, Ports, Shell};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage,
+    DispatchMessageW, GetMessageW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowPos, TranslateMessage,
 };
 
 use crate::engine::profile::Profile;
@@ -218,10 +219,20 @@ fn run_window() -> anyhow::Result<()> {
     let controls = win::create_main_window(tx.clone())?;
     win::set_wake_handler(pump);
     // Show without activating so launching the browser does not steal focus from
-    // the app the user is currently using (e.g. a fullscreen game).
+    // the app the user is currently using (e.g. a fullscreen game). A first
+    // ShowWindow call would honour the launcher's STARTUPINFO (often SW_SHOWNORMAL,
+    // which activates), so use SetWindowPos with SWP_NOACTIVATE instead.
     // SAFETY: showing our own freshly created top-level window.
     unsafe {
-        let _ = ShowWindow(controls.main, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            controls.main,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
     let environment = engine::create_environment(&paths.profile)?;
     let sink = EventSink::new(tx, controls.main);

@@ -884,6 +884,16 @@ impl Shell for Win32Shell {
     }
 
     fn focus_address(&mut self, select_all: bool) {
+        // Only move focus when Rusty is already the foreground app; focusing a control
+        // while another app (e.g. a game) is foreground must not steal focus.
+        // SAFETY: plain read of the foreground window.
+        let foreground = unsafe { GetForegroundWindow() };
+        let ours = foreground == self.controls.main
+            // SAFETY: plain read of the child relationship for live windows.
+            || unsafe { IsChild(self.controls.main, foreground).as_bool() };
+        if !ours {
+            return;
+        }
         // SAFETY: focusing and selecting in our own live edit control.
         unsafe {
             let _ = SetFocus(Some(self.controls.address));
