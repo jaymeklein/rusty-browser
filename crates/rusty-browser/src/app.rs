@@ -14,7 +14,7 @@ use browser_core::store::{self, Loaded};
 use browser_core::{Browser, Clock, Ports, Shell};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, SW_SHOWDEFAULT, ShowWindow, TranslateMessage,
+    DispatchMessageW, GetMessageW, MSG, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage,
 };
 
 use crate::engine::profile::Profile;
@@ -217,9 +217,11 @@ fn run_window() -> anyhow::Result<()> {
     let (tx, rx) = mpsc::channel();
     let controls = win::create_main_window(tx.clone())?;
     win::set_wake_handler(pump);
+    // Show without activating so launching the browser does not steal focus from
+    // the app the user is currently using (e.g. a fullscreen game).
     // SAFETY: showing our own freshly created top-level window.
     unsafe {
-        let _ = ShowWindow(controls.main, SW_SHOWDEFAULT);
+        let _ = ShowWindow(controls.main, SW_SHOWNOACTIVATE);
     }
     let environment = engine::create_environment(&paths.profile)?;
     let sink = EventSink::new(tx, controls.main);
