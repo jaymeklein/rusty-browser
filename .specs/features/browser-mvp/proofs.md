@@ -1,6 +1,6 @@
 # browser-mvp proofs
 
-**HEAD**: 30d76fc
+**HEAD**: 6f63c5b
 **Tree**: clean
 **Shell**: C:/Program Files/Git\bin\bash.exe -o pipefail
 **Result**: 89 pass, 0 fail
@@ -104,7 +104,7 @@
 ```
 test unpack::tests::EXT-09 entries_escaping_the_folder_are_refused_and_nothing_is_left ... ok
 
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
 
    Doc-tests browser_core
 
@@ -124,11 +124,11 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ```
 
 test result: ok. 0 failed
-     Running tests\helper.rs (target\debug\build\rusty-browser/c71df42f92f247f3\out\helper-c71df42f92f247f3.exe)
+     Running tests\helper.rs (target\debug\build\rusty-browser/b1e5d2eef7c7f99b\out\helper-b1e5d2eef7c7f99b.exe)
 
 running 2 tests
-test FLT-04 c1_a_refresh_in_the_helper_saves_the_engine_and_reports_the_list ... ok
 test FLT-17 c1_the_helper_writes_a_new_companion_generation_after_a_refresh ... ok
+test FLT-04 c1_a_refresh_in_the_helper_saves_the_engine_and_reports_the_list ... ok
 
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
 
@@ -142,26 +142,26 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` - exit 0
 
 ```
-rusty-browser.exe private bytes: 24.4 MB (budget 30 MB)
-    Finished `release` profile [optimized] target(s) in 0.17s
+rusty-browser.exe private bytes: 25.1 MB (budget 30 MB)
+    Finished `release` profile [optimized] target(s) in 0.19s
 ```
 
 `bash scripts/cargo.sh test -p rusty-browser --test engine -- --online` - exit 0
 
 ```
-    uBlock Origin 1.78.2: 205 scriptlets and stand-ins
     Complete: 91
     without the blocker 12%, with the default lists 91%
 test ADB-01 ADB-02 ADB-03 superadblocktest.com scores higher with EasyList and EasyPrivacy than without ... ok
-    installed uBlock Origin Lite 2026.1223.54; popup popup.html is 273x223
+    installed uBlock Origin Lite 2026.1228.1533; popup popup.html is 273x223
 test EXT-04 EXT-08 C2 uBlock Origin Lite installs from the real Chrome Web Store with its store ID ... ok
-    youtube.com without the blocker: /watch?v=dQw4w9WgXcQ fields=[adPlacements playerAds] ad-showing=false | click /watch?v=Hy8kmNEo1i8&list=RDHy8kmNEo1i8&start_radio=1&pp=oAcB0gcJCfMIAYcqIYzv | /watch?v=Hy8kmNEo1i8&list=RDHy8kmNEo1i8&start_radio=1 fields=[playerAds adSlots] ad-showing=true
+    youtube.com without the blocker: /watch?v=dQw4w9WgXcQ fields=[adPlacements playerAds] ad-showing=false | click /watch?v=sGPKnWlyydU&list=RDsGPKnWlyydU&start_radio=1&pp=oAcB | /watch?v=sGPKnWlyydU&list=RDsGPKnWlyydU&start_radio=1 fields=[] ad-showing=false
     testyourbrowser.com: element filtering and ad network request Blocked|Blocked
     adblockbench.com: Test complete. Score 83 out of 100. Cosmetic results: ["Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked", "Cosmetic: Blocked"]
-    youtube.com with the blocker: /watch?v=dQw4w9WgXcQ fields=[] ad-showing=false | click /watch?v=djV11Xbc914&list=RDdjV11Xbc914&start_radio=1&pp=oAcB | /watch?v=djV11Xbc914&list=RDdjV11Xbc914&start_radio=1 fields=[] ad-showing=false
-test FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked, and YouTube plays no ad on a loaded or clicked video ... ok
+    youtube.com with the blocker: /watch?v=dQw4w9WgXcQ fields=[playerAds] ad-showing=false | click /watch?v=djV11Xbc914&list=RDdjV11Xbc914&start_radio=1&pp=oAcB | /watch?v=djV11Xbc914&list=RDdjV11Xbc914&start_radio=1 fields=[] ad-showing=false
+    weather.com ad-blocker messages: []
+test FLT-17 FLT-18 C2 with the default lists and the companion, testyourbrowser.com and adblockbench.com see ads and bait hidden and blocked, and YouTube plays no ad on a loaded or clicked video (weather.com's ad-blocker message is printed) ... ok
 
 test result: ok. 0 failed
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.82s
-     Running tests\engine.rs (target\debug\build\rusty-browser/160ff91acbe71c29\out\engine-160ff91acbe71c29.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.38s
+     Running tests\engine.rs (target\debug\build\rusty-browser/934acacd2a40db2d\out\engine-934acacd2a40db2d.exe)
 ```

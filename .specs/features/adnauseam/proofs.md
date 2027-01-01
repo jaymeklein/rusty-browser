@@ -1,6 +1,6 @@
 # adnauseam proofs
 
-**HEAD**: 069e529
+**HEAD**: 6f63c5b
 **Tree**: clean
 **Shell**: C:/Program Files/Git\bin\bash.exe -o pipefail
 **Result**: 14 pass, 0 fail
@@ -29,7 +29,7 @@
 ```
 test unpack::tests::EXT-09 entries_escaping_the_folder_are_refused_and_nothing_is_left ... ok
 
-test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
 
    Doc-tests browser_core
 
@@ -49,13 +49,13 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ```
 
 test result: ok. 0 failed
-     Running tests\helper.rs (target\debug\build\rusty-browser/87b5b3b25febe689\out\helper-87b5b3b25febe689.exe)
+     Running tests\helper.rs (target\debug\build\rusty-browser/b1e5d2eef7c7f99b\out\helper-b1e5d2eef7c7f99b.exe)
 
 running 2 tests
 test FLT-17 c1_the_helper_writes_a_new_companion_generation_after_a_refresh ... ok
 test FLT-04 c1_a_refresh_in_the_helper_saves_the_engine_and_reports_the_list ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.12s
 
    Doc-tests rusty_browser
 
@@ -67,10 +67,9 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/measure-shell-memory.ps1` - exit 0
 
 ```
-rusty-browser.exe private bytes: 26.5 MB (budget 30 MB)
-   Compiling browser-core v0.1.0 (D:\Projects\rusty-browser\crates\browser-core)
+rusty-browser.exe private bytes: 25.1 MB (budget 30 MB)
    Compiling rusty-browser v0.1.0 (D:\Projects\rusty-browser\crates\rusty-browser)
-    Finished `release` profile [optimized] target(s) in 42.94s
+    Finished `release` profile [optimized] target(s) in 1m 05s
 ```
 
 `bash scripts/cargo.sh test -p rusty-browser --test engine -- --online --only=adnauseam` - exit 0
@@ -80,6 +79,6 @@ installed AdNauseam 3.29.6
 test ADN-01 C2 adnauseam: the real pinned release downloads from GitHub, matches its checksum and runs ... ok
 
 test result: ok. 0 failed
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.97s
-     Running tests\engine.rs (target\debug\build\rusty-browser/62b2dfedac493175\out\engine-62b2dfedac493175.exe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.48s
+     Running tests\engine.rs (target\debug\build\rusty-browser/934acacd2a40db2d\out\engine-934acacd2a40db2d.exe)
 ```
