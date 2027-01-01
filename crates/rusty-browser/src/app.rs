@@ -13,9 +13,10 @@ use browser_core::settings::Settings;
 use browser_core::store::{self, Loaded};
 use browser_core::{Browser, Clock, Ports, Shell};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetWindowPos, TranslateMessage,
+    SWP_SHOWWINDOW, SW_SHOWMINNOACTIVE, SetWindowPos, ShowWindow, TranslateMessage,
 };
 
 use crate::engine::profile::Profile;
@@ -219,20 +220,33 @@ fn run_window() -> anyhow::Result<()> {
     let controls = win::create_main_window(tx.clone())?;
     win::set_wake_handler(pump);
     // Show without activating so launching the browser does not steal focus from
-    // the app the user is currently using (e.g. a fullscreen game). A first
-    // ShowWindow call would honour the launcher's STARTUPINFO (often SW_SHOWNORMAL,
-    // which activates), so use SetWindowPos with SWP_NOACTIVATE instead.
-    // SAFETY: showing our own freshly created top-level window.
+    // the app the user is currently using (e.g. a fullscreen game). Honour a
+    // launcher that asked for a minimized start (as the memory check does); for any
+    // other launch a first ShowWindow call would follow STARTUPINFO (often
+    // SW_SHOWNORMAL, which activates), so show with SetWindowPos and SWP_NOACTIVATE.
+    // SAFETY: reads startup info and shows our own freshly created top-level window.
     unsafe {
-        let _ = SetWindowPos(
-            controls.main,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        let mut si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        GetStartupInfoW(&mut si);
+        // 2 SW_SHOWMINIMIZED, 6 SW_MINIMIZE, 7 SW_SHOWMINNOACTIVE.
+        let minimized = (si.dwFlags.0 & STARTF_USESHOWWINDOW.0) != 0
+            && matches!(u32::from(si.wShowWindow), 2 | 6 | 7);
+        if minimized {
+            let _ = ShowWindow(controls.main, SW_SHOWMINNOACTIVE);
+        } else {
+            let _ = SetWindowPos(
+                controls.main,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
     }
     let environment = engine::create_environment(&paths.profile)?;
     let sink = EventSink::new(tx, controls.main);

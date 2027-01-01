@@ -508,6 +508,8 @@ impl WebEngine {
         let commands = self.sink.clone();
         let built = WebViewBuilder::new()
             .with_url(url)
+            // Focusing at creation takes focus from whatever app is in front.
+            .with_focused(false)
             .with_bounds(wry_rect(RECT {
                 left: 0,
                 top: 0,
@@ -592,6 +594,9 @@ impl WebEngine {
         let webview = WebViewBuilder::new()
             .with_url(url)
             .with_visible(visible)
+            // Creating a view must not move keyboard focus to the browser (a game or
+            // another app in front keeps it); a click or Ctrl+L focuses it later.
+            .with_focused(false)
             .with_bounds(wry_rect(bounds))
             .with_document_title_changed_handler(move |title| {
                 titles.core(AppEvent::Engine(view, EngineEvent::TitleChanged(title)));
