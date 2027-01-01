@@ -20,4 +20,4 @@ Test names start with the requirement ID in snake case (`tab_01_opens_one_tab`).
 
 ## Handoff
 
-Feature `browser-mvp`: spec and tasks approved 2026-12-27; building from the scaffolding commit, then S1.
+All four features (`browser-mvp`, `filter-lists`, `adnauseam`, `ad-noise`) are complete: proofs rerun green at `6f63c5b`, and `validate_verification.py` passes for each (tree clean at `0904c91`). Recent fixes also keep Rusty from stealing focus on launch or during tests.
